@@ -1,0 +1,45 @@
+/* Copyright (c) 2023 Renmin University of China
+RMDB is licensed under Mulan PSL v2.
+You can use this software according to the terms and conditions of the Mulan PSL v2.
+You may obtain a copy of Mulan PSL v2 at:
+        http://license.coscl.org.cn/MulanPSL2
+THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
+EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
+MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+See the Mulan PSL v2 for more details. */
+
+#pragma once
+
+#include "transaction/transaction.h"
+#include "transaction/concurrency/lock_manager.h"
+#include "recovery/log_manager.h"
+
+class MvccManager;  // 前向声明
+class SsiManager;   // 前向声明
+
+// class TransactionManager;
+
+// used for data_send
+static int const_offset = -1;
+
+class Context {
+public:
+    Context (LockManager *lock_mgr, LogManager *log_mgr, 
+            Transaction *txn, char *data_send = nullptr, int *offset = &const_offset)
+        : lock_mgr_(lock_mgr), log_mgr_(log_mgr), txn_(txn),
+          data_send_(data_send), offset_(offset), mvcc_mgr_(nullptr), ssi_mgr_(nullptr) {
+            ellipsis_ = false;
+            session_isolation_level_ = IsolationLevel::SERIALIZABLE;  // 默认隔离级别
+          }
+
+    // TransactionManager *txn_mgr_;
+    LockManager *lock_mgr_;
+    LogManager *log_mgr_;
+    Transaction *txn_;
+    char *data_send_;
+    int *offset_;
+    bool ellipsis_;
+    IsolationLevel session_isolation_level_;  // 当前会话的隔离级别
+    MvccManager *mvcc_mgr_;                  // MVCC 版本管理器指针
+    SsiManager *ssi_mgr_;                    // SSI 依赖管理器指针
+};
