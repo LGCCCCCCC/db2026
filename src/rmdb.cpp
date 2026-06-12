@@ -196,17 +196,28 @@ void *client_handler(void *sock_fd) {
             yy_delete_buffer(buf);
             pthread_mutex_unlock(buffer_mutex);
             
-            // 解析失败（语法错误），写入failure到output.txt
             if (parse_failed) {
+                // 判断是否是纯注释或空输入（注释被词法器忽略后导致的语法错误）
+                // 只有非注释的语法错误才写 failure 到 output.txt
+                std::string input_str(data_recv);
+                // 去掉首尾空白
+                size_t s = input_str.find_first_not_of(" \t\r\n");
+                bool is_comment_only = (s == std::string::npos) ||  // 空输入
+                    (input_str.substr(s, 2) == "--") ||              // 单行注释
+                    (input_str.substr(s, 2) == "/*");                // 块注释开头
+                
                 std::string err_msg = "Error: syntax error\n";
                 memcpy(data_send, err_msg.c_str(), err_msg.length());
                 data_send[err_msg.length()] = '\0';
                 offset = err_msg.length();
                 
-                std::fstream outfile;
-                outfile.open("output.txt", std::ios::out | std::ios::app);
-                outfile << "failure\n";
-                outfile.close();
+                if (!is_comment_only) {
+                    // 真正的语法错误才写 failure
+                    std::fstream outfile;
+                    outfile.open("output.txt", std::ios::out | std::ios::app);
+                    outfile << "failure\n";
+                    outfile.close();
+                }
             }
         }
         // future TODO: 格式化 sql_handler.result, 传给客户端

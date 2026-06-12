@@ -41,7 +41,7 @@ int IxNodeHandle::lower_bound(const char *target) const {
  */
 int IxNodeHandle::upper_bound(const char *target) const {
     // 二分查找第一个>target的key
-    int l = 1, r = page_hdr->num_key;
+    int l = 0, r = page_hdr->num_key;
     while (l < r) {
         int mid = (l + r) >> 1;
         int cmp = ix_compare(target, get_key(mid), file_hdr->col_types_, file_hdr->col_lens_);
