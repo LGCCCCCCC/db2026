@@ -118,12 +118,13 @@ class InsertExecutor : public AbstractExecutor {
             context_->txn_->append_write_record(wr);
         }
         
-        // WAL: 写INSERT日志
+        // WAL: 写INSERT日志，并立即刷盘（保证日志先于数据页落盘）
         if (context_->log_mgr_ != nullptr && context_->txn_ != nullptr) {
             InsertLogRecord log_rec(context_->txn_->get_transaction_id(), rec, rid_, tab_name_);
             log_rec.prev_lsn_ = context_->txn_->get_prev_lsn();
             lsn_t lsn = context_->log_mgr_->add_log_to_buffer(&log_rec);
             context_->txn_->set_prev_lsn(lsn);
+            context_->log_mgr_->flush_log_to_disk();
         }
         
         return nullptr;

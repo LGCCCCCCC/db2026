@@ -424,12 +424,18 @@ public:
 /* 日志管理器，负责把日志写入日志缓冲区，以及把日志缓冲区中的内容写入磁盘中 */
 class LogManager {
 public:
-    LogManager(DiskManager* disk_manager) { disk_manager_ = disk_manager; }
+    LogManager(DiskManager* disk_manager) { disk_manager_ = disk_manager; persist_lsn_ = INVALID_LSN; }
     
     lsn_t add_log_to_buffer(LogRecord* log_record);
     void flush_log_to_disk();
 
     LogBuffer* get_log_buffer() { return &log_buffer_; }
+    
+    // 返回当前日志文件已持久化的字节偏移（即下一条日志将写入的位置）
+    int get_persist_offset() {
+        std::unique_lock<std::mutex> lock(latch_);
+        return disk_manager_->get_log_file_size() + log_buffer_.offset_;
+    }
 
 private:    
     std::atomic<lsn_t> global_lsn_{0};  // 全局lsn，递增，用于为每条记录分发lsn

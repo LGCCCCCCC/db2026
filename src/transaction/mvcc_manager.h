@@ -49,18 +49,18 @@
 
 // 单个记录版本
 struct RecordVersion {
-    RmRecord    data;           // 版本数据
+    RmRecord    data;           // 版本数据（is_deleted=true 时为空，size=0）
     timestamp_t begin_ts;       // 生效时间戳；未提交时 = INVALID_TS
     txn_id_t    creator;        // 创建此版本的事务
     bool        is_deleted;     // true = 逻辑删除版本（记录不存在）
 
-    // 删除标记：该版本被哪个事务标记为"过期"
-    // （即下一个版本何时开始生效）
     txn_id_t    deleted_by;     // 使此版本过期的事务
     timestamp_t delete_ts;      // 使此版本过期的提交时间戳（INVALID_TS=未提交/未删除）
 
+    // 默认构造：用 size=0 初始化 RmRecord，避免野指针
     RecordVersion()
-        : begin_ts(INVALID_TS), creator(INVALID_TXN_ID),
+        : data(0),
+          begin_ts(INVALID_TS), creator(INVALID_TXN_ID),
           is_deleted(false), deleted_by(INVALID_TXN_ID), delete_ts(INVALID_TS) {}
 
     RecordVersion(const RmRecord& d, txn_id_t cr, timestamp_t bts = INVALID_TS, bool del = false)

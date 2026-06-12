@@ -143,31 +143,31 @@ void QlManager::run_cmd_utility(std::shared_ptr<Plan> plan, txn_id_t *txn_id, Co
             }
             case T_StaticCheckpoint:
             {
-                // 创建静态检查点
-                // (1) 刷日志缓冲区到磁盘
+                // 创建静态检查点（静态检查点要求无活跃事务，此处直接执行）
                 if (context->log_mgr_ != nullptr) {
+                    // (1) 先把日志缓冲区已有内容刷盘
                     context->log_mgr_->flush_log_to_disk();
                     
-                    // (2) 写CHECKPOINT日志记录
+                    // (2) 记录 CHECKPOINT 日志写入前的文件偏移
+                    //     此偏移即为本次检查点在日志文件中的起始位置
+                    int ckpt_log_offset = sm_manager_->get_disk_manager()->get_log_file_size();
+                    
+                    // (3) 写 CHECKPOINT 日志记录并立刻刷盘
                     CheckpointLogRecord ckpt_log;
-                    lsn_t ckpt_lsn = context->log_mgr_->add_log_to_buffer(&ckpt_log);
+                    context->log_mgr_->add_log_to_buffer(&ckpt_log);
                     context->log_mgr_->flush_log_to_disk();
                     
-                    // (3) 刷所有脏页到磁盘 (flush buffer pool)
-                    // buffer_pool_manager 通过 sm_manager_ 间接访问
+                    // (4) 将所有缓冲池中的脏页刷入磁盘
                     sm_manager_->flush_all_pages();
                     
-                    // (4) 记录检查点位置到重启文件
-                    // 检查点位置 = CHECKPOINT日志的文件偏移
-                    // 简化：用日志文件当前大小减去最后写入的日志大小作为偏移
-                    // 更准确的方式是记录 ckpt_log 写入时的文件偏移
+                    // (5) 把检查点日志的起始偏移写入重启文件（checkpoint.meta）
+                    //     恢复时从此偏移开始扫描，跳过 CHECKPOINT 记录本身后继续
                     std::ofstream ckpt_file("checkpoint.meta", std::ios::trunc);
                     if (ckpt_file.is_open()) {
-                        // 获取日志文件当前写入位置（即检查点日志之后的位置）
-                        // 检查点日志之前的所有日志都已刷盘，用文件大小减去最后一条日志大小
-                        int log_file_size = sm_manager_->get_disk_manager()->get_log_file_size();
-                        int ckpt_offset = log_file_size - LOG_HEADER_SIZE;  // CHECKPOINT日志的起始位置
-                        ckpt_file << ckpt_offset;
+                        // 保存 CHECKPOINT 日志之后的偏移（即下一条日志的起始位置）
+                        // 因为静态检查点时无活跃事务，从该点之后开始扫描即可
+                        int after_ckpt_offset = ckpt_log_offset + LOG_HEADER_SIZE;
+                        ckpt_file << after_ckpt_offset;
                         ckpt_file.close();
                     }
                 }
