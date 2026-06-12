@@ -153,8 +153,9 @@ public:
             }
 
             // 已提交版本：检查是否在本事务开始之后提交
-            if (ver.create_ts != INVALID_TS && ver.create_ts != 0 && ver.create_ts > start_ts) {
-                return false;  // 在本事务开始之后提交 → 冲突
+            // create_ts >= start_ts 表示在本事务开始时刻或之后提交 → 冲突
+            if (ver.create_ts != INVALID_TS && ver.create_ts != 0 && ver.create_ts >= start_ts) {
+                return false;  // 在本事务开始时刻或之后提交 → 冲突
             }
 
             // active_at_begin：开始时活跃、之后提交
@@ -260,8 +261,8 @@ public:
             } else if (ver.create_ts == INVALID_TS) {
                 // 未提交，不可见（防脏读）
                 create_visible = false;
-            } else if (ver.create_ts > start_ts) {
-                // 快照之后提交
+            } else if (ver.create_ts >= start_ts) {
+                // 快照时刻或之后提交 → 不可见
                 create_visible = false;
             } else if (active_at_begin.count(ver.created_by)) {
                 // 快照时仍活跃
@@ -286,12 +287,12 @@ public:
             bool delete_visible = false;
             if (ver.delete_ts == INVALID_TS) {
                 delete_visible = false;  // 删除未提交，仍可见
-            } else if (ver.delete_ts > start_ts) {
-                delete_visible = false;  // 删除在快照后提交，仍可见
+            } else if (ver.delete_ts >= start_ts) {
+                delete_visible = false;  // 删除在快照时刻或之后提交，仍可见
             } else if (active_at_begin.count(ver.deleted_by)) {
                 delete_visible = false;  // 删除者快照时仍活跃，仍可见
             } else {
-                delete_visible = true;   // 删除在快照内已提交，不可见
+                delete_visible = true;   // 删除在快照前已提交，不可见
             }
 
             if (!delete_visible) {
@@ -332,7 +333,7 @@ public:
                 bool invisible = false;
                 if (ver.create_ts == INVALID_TS) {
                     invisible = true;
-                } else if (ver.create_ts > start_ts || active_at_begin.count(ver.created_by)) {
+                } else if (ver.create_ts >= start_ts || active_at_begin.count(ver.created_by)) {
                     invisible = true;
                 }
                 if (invisible) writers.insert(ver.created_by);
@@ -342,7 +343,7 @@ public:
                 bool invisible = false;
                 if (ver.delete_ts == INVALID_TS) {
                     invisible = true;
-                } else if (ver.delete_ts > start_ts || active_at_begin.count(ver.deleted_by)) {
+                } else if (ver.delete_ts >= start_ts || active_at_begin.count(ver.deleted_by)) {
                     invisible = true;
                 }
                 if (invisible) writers.insert(ver.deleted_by);
@@ -368,7 +369,7 @@ public:
                     bool invisible = false;
                     if (ver.create_ts == INVALID_TS) {
                         invisible = true;
-                    } else if (ver.create_ts > start_ts || active_at_begin.count(ver.created_by)) {
+                    } else if (ver.create_ts >= start_ts || active_at_begin.count(ver.created_by)) {
                         invisible = true;
                     }
                     if (invisible) writers.insert(ver.created_by);
@@ -377,7 +378,7 @@ public:
                     bool invisible = false;
                     if (ver.delete_ts == INVALID_TS) {
                         invisible = true;
-                    } else if (ver.delete_ts > start_ts || active_at_begin.count(ver.deleted_by)) {
+                    } else if (ver.delete_ts >= start_ts || active_at_begin.count(ver.deleted_by)) {
                         invisible = true;
                     }
                     if (invisible) writers.insert(ver.deleted_by);

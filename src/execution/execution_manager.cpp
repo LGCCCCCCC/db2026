@@ -344,8 +344,16 @@ void QlManager::execute_and_collect_stats(std::shared_ptr<Plan> plan, Context *c
     // 重置所有计数器
     reset_row_counts(plan);
     
+    // 统计执行期间禁用 SSI 追踪，避免内部多次扫描污染 SSI 依赖状态
+    // SSI 是用于并发控制的，EXPLAIN ANALYZE 的统计扫描不应参与 SSI 检测
+    SsiManager *saved_ssi_mgr = context->ssi_mgr_;
+    context->ssi_mgr_ = nullptr;
+    
     // 递归收集统计
     collect_stats_helper(plan, context);
+    
+    // 恢复 SSI 管理器
+    context->ssi_mgr_ = saved_ssi_mgr;
 }
 
 // 辅助函数：递归收集统计信息
