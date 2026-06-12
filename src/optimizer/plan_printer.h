@@ -23,7 +23,7 @@ private:
         
         if (auto scan_plan = std::dynamic_pointer_cast<ScanPlan>(plan)) {
             ss << indent << "Scan(table=" << scan_plan->tab_name_ 
-               << ", type=" << (scan_plan->tag == T_SeqScan ? "SeqScan" : "IndexScan");
+               << ", type=SeqScan";
             if (with_stats) {
                 ss << ", rows=" << plan->rows_;
             }

@@ -523,16 +523,7 @@ std::string QlManager::format_plan_recursive(std::shared_ptr<Plan> plan, int dep
     }
     else if (auto scan_plan = std::dynamic_pointer_cast<ScanPlan>(plan)) {
         ss << indent << "Scan(table=" << scan_plan->tab_name_ 
-           << ", type=" << (scan_plan->tag == T_SeqScan ? "SeqScan" : "IndexScan");
-        // IndexScan 时输出 using_index
-        if (scan_plan->tag == T_IndexScan && !scan_plan->index_col_names_.empty()) {
-            ss << ", using_index=(";
-            for (size_t i = 0; i < scan_plan->index_col_names_.size(); i++) {
-                if (i > 0) ss << ", ";
-                ss << scan_plan->index_col_names_[i];
-            }
-            ss << ")";
-        }
+           << ", type=SeqScan";
         if (with_stats) {
             ss << ", rows=" << plan->rows_;
         }

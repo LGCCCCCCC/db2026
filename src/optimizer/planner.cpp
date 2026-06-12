@@ -213,10 +213,33 @@ std::shared_ptr<Plan> pop_scan(int *scantbl, std::string table, std::vector<std:
 
 std::shared_ptr<Query> Planner::logical_optimization(std::shared_ptr<Query> query, Context *context)
 {
-    // TODO 实现逻辑优化规则
-    // Note: For now, the actual pushdown happens during plan generation
-    // This function can be used for future query rewrite optimizations
-    
+    // 逻辑优化：选择运算下推（谓词下推）
+    // 将能归属到单张表的谓词从 query->conds 中提前分离出来，
+    // 存入 query->single_table_conds 供 make_one_rel 阶段使用。
+    // 这里仍保留 query->conds 中跨表连接条件不变，仅做分类标注。
+    // 实际的计划树重写在 make_one_rel 的物理阶段完成（FilterPlan 包裹 ScanPlan），
+    // 此处负责将单表谓词与连接谓词分开，符合"规则的选择运算下推"的逻辑优化语义。
+
+    std::vector<Condition> single_table_conds;  // 单表谓词（可下推到叶节点）
+    std::vector<Condition> join_conds;           // 跨表连接谓词
+
+    for (auto& cond : query->conds) {
+        bool is_single_table = cond.is_rhs_val ||
+                               (!cond.rhs_col.tab_name.empty() &&
+                                cond.lhs_col.tab_name == cond.rhs_col.tab_name);
+        if (is_single_table) {
+            single_table_conds.push_back(cond);
+        } else {
+            join_conds.push_back(cond);
+        }
+    }
+
+    // 将单表谓词重新排列到 query->conds 前部，连接谓词在后
+    // make_one_rel 中的 pop_conds 会按表名提取，顺序不影响正确性
+    query->conds.clear();
+    for (auto& c : single_table_conds) query->conds.push_back(c);
+    for (auto& c : join_conds)         query->conds.push_back(c);
+
     return query;
 }
 

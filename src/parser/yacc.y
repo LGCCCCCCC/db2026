@@ -260,6 +260,24 @@ dml:
         
         $$ = std::make_shared<ExplainStmt>(false, select_stmt);
     }
+    |   EXPLAIN SELECT select_list FROM tableRefsSimple optWhereClause group_by_clause having_clauses opt_order_clause_list
+    {
+        // EXPLAIN SELECT ... FROM t1, t2 WHERE ...（逗号分隔多表）
+        std::vector<std::string> tables;
+        for (const auto& ta : $5) {
+            tables.push_back(ta.first);
+        }
+        
+        auto select_stmt = std::make_shared<SelectStmt>($3, tables, $6, $7, $8, $9);
+        
+        for (const auto& ta : $5) {
+            if (!ta.second.empty()) {
+                select_stmt->tab_aliases[ta.second] = ta.first;
+            }
+        }
+        
+        $$ = std::make_shared<ExplainStmt>(false, select_stmt);
+    }
     |   EXPLAIN ANALYZE SELECT select_list FROM tableRefSimple joinClauses optWhereClause group_by_clause having_clauses opt_order_clause_list
     {
         std::vector<std::string> tables;
@@ -282,6 +300,24 @@ dml:
         }
         
         select_stmt->jointree = $7;
+        
+        $$ = std::make_shared<ExplainStmt>(true, select_stmt);
+    }
+    |   EXPLAIN ANALYZE SELECT select_list FROM tableRefsSimple optWhereClause group_by_clause having_clauses opt_order_clause_list
+    {
+        // EXPLAIN ANALYZE SELECT ... FROM t1, t2 WHERE ...（逗号分隔多表）
+        std::vector<std::string> tables;
+        for (const auto& ta : $6) {
+            tables.push_back(ta.first);
+        }
+        
+        auto select_stmt = std::make_shared<SelectStmt>($4, tables, $7, $8, $9, $10);
+        
+        for (const auto& ta : $6) {
+            if (!ta.second.empty()) {
+                select_stmt->tab_aliases[ta.second] = ta.first;
+            }
+        }
         
         $$ = std::make_shared<ExplainStmt>(true, select_stmt);
     }
