@@ -342,38 +342,20 @@ public:
           having_conds_(std::move(having_conds)),
           ht_(agg_types_, having_conds_)
     {
-        std::cerr << "DEBUG AggregateExecutor Constructor START (miniob-style)" << std::endl;
         cols_ = prev_->cols();
-        std::cerr << "DEBUG: prev_->cols().size() = " << cols_.size() << std::endl;
-        for (size_t i = 0; i < cols_.size(); i++) {
-            std::cerr << "  cols_[" << i << "]: tab=" << cols_[i].tab_name 
-                      << ", name=" << cols_[i].name << ", offset=" << cols_[i].offset 
-                      << ", len=" << cols_[i].len << ", type=" << cols_[i].type << std::endl;
-        }
-        
-        std::cerr << "DEBUG: sel_cols parameter size=" << sel_cols.size() << std::endl;
-        for (size_t i = 0; i < sel_cols.size(); i++) {
-            std::cerr << "  sel_cols[" << i << "]: tab=" << sel_cols[i].tab_name 
-                      << ", col=" << sel_cols[i].col_name << std::endl;
-        }
         
         len_ = 0;
         
         // 为每个选择列找到对应的输入列索引
-        std::cerr << "DEBUG: Processing sel_cols (size=" << sel_cols.size() << ")" << std::endl;
         for (std::size_t i = 0; i < sel_cols.size(); ++i) {
             auto& sel_col = sel_cols[i];
             has_group_col_ |= agg_types_[i] == AGG_COL;
-            
-            std::cerr << "  sel_cols[" << i << "]: tab=" << sel_col.tab_name 
-                      << ", col=" << sel_col.col_name << ", agg=" << agg_types_[i] << std::endl;
             
             int col_idx = -1;
             ColMeta col_meta;
             
             if (agg_types_[i] == AGG_COUNT && sel_col.tab_name.empty() && sel_col.col_name.empty()) {
                 // COUNT(*) - 不需要列索引
-                std::cerr << "    -> COUNT(*), no input column needed" << std::endl;
                 col_idx = -1;
                 col_meta.type = TYPE_INT;
                 col_meta.len = sizeof(int);
@@ -384,12 +366,10 @@ public:
                         (sel_col.tab_name.empty() || cols_[j].tab_name == sel_col.tab_name)) {
                         col_idx = j;
                         col_meta = cols_[j];
-                        std::cerr << "    -> Found at index " << col_idx << std::endl;
                         break;
                     }
                 }
                 if (col_idx == -1) {
-                    std::cerr << "    -> ERROR: Column not found!" << std::endl;
                     throw ColumnNotFoundError(sel_col.tab_name + "." + sel_col.col_name);
                 }
             }
@@ -416,15 +396,11 @@ public:
                 output_col.len = sizeof(float);
             }
             
-            std::cerr << "    -> Output col: name=" << output_col.name 
-                      << ", offset=" << output_col.offset << ", len=" << output_col.len << std::endl;
-            
             sel_cols_.emplace_back(output_col);
             len_ += output_col.len;
         }
 
         // 处理 HAVING 列索引
-        std::cerr << "DEBUG: Processing having_conds (size=" << having_conds_.size() << ")" << std::endl;
         for (auto& having_cond : having_conds_) {
             int col_idx = -1;
             ColMeta col_meta;
@@ -454,14 +430,12 @@ public:
         }
 
         // 处理 GROUP BY 列索引
-        std::cerr << "DEBUG: Processing group_bys (size=" << group_bys.size() << ")" << std::endl;
         for (auto& group_by : group_bys) {
             int col_idx = -1;
             for (size_t j = 0; j < cols_.size(); j++) {
                 if (cols_[j].name == group_by.col_name &&
                     (group_by.tab_name.empty() || cols_[j].tab_name == group_by.tab_name)) {
                     col_idx = j;
-                    std::cerr << "  Found group by column '" << group_by.col_name << "' at index " << col_idx << std::endl;
                     break;
                 }
             }
@@ -472,7 +446,6 @@ public:
         }
 
         context_ = context;
-        std::cerr << "DEBUG AggregateExecutor Constructor COMPLETE" << std::endl;
     }
 
     void beginTuple() override {

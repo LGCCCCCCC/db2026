@@ -56,13 +56,9 @@ class SmManager {
     
     // 刷所有脏页到磁盘（用于静态检查点）
     void flush_all_pages() {
-        // 遍历所有打开的表文件，刷新其页面和文件头
         for (auto& [tab_name, fh] : fhs_) {
             int fd = fh->GetFd();
-            std::cerr << "CHECKPOINT: flushing table=" << tab_name << " fd=" << fd << std::endl;
-            // 刷文件头（包含 num_pages 等关键信息）
             fh->flush_file_hdr();
-            // 刷所有数据页
             buffer_pool_manager_->flush_all_pages(fd);
         }
     }  

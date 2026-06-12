@@ -264,12 +264,6 @@ public:
         for (int i = versions.size() - 1; i >= 0; i--) {
             auto& ver = versions[i];
             
-            std::cerr << "  MVCC ver[" << i << "]: created_by=" << ver.created_by 
-                      << " create_ts=" << ver.create_ts
-                      << " deleted_by=" << ver.deleted_by
-                      << " delete_ts=" << ver.delete_ts
-                      << " data_size=" << ver.data.size << std::endl;
-            
             // 规则1: 自己创建的版本
             if (ver.created_by == txn_id) {
                 if (ver.deleted_by == INVALID_TXN_ID) {

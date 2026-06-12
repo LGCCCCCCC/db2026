@@ -210,12 +210,6 @@ class SeqScanExecutor : public AbstractExecutor {
             context_->txn_->get_active_at_begin(),
             ver_record);
         
-        std::cerr << "MVCC get_visible: tab=" << tab_name_ 
-                  << " rid=(" << rid.page_no << "," << rid.slot_no << ")"
-                  << " txn=" << context_->txn_->get_transaction_id()
-                  << " start_ts=" << context_->txn_->get_start_ts()
-                  << " result=" << result << std::endl;
-        
         if (result == 0) {
             // 无版本链信息，从物理文件读（旧数据）
             return fh_->get_record(rid, context_);
