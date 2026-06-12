@@ -828,6 +828,7 @@ std::shared_ptr<Plan> Planner::generate_union_plan(std::shared_ptr<ast::UnionStm
         // 处理 select_list
         if (sel_stmt->select_list.empty()) {
             // SELECT *
+            sub_query->is_select_star = true;
             for (auto& col : all_cols) {
                 TabCol sel_col = {.tab_name = col.tab_name, .col_name = col.name};
                 sub_query->cols.push_back(sel_col);
@@ -1039,6 +1040,8 @@ std::vector<ColMeta> Planner::get_plan_output_cols(std::shared_ptr<Plan> plan)
         return get_plan_output_cols(msort_plan->subplan_);
     } else if (auto filter_plan = std::dynamic_pointer_cast<FilterPlan>(plan)) {
         return get_plan_output_cols(filter_plan->subplan_);
+    } else if (auto limit_plan = std::dynamic_pointer_cast<LimitPlan>(plan)) {
+        return get_plan_output_cols(limit_plan->subplan_);
     } else if (auto agg_plan = std::dynamic_pointer_cast<AggregatePlan>(plan)) {
         // 聚合计划的输出列
         std::vector<ColMeta> result;

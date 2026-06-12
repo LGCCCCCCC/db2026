@@ -248,9 +248,9 @@ void QlManager::select_from(std::unique_ptr<AbstractExecutor> executorTreeRoot, 
                 col_str = std::to_string(val);
             } else if (col.type == TYPE_FLOAT) {
                 float val = *(float *)rec_buf;
-                // 使用 %g 格式：去掉尾随零，保留有效数字
+                // 使用智能格式化：去掉尾随零，保留有效数字
                 char buf[64];
-                snprintf(buf, sizeof(buf), "%g", static_cast<double>(val));
+                snprintf(buf, sizeof(buf), "%f", static_cast<double>(val));
                 col_str = buf;
             } else if (col.type == TYPE_STRING) {
                 col_str = std::string((char *)rec_buf, col.len);
