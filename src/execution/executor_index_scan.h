@@ -167,7 +167,13 @@ class IndexScanExecutor : public AbstractExecutor {
             // 找到第一个符合条件的记录
             while (!scan_->is_end()) {
                 rid_ = scan_->rid();
-                rm_record_ = fh_->get_record(rid_, context_);
+                if (rid_.page_no < 1) { scan_->next(); continue; }  // 跳过无效Rid
+                try {
+                    rm_record_ = fh_->get_record(rid_, context_);
+                } catch (...) {
+                    scan_->next();
+                    continue;
+                }
                 if (conds_.empty() || cmp_conds(rm_record_.get(), conds_)) {
                     return;
                 }
@@ -220,6 +226,10 @@ class IndexScanExecutor : public AbstractExecutor {
                 // 最左匹配原则：如果某一列没有条件，后面的列也不能用
                 break;
             }
+            // 最左匹配原则：如果当前列是范围条件（非等值），后面的列不能再用索引
+            if (has_lower || has_upper) {
+                break;
+            }
         }
         
         // 根据条件确定扫描范围
@@ -228,20 +238,29 @@ class IndexScanExecutor : public AbstractExecutor {
             lower_ = ih_->leaf_begin();
             upper_ = ih_->leaf_end();
         } else {
+            // 计算匹配到了第几列
+            int matched_cols = 0;
+            int offset_check = 0;
+            for (size_t i = 0; i < index_meta_.cols.size(); i++) {
+                offset_check += index_meta_.cols[i].len;
+                if (offset_check <= key_len) matched_cols++;
+                else break;
+            }
+            
             // 根据操作符确定范围
             if (!has_lower && !has_upper) {
                 // 全是等值查询
-                set_remaining_all_min(key_len / index_meta_.cols[0].len, key);
+                set_remaining_all_min(matched_cols, key);
                 lower_ = ih_->lower_bound(key);
-                set_remaining_all_max(key_len / index_meta_.cols[0].len, key);
+                set_remaining_all_max(matched_cols, key);
                 upper_ = ih_->upper_bound(key);
             } else if (has_lower && !has_upper) {
                 // 只有下界
                 if (lower_op == OP_GT) {
-                    set_remaining_all_max(key_len / index_meta_.cols[0].len, key);
+                    set_remaining_all_max(matched_cols, key);
                     lower_ = ih_->upper_bound(key);
                 } else { // OP_GE
-                    set_remaining_all_min(key_len / index_meta_.cols[0].len, key);
+                    set_remaining_all_min(matched_cols, key);
                     lower_ = ih_->lower_bound(key);
                 }
                 upper_ = ih_->leaf_end();
@@ -249,15 +268,19 @@ class IndexScanExecutor : public AbstractExecutor {
                 // 只有上界
                 lower_ = ih_->leaf_begin();
                 if (upper_op == OP_LT) {
-                    set_remaining_all_min(key_len / index_meta_.cols[0].len, key);
+                    set_remaining_all_min(matched_cols, key);
                     upper_ = ih_->lower_bound(key);
                 } else { // OP_LE
-                    set_remaining_all_max(key_len / index_meta_.cols[0].len, key);
+                    set_remaining_all_max(matched_cols, key);
                     upper_ = ih_->upper_bound(key);
                 }
+                // 安全检查：如果范围无效，改为全索引扫描
+                if (lower_.page_no < 2) {
+                    lower_ = ih_->leaf_begin();
+                }
             } else {
-                // 同时有上下界（范围查询）
-                // 这种情况需要更复杂的处理，这里简化为使用lower_bound和upper_bound
+                // 同时有上下界（范围查询）— 不应在修复后出现
+                // 因为范围条件后不再匹配后续列
                 lower_ = ih_->lower_bound(key);
                 upper_ = ih_->upper_bound(key);
             }
@@ -272,7 +295,13 @@ class IndexScanExecutor : public AbstractExecutor {
         // 找到第一个符合条件的记录
         while (!scan_->is_end()) {
             rid_ = scan_->rid();
-            rm_record_ = fh_->get_record(rid_, context_);
+            if (rid_.page_no < 1) { scan_->next(); continue; }  // 跳过无效Rid
+            try {
+                rm_record_ = fh_->get_record(rid_, context_);
+            } catch (...) {
+                scan_->next();
+                continue;  // 表中记录不存在，跳过
+            }
             if (conds_.empty() || cmp_conds(rm_record_.get(), conds_)) {
                 return;
             }
@@ -290,7 +319,12 @@ class IndexScanExecutor : public AbstractExecutor {
         
         for (scan_->next(); !scan_->is_end(); scan_->next()) {
             rid_ = scan_->rid();
-            rm_record_ = fh_->get_record(rid_, context_);
+            if (rid_.page_no < 1) continue;  // 跳过无效Rid
+            try {
+                rm_record_ = fh_->get_record(rid_, context_);
+            } catch (...) {
+                continue;  // 表中记录不存在，跳过
+            }
             if (conds_.empty() || cmp_conds(rm_record_.get(), conds_)) {
                 return;
             }

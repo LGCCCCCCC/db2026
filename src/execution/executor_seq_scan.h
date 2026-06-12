@@ -197,6 +197,11 @@ class SeqScanExecutor : public AbstractExecutor {
             return fh_->get_record(rid, context_);
         }
         
+        // 隐式事务（非显式begin/commit）直接从物理文件读最新数据
+        if (!context_->txn_->get_txn_mode()) {
+            return fh_->get_record(rid, context_);
+        }
+        
         std::unique_ptr<RmRecord> ver_record;
         int result = context_->mvcc_mgr_->get_visible_version(
             tab_name_, rid,
