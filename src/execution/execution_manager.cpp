@@ -360,8 +360,8 @@ void QlManager::collect_stats_helper(std::shared_ptr<Plan> plan, Context *contex
     }
 
     if (auto proj_plan = std::dynamic_pointer_cast<ProjectionPlan>(plan)) {
-        // Project: 递归处理子节点，然后继承子节点的行数
-        // Project 不过滤行，只选择列，行数等于子节点行数
+        // 投影下推产生的中间节点：透传给子节点统计，自身 rows 与子节点保持一致
+        // （这些节点不在 EXPLAIN 输出中显示，rows 仅用于 multiply_row_counts 内部传递）
         collect_stats_helper(proj_plan->subplan_, context);
         proj_plan->rows_ = proj_plan->subplan_->rows_;
     }
@@ -494,6 +494,11 @@ std::string QlManager::format_plan_recursive(std::shared_ptr<Plan> plan, int dep
     }
     
     if (auto proj_plan = std::dynamic_pointer_cast<ProjectionPlan>(plan)) {
+        // 投影下推产生的中间节点：不输出本节点，直接透传到子节点（保持当前深度）
+        if (proj_plan->is_pushdown_) {
+            return format_plan_recursive(proj_plan->subplan_, depth, with_stats, table_to_alias);
+        }
+
         ss << indent << "Project(columns=[";
         
         if (proj_plan->show_star_ || proj_plan->sel_cols_.empty()) {

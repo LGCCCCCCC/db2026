@@ -40,6 +40,11 @@ private:
             print_plan_recursive(filter_plan->subplan_, depth + 1, ss, with_stats);
         }
         else if (auto proj_plan = std::dynamic_pointer_cast<ProjectionPlan>(plan)) {
+            // 投影下推产生的中间节点：不输出，直接透传到子节点
+            if (proj_plan->is_pushdown_) {
+                print_plan_recursive(proj_plan->subplan_, depth, ss, with_stats);
+                return;
+            }
             ss << indent << "Project(columns=[";
             if (proj_plan->sel_cols_.empty()) {
                 ss << "*";

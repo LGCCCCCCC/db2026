@@ -123,11 +123,13 @@ class ProjectionPlan : public Plan
             subplan_ = std::move(subplan);
             sel_cols_ = std::move(sel_cols);
             show_star_ = false;
+            is_pushdown_ = false;  // 默认不是下推产生的中间节点
         }
         ~ProjectionPlan(){}
         std::shared_ptr<Plan> subplan_;
         std::vector<TabCol> sel_cols_;
-        bool show_star_;  // EXPLAIN 时是否显示为 [*]
+        bool show_star_;         // EXPLAIN 时是否显示为 [*]
+        bool is_pushdown_;       // 是否是投影下推产生的中间节点（不在计划树中显示）
 };
 
 class FilterPlan : public Plan
