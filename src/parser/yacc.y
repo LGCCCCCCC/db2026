@@ -215,6 +215,25 @@ dml:
         
         $$ = select_stmt;
     }
+    |   SELECT select_list FROM tableRefsSimple optWhereClause group_by_clause having_clauses opt_order_clause
+    {
+        // 逗号分隔多表查询 (FROM t, d)
+        std::vector<std::string> tables;
+        for (const auto& ta : $4) {
+            tables.push_back(ta.first);
+        }
+        
+        auto select_stmt = std::make_shared<SelectStmt>($2, tables, $5, $6, $7, $8);
+        
+        // 处理别名
+        for (const auto& ta : $4) {
+            if (!ta.second.empty()) {
+                select_stmt->tab_aliases[ta.second] = ta.first;
+            }
+        }
+        
+        $$ = select_stmt;
+    }
     |   EXPLAIN SELECT select_list FROM tableRefSimple joinClauses optWhereClause group_by_clause having_clauses opt_order_clause
     {
         std::vector<std::string> tables;
@@ -616,6 +635,13 @@ joinClause:
     {
         auto join_expr = std::make_shared<JoinExpr>("", $2.first, $4, INNER_JOIN);
         join_expr->right_alias = $2.second;  // 保存右表别名
+        $$ = join_expr;
+    }
+    |   JOIN tableRefSimple
+    {
+        // JOIN without ON (conditions come from WHERE clause)
+        auto join_expr = std::make_shared<JoinExpr>("", $2.first, std::vector<std::shared_ptr<BinaryExpr>>{}, INNER_JOIN);
+        join_expr->right_alias = $2.second;
         $$ = join_expr;
     }
     ;
