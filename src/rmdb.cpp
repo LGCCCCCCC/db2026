@@ -164,6 +164,9 @@ void *client_handler(void *sock_fd) {
 
                     // 回滚事务
                     txn_manager->abort(context->txn_, log_manager.get());
+                    // 重置事务模式和ID，确保下一条语句能正确创建新事务
+                    context->txn_->set_txn_mode(false);
+                    txn_id = INVALID_TXN_ID;
                     std::cout << e.GetInfo() << std::endl;
 
                     std::fstream outfile;
@@ -211,10 +214,16 @@ void *client_handler(void *sock_fd) {
         if (write(fd, data_send, offset + 1) == -1) {
             break;
         }
-        // 如果是单挑语句，需要按照一个完整的事务来执行，所以执行完当前语句后，自动提交事务
+        // 如果是单条语句，需要按照一个完整的事务来执行，所以执行完当前语句后，自动提交事务
         if(context->txn_->get_txn_mode() == false)
         {
-            txn_manager->commit(context->txn_, context->log_mgr_);
+            // 只有事务状态还是活跃的（DEFAULT/GROWING/SHRINKING）才需要自动提交
+            // COMMITTED/ABORTED 状态说明事务已经由 commit/abort 语句显式结束了
+            TransactionState state = context->txn_->get_state();
+            if (state != TransactionState::COMMITTED && state != TransactionState::ABORTED) {
+                txn_manager->commit(context->txn_, context->log_mgr_);
+            }
+            txn_id = INVALID_TXN_ID;
         }
     }
 

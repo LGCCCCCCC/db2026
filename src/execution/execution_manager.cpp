@@ -118,18 +118,27 @@ void QlManager::run_cmd_utility(std::shared_ptr<Plan> plan, txn_id_t *txn_id, Co
             {
                 context->txn_ = txn_mgr_->get_transaction(*txn_id);
                 txn_mgr_->commit(context->txn_, context->log_mgr_);
+                // 提交后重置 txn_mode，让主循环知道当前事务已结束
+                context->txn_->set_txn_mode(false);
+                *txn_id = INVALID_TXN_ID;
                 break;
             }    
             case T_Transaction_rollback:
             {
                 context->txn_ = txn_mgr_->get_transaction(*txn_id);
                 txn_mgr_->abort(context->txn_, context->log_mgr_);
+                // 回滚后重置 txn_mode，让主循环知道当前事务已结束
+                context->txn_->set_txn_mode(false);
+                *txn_id = INVALID_TXN_ID;
                 break;
             }    
             case T_Transaction_abort:
             {
                 context->txn_ = txn_mgr_->get_transaction(*txn_id);
                 txn_mgr_->abort(context->txn_, context->log_mgr_);
+                // 回滚后重置 txn_mode，让主循环知道当前事务已结束
+                context->txn_->set_txn_mode(false);
+                *txn_id = INVALID_TXN_ID;
                 break;
             }
             case T_StaticCheckpoint:
