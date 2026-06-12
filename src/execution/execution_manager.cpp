@@ -487,8 +487,8 @@ std::string QlManager::format_plan_recursive(std::shared_ptr<Plan> plan, int dep
     if (auto proj_plan = std::dynamic_pointer_cast<ProjectionPlan>(plan)) {
         ss << indent << "Project(columns=[";
         
-        if (proj_plan->sel_cols_.empty()) {
-            // 空的 sel_cols，显示 *
+        if (proj_plan->show_star_ || proj_plan->sel_cols_.empty()) {
+            // SELECT * 显示 *
             ss << "*";
         } else {
             // 使用表名.列名形式，按字典序排序

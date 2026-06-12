@@ -109,6 +109,7 @@ std::shared_ptr<Query> Analyze::do_analyze(std::shared_ptr<ast::TreeNode> parse)
         
         // 如果select_list为空，表示SELECT *
         if (query->cols.empty()) {
+            query->is_select_star = true;
             // select all columns
             for (auto &col : all_cols) {
                 TabCol sel_col = {.tab_name = col.tab_name, .col_name = col.name};

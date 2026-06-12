@@ -444,6 +444,7 @@ std::shared_ptr<Plan> Planner::generate_select_plan(std::shared_ptr<Query> query
 
     //物理优化
     auto sel_cols = query->cols;
+    bool is_select_star = query->is_select_star;
     std::shared_ptr<Plan> plannerRoot = physical_optimization(query, context);
     
     // 检查计划树顶层是否已经包含聚合节点（直接或被 Sort 包裹）
@@ -458,12 +459,17 @@ std::shared_ptr<Plan> Planner::generate_select_plan(std::shared_ptr<Query> query
     }
     
     if (!has_aggregate_at_top) {
-        // 应用投影下推优化
-        plannerRoot = apply_projection_pushdown(plannerRoot, sel_cols);
+        if (!is_select_star) {
+            // 非 SELECT *：应用投影下推优化（给 Join 子树加 Project）
+            plannerRoot = apply_projection_pushdown(plannerRoot, sel_cols);
+        }
         
         // 确保顶层是投影节点
-        plannerRoot = std::make_shared<ProjectionPlan>(T_Projection, std::move(plannerRoot), 
+        auto proj = std::make_shared<ProjectionPlan>(T_Projection, std::move(plannerRoot), 
                                                             std::move(sel_cols));
+        // SELECT * 时标记显示为 [*]
+        proj->show_star_ = is_select_star;
+        plannerRoot = proj;
     }
 
     return plannerRoot;
@@ -662,6 +668,7 @@ std::shared_ptr<Plan> Planner::do_planner(std::shared_ptr<Query> query, Context 
         inner_query->values = query->values;
         inner_query->set_clauses = query->set_clauses;
         inner_query->table_to_alias = query->table_to_alias;  // 传递别名映射
+        inner_query->is_select_star = query->is_select_star;  // 传递 SELECT * 标志
         
         // Generate the plan for the inner query
         std::shared_ptr<Plan> inner_plan = generate_select_plan(std::move(inner_query), context);

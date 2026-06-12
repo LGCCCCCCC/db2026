@@ -122,11 +122,12 @@ class ProjectionPlan : public Plan
             Plan::tag = tag;
             subplan_ = std::move(subplan);
             sel_cols_ = std::move(sel_cols);
+            show_star_ = false;
         }
         ~ProjectionPlan(){}
         std::shared_ptr<Plan> subplan_;
         std::vector<TabCol> sel_cols_;
-        
+        bool show_star_;  // EXPLAIN 时是否显示为 [*]
 };
 
 class FilterPlan : public Plan

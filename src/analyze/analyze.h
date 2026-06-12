@@ -46,6 +46,8 @@ class Query{
     std::vector<SetClause> set_clauses;
     //insert 的values值
     std::vector<Value> values;
+    // 是否为 SELECT *
+    bool is_select_star = false;
 
     Query(){}
 
