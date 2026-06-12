@@ -145,12 +145,30 @@ class UpdateExecutor : public AbstractExecutor {
                 auto ih = sm_manager_->ihs_.at(sm_manager_->get_ix_manager()->get_index_name(tab_name_, index.cols)).get();
                 char* new_key = new char[index.col_tot_len];
                 int offset = 0;
-                for (size_t i = 0; i < index.col_num; ++i) {
+                for (size_t i = 0; i < (size_t)index.col_num; ++i) {
                     memcpy(new_key + offset, new_rec.data + index.cols[i].offset, index.cols[i].len);
                     offset += index.cols[i].len;
                 }
-                ih->insert_entry(new_key, rid, context_->txn_);
+                page_id_t insert_result = ih->insert_entry(new_key, rid, context_->txn_);
                 delete[] new_key;
+                if (insert_result == IX_NO_PAGE) {
+                    // 唯一性约束冲突：回滚记录到原值，并重新插入旧索引 key
+                    fh_->update_record(rid, rec->data, context_);
+                    // 重新插入旧 key
+                    for (auto &rollback_index : tab_.indexes) {
+                        auto r_ih = sm_manager_->ihs_.at(
+                            sm_manager_->get_ix_manager()->get_index_name(tab_name_, rollback_index.cols)).get();
+                        char* old_key = new char[rollback_index.col_tot_len];
+                        int old_offset = 0;
+                        for (size_t m = 0; m < (size_t)rollback_index.col_num; ++m) {
+                            memcpy(old_key + old_offset, rec->data + rollback_index.cols[m].offset, rollback_index.cols[m].len);
+                            old_offset += rollback_index.cols[m].len;
+                        }
+                        r_ih->insert_entry(old_key, rid, context_->txn_);
+                        delete[] old_key;
+                    }
+                    throw InternalError("Duplicate key violates unique index constraint");
+                }
             }
             
             // WAL: 写UPDATE日志（old_rec 在上面已经保存为 *rec）

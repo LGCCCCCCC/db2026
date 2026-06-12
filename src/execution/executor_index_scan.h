@@ -183,110 +183,134 @@ class IndexScanExecutor : public AbstractExecutor {
             return;
         }
         
-        // 构建查询键
-        char* key = new char[index_meta_.col_tot_len];
-        memset(key, 0, index_meta_.col_tot_len);
+        // 用两个独立 buffer 分别保存下界键和上界键
+        char* lower_key = new char[index_meta_.col_tot_len];
+        char* upper_key = new char[index_meta_.col_tot_len];
+        memset(lower_key, 0, index_meta_.col_tot_len);
+        memset(upper_key, 0, index_meta_.col_tot_len);
         
-        // 根据条件构建查询范围
-        // 这里简化实现：只处理简单的等值查询和范围查询
+        // 按索引列顺序，逐列分析条件并填充键值
+        // lower_key：用于计算下界；upper_key：用于计算上界
+        // lower_op / upper_op：最终确定边界是开区间还是闭区间
+        CompOp lower_op = OP_GE;   // 默认下界闭区间
+        CompOp upper_op = OP_LE;   // 默认上界闭区间
         bool has_lower = false;
         bool has_upper = false;
-        CompOp lower_op = OP_EQ;
-        CompOp upper_op = OP_EQ;
-        int key_len = 0;
+        int lower_key_len = 0;     // lower_key 中已填充的字节数
+        int upper_key_len = 0;     // upper_key 中已填充的字节数
+        bool lower_stopped = false; // 是否遇到范围条件，停止继续匹配后续列
+        bool upper_stopped = false;
         
-        // 按索引列顺序构建键值
         for (size_t i = 0; i < index_meta_.col_num; ++i) {
             const auto& index_col = index_meta_.cols[i];
-            bool found = false;
             
-            // 查找对应的条件
+            // 在条件列表中查找与当前索引列对应的等值/范围条件
+            const Condition* eq_cond  = nullptr;
+            const Condition* gt_cond  = nullptr;  // > 或 >=
+            const Condition* lt_cond  = nullptr;  // < 或 <=
+            
             for (const auto& cond : conds_) {
-                if (cond.lhs_col.col_name == index_col.name && cond.is_rhs_val) {
-                    // 复制键值
-                    memcpy(key + key_len, cond.rhs_val.raw->data, index_col.len);
-                    key_len += index_col.len;
-                    
-                    if (cond.op == OP_EQ) {
-                        found = true;
-                    } else if (cond.op == OP_LT || cond.op == OP_LE) {
-                        has_upper = true;
-                        upper_op = cond.op;
-                        found = true;
-                    } else if (cond.op == OP_GT || cond.op == OP_GE) {
-                        has_lower = true;
-                        lower_op = cond.op;
-                        found = true;
-                    }
-                    break;
+                if (cond.lhs_col.col_name != index_col.name || !cond.is_rhs_val) continue;
+                if (cond.op == OP_EQ)                              eq_cond = &cond;
+                else if (cond.op == OP_GT || cond.op == OP_GE)    gt_cond = &cond;
+                else if (cond.op == OP_LT || cond.op == OP_LE)    lt_cond = &cond;
+            }
+            
+            // --- 填充 lower_key ---
+            if (!lower_stopped) {
+                if (eq_cond) {
+                    memcpy(lower_key + lower_key_len, eq_cond->rhs_val.raw->data, index_col.len);
+                    lower_key_len += index_col.len;
+                } else if (gt_cond) {
+                    memcpy(lower_key + lower_key_len, gt_cond->rhs_val.raw->data, index_col.len);
+                    lower_key_len += index_col.len;
+                    lower_op = gt_cond->op;   // OP_GT 或 OP_GE
+                    has_lower = true;
+                    lower_stopped = true;     // 范围条件后不再匹配后续列
+                } else {
+                    // 此列无下界条件，后续列也不能用索引
+                    lower_stopped = true;
                 }
             }
             
-            if (!found) {
-                // 最左匹配原则：如果某一列没有条件，后面的列也不能用
-                break;
+            // --- 填充 upper_key ---
+            if (!upper_stopped) {
+                if (eq_cond) {
+                    memcpy(upper_key + upper_key_len, eq_cond->rhs_val.raw->data, index_col.len);
+                    upper_key_len += index_col.len;
+                } else if (lt_cond) {
+                    memcpy(upper_key + upper_key_len, lt_cond->rhs_val.raw->data, index_col.len);
+                    upper_key_len += index_col.len;
+                    upper_op = lt_cond->op;   // OP_LT 或 OP_LE
+                    has_upper = true;
+                    upper_stopped = true;
+                } else {
+                    upper_stopped = true;
+                }
             }
-            // 最左匹配原则：如果当前列是范围条件（非等值），后面的列不能再用索引
-            if (has_lower || has_upper) {
-                break;
-            }
+            
+            // 若两侧均已停止匹配，提前退出
+            if (lower_stopped && upper_stopped) break;
         }
         
-        // 根据条件确定扫描范围
-        if (key_len == 0) {
-            // 没有任何索引列的条件，全表扫描
-            lower_ = ih_->leaf_begin();
-            upper_ = ih_->leaf_end();
-        } else {
-            // 计算匹配到了第几列
-            int matched_cols = 0;
-            int offset_check = 0;
-            for (size_t i = 0; i < index_meta_.cols.size(); i++) {
-                offset_check += index_meta_.cols[i].len;
-                if (offset_check <= key_len) matched_cols++;
+        // 计算 lower_key 已匹配到第几列（用于填充剩余列的极小/极大值）
+        auto calc_matched_cols = [&](int filled_len) -> int {
+            int matched = 0;
+            int acc = 0;
+            for (size_t i = 0; i < index_meta_.cols.size(); ++i) {
+                acc += index_meta_.cols[i].len;
+                if (acc <= filled_len) matched++;
                 else break;
             }
-            
-            // 根据操作符确定范围
-            if (!has_lower && !has_upper) {
-                // 全是等值查询
-                set_remaining_all_min(matched_cols, key);
-                lower_ = ih_->lower_bound(key);
-                set_remaining_all_max(matched_cols, key);
-                upper_ = ih_->upper_bound(key);
-            } else if (has_lower && !has_upper) {
-                // 只有下界
-                if (lower_op == OP_GT) {
-                    set_remaining_all_max(matched_cols, key);
-                    lower_ = ih_->upper_bound(key);
-                } else { // OP_GE
-                    set_remaining_all_min(matched_cols, key);
-                    lower_ = ih_->lower_bound(key);
-                }
-                upper_ = ih_->leaf_end();
-            } else if (!has_lower && has_upper) {
-                // 只有上界
-                lower_ = ih_->leaf_begin();
-                if (upper_op == OP_LT) {
-                    set_remaining_all_min(matched_cols, key);
-                    upper_ = ih_->lower_bound(key);
-                } else { // OP_LE
-                    set_remaining_all_max(matched_cols, key);
-                    upper_ = ih_->upper_bound(key);
-                }
-                // 安全检查：如果范围无效，改为全索引扫描
-                if (lower_.page_no < 2) {
-                    lower_ = ih_->leaf_begin();
-                }
+            return matched;
+        };
+        
+        int lower_matched = calc_matched_cols(lower_key_len);
+        int upper_matched = calc_matched_cols(upper_key_len);
+        
+        // --- 计算 lower_ ---
+        if (lower_key_len == 0 && !has_lower) {
+            // 没有任何下界条件
+            lower_ = ih_->leaf_begin();
+        } else if (has_lower) {
+            // 有显式的 > 或 >= 条件
+            set_remaining_all_max(lower_matched, lower_key);
+            if (lower_op == OP_GT) {
+                lower_ = ih_->upper_bound(lower_key);   // 严格大于：从 upper_bound 开始
             } else {
-                // 同时有上下界（范围查询）— 不应在修复后出现
-                // 因为范围条件后不再匹配后续列
-                lower_ = ih_->lower_bound(key);
-                upper_ = ih_->upper_bound(key);
+                // OP_GE：填充后续列为最小值，从 lower_bound 开始
+                set_remaining_all_min(lower_matched, lower_key);
+                lower_ = ih_->lower_bound(lower_key);
             }
+        } else {
+            // 全是等值列（lower_key 全填了具体值），填充后续列为最小值
+            set_remaining_all_min(lower_matched, lower_key);
+            lower_ = ih_->lower_bound(lower_key);
         }
         
-        delete[] key;
+        // --- 计算 upper_ ---
+        if (upper_key_len == 0 && !has_upper) {
+            // 没有任何上界条件
+            upper_ = ih_->leaf_end();
+        } else if (has_upper) {
+            // 有显式的 < 或 <= 条件
+            if (upper_op == OP_LT) {
+                // 严格小于：填充后续列为最小值，从 lower_bound 开始（不含该值）
+                set_remaining_all_min(upper_matched, upper_key);
+                upper_ = ih_->lower_bound(upper_key);
+            } else {
+                // OP_LE：填充后续列为最大值，从 upper_bound 开始（含该值）
+                set_remaining_all_max(upper_matched, upper_key);
+                upper_ = ih_->upper_bound(upper_key);
+            }
+        } else {
+            // 全是等值列，填充后续列为最大值
+            set_remaining_all_max(upper_matched, upper_key);
+            upper_ = ih_->upper_bound(upper_key);
+        }
+        
+        delete[] lower_key;
+        delete[] upper_key;
         
         // 创建扫描器
         scan_ = std::make_unique<IxScan>(ih_, lower_, upper_, sm_manager_->get_bpm());

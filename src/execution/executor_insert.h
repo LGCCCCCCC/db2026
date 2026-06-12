@@ -62,12 +62,31 @@ class InsertExecutor : public AbstractExecutor {
             auto ih = sm_manager_->ihs_.at(sm_manager_->get_ix_manager()->get_index_name(tab_name_, index.cols)).get();
             char* key = new char[index.col_tot_len];
             int offset = 0;
-            for(size_t i = 0; i < index.col_num; ++i) {
-                memcpy(key + offset, rec.data + index.cols[i].offset, index.cols[i].len);
-                offset += index.cols[i].len;
+            for(size_t j = 0; j < (size_t)index.col_num; ++j) {
+                memcpy(key + offset, rec.data + index.cols[j].offset, index.cols[j].len);
+                offset += index.cols[j].len;
             }
-            ih->insert_entry(key, rid_, context_->txn_);
+            page_id_t insert_result = ih->insert_entry(key, rid_, context_->txn_);
             delete[] key;
+            if (insert_result == IX_NO_PAGE) {
+                // 唯一性约束冲突，回滚已插入的记录
+                fh_->delete_record(rid_, context_);
+                // 回滚已成功插入的前面几个索引
+                for (size_t k = 0; k < i; ++k) {
+                    auto& rollback_index = tab_.indexes[k];
+                    auto rollback_ih = sm_manager_->ihs_.at(
+                        sm_manager_->get_ix_manager()->get_index_name(tab_name_, rollback_index.cols)).get();
+                    char* rollback_key = new char[rollback_index.col_tot_len];
+                    int rollback_offset = 0;
+                    for (size_t m = 0; m < (size_t)rollback_index.col_num; ++m) {
+                        memcpy(rollback_key + rollback_offset, rec.data + rollback_index.cols[m].offset, rollback_index.cols[m].len);
+                        rollback_offset += rollback_index.cols[m].len;
+                    }
+                    rollback_ih->delete_entry(rollback_key, context_->txn_);
+                    delete[] rollback_key;
+                }
+                throw InternalError("Duplicate key violates unique index constraint");
+            }
         }
         
         // MVCC: 创建新版本
