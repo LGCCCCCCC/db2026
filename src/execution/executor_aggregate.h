@@ -141,7 +141,7 @@ public:
                     } else if (lhs.type == TYPE_FLOAT) {
                         memcpy(&lhs.float_val, lhs.raw->data, sizeof(float));
                     }
-                    int cmp_result = ix_compare(lhs.raw->data, rhs.raw->data, lhs.type, lhs.str_val.size());
+                    int cmp_result = ix_compare(lhs.raw->data, rhs.raw->data, lhs.type, lhs.raw->size);
                     if (cmp_result < 0) {
                         memcpy(lhs.raw->data, rhs.raw->data, lhs.raw->size);
                         if (lhs.type == TYPE_INT) {
@@ -162,7 +162,7 @@ public:
                     } else if (lhs.type == TYPE_FLOAT) {
                         memcpy(&lhs.float_val, lhs.raw->data, sizeof(float));
                     }
-                    int cmp_result = ix_compare(lhs.raw->data, rhs.raw->data, lhs.type, lhs.str_val.size());
+                    int cmp_result = ix_compare(lhs.raw->data, rhs.raw->data, lhs.type, lhs.raw->size);
                     if (cmp_result > 0) {
                         memcpy(lhs.raw->data, rhs.raw->data, lhs.raw->size);
                         if (lhs.type == TYPE_INT) {
@@ -215,7 +215,7 @@ public:
                     } else if (lhs.type == TYPE_FLOAT) {
                         memcpy(&lhs.float_val, lhs.raw->data, sizeof(float));
                     }
-                    int cmp_result = ix_compare(lhs.raw->data, rhs.raw->data, lhs.type, lhs.str_val.size());
+                    int cmp_result = ix_compare(lhs.raw->data, rhs.raw->data, lhs.type, lhs.raw->size);
                     if (cmp_result < 0) {
                         memcpy(lhs.raw->data, rhs.raw->data, lhs.raw->size);
                         if (lhs.type == TYPE_INT) {
@@ -237,7 +237,7 @@ public:
                     } else if (lhs.type == TYPE_FLOAT) {
                         memcpy(&lhs.float_val, lhs.raw->data, sizeof(float));
                     }
-                    int cmp_result = ix_compare(lhs.raw->data, rhs.raw->data, lhs.type, lhs.str_val.size());
+                    int cmp_result = ix_compare(lhs.raw->data, rhs.raw->data, lhs.type, lhs.raw->size);
                     if (cmp_result > 0) {
                         memcpy(lhs.raw->data, rhs.raw->data, lhs.raw->size);
                         if (lhs.type == TYPE_INT) {
@@ -478,6 +478,9 @@ public:
     void beginTuple() override {
         ht_.hash_table_.clear();
         ht_.insertion_order_.clear();
+        ht_.avg_counts_.clear();
+        is_empty_table_ = false;
+        ordered_idx_ = 0;
         prev_->beginTuple();
 
         std::vector<Value> keys(group_by_indices_.size());
@@ -508,10 +511,13 @@ public:
                     keys.back().init_raw(sizeof(float));
                     memcpy(keys.back().raw->data, &a, sizeof(float));
                 } else if (col.type == TYPE_STRING) {
-                    std::string s(rm_record->data + col.offset, col.len);
+                    // trim to actual string length (remove null padding)
+                    const char* ptr = rm_record->data + col.offset;
+                    std::string s(ptr, strnlen(ptr, col.len));
                     keys.back().set_str(s);
                     keys.back().init_raw(col.len);
-                    memcpy(keys.back().raw->data, s.c_str(), col.len);
+                    memset(keys.back().raw->data, 0, col.len);
+                    memcpy(keys.back().raw->data, s.c_str(), s.size());
                 } else {
                     throw InternalError("Unexpected data type!");
                 }
@@ -703,6 +709,13 @@ public:
                             memset(record->data + offset, 0, sel_cols_[i].len);
                             offset += sel_cols_[i].len;
                         }
+                        break;
+                    }
+                    case AGG_AVG: {
+                        // 对于空表，AVG 返回 0.0
+                        float zero = 0.0f;
+                        memcpy(record->data + offset, &zero, sizeof(float));
+                        offset += sizeof(float);
                         break;
                     }
                     case AGG_COL:

@@ -46,7 +46,9 @@ class AbstractExecutor {
 
     std::vector<ColMeta>::const_iterator get_col(const std::vector<ColMeta> &rec_cols, const TabCol &target) {
         auto pos = std::find_if(rec_cols.begin(), rec_cols.end(), [&](const ColMeta &col) {
-            return col.tab_name == target.tab_name && col.name == target.col_name;
+            // 如果 target.tab_name 为空，只按列名匹配；否则两者都要匹配
+            return col.name == target.col_name &&
+                   (target.tab_name.empty() || col.tab_name == target.tab_name);
         });
         if (pos == rec_cols.end()) {
             throw ColumnNotFoundError(target.tab_name + '.' + target.col_name);

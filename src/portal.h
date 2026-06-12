@@ -127,13 +127,6 @@ class Portal
                         }
                     }
                     
-                    std::cerr << "DEBUG Portal: sel_cols.size() = " << sel_cols.size() << std::endl;
-                    for (size_t i = 0; i < sel_cols.size(); i++) {
-                        std::cerr << "  sel_cols[" << i << "]: tab_name=" << sel_cols[i].tab_name 
-                                  << ", col_name=" << sel_cols[i].col_name 
-                                  << ", alias=" << sel_cols[i].alias << std::endl;
-                    }
-                    
                     std::unique_ptr<AbstractExecutor> root= convert_plan_executor(x->subplan_, context);
                     return std::make_shared<PortalStmt>(PORTAL_ONE_SELECT, std::move(sel_cols), std::move(root), plan);
                 }
