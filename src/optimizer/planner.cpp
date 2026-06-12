@@ -552,8 +552,24 @@ std::shared_ptr<Plan> Planner::generate_select_plan(std::shared_ptr<Query> query
     return plannerRoot;
 }
 
-// 投影下推实现
+// 投影下推实现：穿透 Sort/MultiSort/Limit 包裹层，找到底层 Join 并下推
 std::shared_ptr<Plan> Planner::apply_projection_pushdown(std::shared_ptr<Plan> plan, const std::vector<TabCol>& required_cols) {
+    // 穿透 MultiSortPlan
+    if (auto msort_plan = std::dynamic_pointer_cast<MultiSortPlan>(plan)) {
+        msort_plan->subplan_ = apply_projection_pushdown(msort_plan->subplan_, required_cols);
+        return plan;
+    }
+    // 穿透 SortPlan
+    if (auto sort_plan = std::dynamic_pointer_cast<SortPlan>(plan)) {
+        sort_plan->subplan_ = apply_projection_pushdown(sort_plan->subplan_, required_cols);
+        return plan;
+    }
+    // 穿透 LimitPlan
+    if (auto limit_plan = std::dynamic_pointer_cast<LimitPlan>(plan)) {
+        limit_plan->subplan_ = apply_projection_pushdown(limit_plan->subplan_, required_cols);
+        return plan;
+    }
+
     if (auto join_plan = std::dynamic_pointer_cast<JoinPlan>(plan)) {
         // 收集左右子树需要的列
         std::vector<TabCol> left_cols, right_cols;

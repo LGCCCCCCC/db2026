@@ -341,8 +341,27 @@ void QlManager::execute_and_collect_stats(std::shared_ptr<Plan> plan, Context *c
 
 // 辅助函数：递归收集统计信息
 void QlManager::collect_stats_helper(std::shared_ptr<Plan> plan, Context *context) {
+    // 穿透 Sort / MultiSort / Limit（这些节点不改变行数，直接透传给子节点统计）
+    if (auto msort_plan = std::dynamic_pointer_cast<MultiSortPlan>(plan)) {
+        collect_stats_helper(msort_plan->subplan_, context);
+        plan->rows_ = msort_plan->subplan_->rows_;
+        return;
+    }
+    if (auto sort_plan = std::dynamic_pointer_cast<SortPlan>(plan)) {
+        collect_stats_helper(sort_plan->subplan_, context);
+        plan->rows_ = sort_plan->subplan_->rows_;
+        return;
+    }
+    if (auto limit_plan = std::dynamic_pointer_cast<LimitPlan>(plan)) {
+        collect_stats_helper(limit_plan->subplan_, context);
+        // Limit 输出行数不超过 limit 值
+        plan->rows_ = std::min(limit_plan->subplan_->rows_, (size_t)limit_plan->limit_);
+        return;
+    }
+
     if (auto proj_plan = std::dynamic_pointer_cast<ProjectionPlan>(plan)) {
         // Project: 递归处理子节点，然后继承子节点的行数
+        // Project 不过滤行，只选择列，行数等于子节点行数
         collect_stats_helper(proj_plan->subplan_, context);
         proj_plan->rows_ = proj_plan->subplan_->rows_;
     }
@@ -350,18 +369,16 @@ void QlManager::collect_stats_helper(std::shared_ptr<Plan> plan, Context *contex
         // Join: 需要特殊处理以统计嵌套循环的重复访问
         Portal portal(sm_manager_);
         
-        // 1. 递归统计左子树（外表）- 只统计一次
+        // 1. 递归统计左子树（外表）- 只统计一次，得到单次扫描行数
         collect_stats_helper(join_plan->left_, context);
         size_t left_base_rows = join_plan->left_->rows_;
         
-        // 2. 递归统计右子树（内表）- 单次扫描的统计
+        // 2. 递归统计右子树（内表）- 得到单次扫描行数
         collect_stats_helper(join_plan->right_, context);
-        size_t right_base_rows = join_plan->right_->rows_;
         
         // 3. 根据是否使用INLJ来决定右子树的统计方式
         if (join_plan->use_index_join_) {
             // INLJ: 右侧 IndexScan rows 只统计命中的行数
-            // 执行 INLJ 来统计实际命中行数
             size_t join_rows = 0;
             size_t right_hits = 0;
             {
@@ -385,7 +402,7 @@ void QlManager::collect_stats_helper(std::shared_ptr<Plan> plan, Context *contex
             update_scan_rows(join_plan->right_, right_hits);
         } else {
             // NLJ: 内表被外表的每一行重复扫描
-            // 总访问次数 = 单次行数 × 外表行数
+            // 右子树的 rows 按题目要求 = 左侧输入行数 × 右侧单次执行行数
             multiply_row_counts(join_plan->right_, left_base_rows);
             
             // 4. 执行 join 统计输出行数
@@ -410,8 +427,7 @@ void QlManager::collect_stats_helper(std::shared_ptr<Plan> plan, Context *contex
         }
     }
     else if (auto filter_plan = std::dynamic_pointer_cast<FilterPlan>(plan)) {
-        // Filter: 先统计子节点（Scan），记录单次扫描行数，再统计过滤后单次输出行数
-        // 注意：NLJ 外层会调用 multiply_row_counts 来统一做倍增，这里只统计单次行数
+        // Filter: 先统计子节点（Scan）单次扫描行数，再统计单次过滤后输出行数
         collect_stats_helper(filter_plan->subplan_, context);
         
         // 执行单次 Filter 来统计过滤后输出行数
@@ -430,7 +446,7 @@ void QlManager::collect_stats_helper(std::shared_ptr<Plan> plan, Context *contex
         filter_plan->rows_ = filter_output;
     }
     else if (auto scan_plan = std::dynamic_pointer_cast<ScanPlan>(plan)) {
-        // Scan: 统计扫描的行数
+        // Scan: 统计扫描的行数（单次）
         Portal portal(sm_manager_);
         auto scan_exec = portal.convert_plan_executor(scan_plan, context);
         
@@ -465,6 +481,17 @@ std::string QlManager::get_display_name(const std::string& table_name, const std
 std::string QlManager::format_plan_recursive(std::shared_ptr<Plan> plan, int depth, bool with_stats, const std::map<std::string, std::string>& table_to_alias) {
     std::stringstream ss;
     std::string indent(depth, '\t');
+
+    // 穿透 Sort / MultiSort / Limit（题目只要求输出四种节点：Scan/Filter/Project/Join）
+    if (auto msort_plan = std::dynamic_pointer_cast<MultiSortPlan>(plan)) {
+        return format_plan_recursive(msort_plan->subplan_, depth, with_stats, table_to_alias);
+    }
+    if (auto sort_plan = std::dynamic_pointer_cast<SortPlan>(plan)) {
+        return format_plan_recursive(sort_plan->subplan_, depth, with_stats, table_to_alias);
+    }
+    if (auto limit_plan = std::dynamic_pointer_cast<LimitPlan>(plan)) {
+        return format_plan_recursive(limit_plan->subplan_, depth, with_stats, table_to_alias);
+    }
     
     if (auto proj_plan = std::dynamic_pointer_cast<ProjectionPlan>(plan)) {
         ss << indent << "Project(columns=[";
@@ -629,6 +656,12 @@ void QlManager::reset_row_counts(std::shared_ptr<Plan> plan) {
     } else if (auto join_plan = std::dynamic_pointer_cast<JoinPlan>(plan)) {
         reset_row_counts(join_plan->left_);
         reset_row_counts(join_plan->right_);
+    } else if (auto sort_plan = std::dynamic_pointer_cast<SortPlan>(plan)) {
+        reset_row_counts(sort_plan->subplan_);
+    } else if (auto msort_plan = std::dynamic_pointer_cast<MultiSortPlan>(plan)) {
+        reset_row_counts(msort_plan->subplan_);
+    } else if (auto limit_plan = std::dynamic_pointer_cast<LimitPlan>(plan)) {
+        reset_row_counts(limit_plan->subplan_);
     }
 }
 
