@@ -35,6 +35,7 @@ class NestedLoopJoinExecutor : public AbstractExecutor {
     bool is_end_;
     
     std::unique_ptr<RmRecord> left_rec_;        // 当前左表记录
+    std::unique_ptr<RmRecord> right_rec_cache_; // 当前匹配的右表记录（缓存）
 
    public:
     NestedLoopJoinExecutor(std::unique_ptr<AbstractExecutor> left, std::unique_ptr<AbstractExecutor> right, 
@@ -54,8 +55,6 @@ class NestedLoopJoinExecutor : public AbstractExecutor {
 
     /**
      * beginTuple: 初始化并找到第一条满足条件的记录
-     * 
-     * 左表为外层循环（驱动表），右表为内层循环（被驱动表）
      */
     void beginTuple() override {
         is_end_ = false;
@@ -65,6 +64,10 @@ class NestedLoopJoinExecutor : public AbstractExecutor {
             return;
         }
         left_rec_ = left_->Next();
+        if (!left_rec_) {
+            is_end_ = true;
+            return;
+        }
         right_->beginTuple();
         
         // 找到第一条满足条件的记录
@@ -83,13 +86,12 @@ class NestedLoopJoinExecutor : public AbstractExecutor {
 
     std::unique_ptr<RmRecord> Next() override {
         if (is_end_) return nullptr;
+        if (!left_rec_ || !right_rec_cache_) return nullptr;
         
-        auto right_rec = right_->Next();
-        
-        // 拼接左右记录
+        // 拼接左右记录（使用缓存的右表记录）
         auto join_rec = std::make_unique<RmRecord>(len_);
         memcpy(join_rec->data, left_rec_->data, left_->tupleLen());
-        memcpy(join_rec->data + left_->tupleLen(), right_rec->data, right_->tupleLen());
+        memcpy(join_rec->data + left_->tupleLen(), right_rec_cache_->data, right_->tupleLen());
         
         return join_rec;
     }
@@ -113,9 +115,9 @@ class NestedLoopJoinExecutor : public AbstractExecutor {
         while (!is_end_) {
             // 遍历右表
             while (!right_->is_end()) {
-                // 检查当前 (left_rec_, right_current) 是否满足条件
                 auto right_rec = right_->Next();
                 if (right_rec && eval_join_conds(left_rec_.get(), right_rec.get())) {
+                    right_rec_cache_ = std::move(right_rec);  // 缓存匹配的右表记录
                     return;  // 找到匹配
                 }
                 right_->nextTuple();
@@ -128,6 +130,10 @@ class NestedLoopJoinExecutor : public AbstractExecutor {
                 return;
             }
             left_rec_ = left_->Next();
+            if (!left_rec_) {
+                is_end_ = true;
+                return;
+            }
             // 重置右表扫描
             right_->beginTuple();
         }

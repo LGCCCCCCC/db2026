@@ -390,20 +390,15 @@ std::shared_ptr<Plan> Planner::make_one_rel(std::shared_ptr<Query> query)
                                                                     std::vector<Condition>());
             } else if(left_need_to_join_executors != nullptr || right_need_to_join_executors != nullptr) {
                 if(isneedreverse) {
-                    // 新表在右侧，swap 条件方向使新表作为外表（左）
-                    std::map<CompOp, CompOp> swap_op = {
-                        {OP_EQ, OP_EQ}, {OP_NE, OP_NE}, {OP_LT, OP_GT}, {OP_GT, OP_LT},
-                        {OP_LE, OP_GE}, {OP_GE, OP_LE},
-                    };
-                    std::swap(it->lhs_col, it->rhs_col);
-                    it->op = swap_op.at(it->op);
+                    // 新表在右侧（rhs_col 所在表），条件方向不需要 swap
+                    // 因为下面已有结果在左、新表在右，条件方向保持不变
                     left_need_to_join_executors = std::move(right_need_to_join_executors);
                 }
                 std::vector<Condition> join_conds{*it};
-                // 新表作为外表（左），已有结果作为内表（右）
+                // 已有结果作为外表（左），新表作为内表（右）—— 符合左深树规范
                 table_join_executors = std::make_shared<JoinPlan>(T_NestLoop,
-                                                                    std::move(left_need_to_join_executors),
-                                                                    std::move(table_join_executors), join_conds);
+                                                                    std::move(table_join_executors),
+                                                                    std::move(left_need_to_join_executors), join_conds);
                 // 检查是否可以使用 INLJ
                 if (auto jp = std::dynamic_pointer_cast<JoinPlan>(table_join_executors)) {
                     check_index_join(jp);
@@ -419,12 +414,12 @@ std::shared_ptr<Plan> Planner::make_one_rel(std::shared_ptr<Query> query)
         scantbl[0] = 1;
     }
 
-    // 连接剩余表（新表作为外表/左，已有结果作为内表/右）
+    // 连接剩余表（已有结果作为外表/左，新表作为内表/右）—— 符合左深树规范
     for (size_t i = 0; i < tables.size(); i++) {
         if(scantbl[i] == -1) {
             table_join_executors = std::make_shared<JoinPlan>(T_NestLoop,
-                                                    std::move(table_scan_executors[i]),
                                                     std::move(table_join_executors),
+                                                    std::move(table_scan_executors[i]),
                                                     std::vector<Condition>());
         }
     }

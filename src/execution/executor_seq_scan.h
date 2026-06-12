@@ -114,8 +114,8 @@ class SeqScanExecutor : public AbstractExecutor {
         if (scan_ == nullptr || scan_->is_end()) {
             return nullptr;
         }
-        // 每次 Next() 都从 MVCC 获取当前 rid 的可见版本
-        return get_mvcc_record(rid_);
+        // 返回在 beginTuple/nextTuple 中已缓存的 MVCC 版本（避免重复读取）
+        return std::move(mvcc_current_rec_);
     }
     
     bool is_end() const override {

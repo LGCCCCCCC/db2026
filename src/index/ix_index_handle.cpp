@@ -41,7 +41,9 @@ int IxNodeHandle::lower_bound(const char *target) const {
  */
 int IxNodeHandle::upper_bound(const char *target) const {
     // 二分查找第一个>target的key
-    int l = 0, r = page_hdr->num_key;
+    // 注意：从 l=1 开始，是因为内部节点的第0个 key 是占位符，
+    // 所有比 key[0] 小的值都走第0个子节点，不需要比较 key[0]。
+    int l = 1, r = page_hdr->num_key;
     while (l < r) {
         int mid = (l + r) >> 1;
         int cmp = ix_compare(target, get_key(mid), file_hdr->col_types_, file_hdr->col_lens_);
@@ -664,14 +666,28 @@ Iid IxIndexHandle::lower_bound(const char *key) {
 }
 
 /**
- * @brief FindLeafPage + upper_bound
- *
- * @param key
- * @return Iid
+ * @brief FindLeafPage + upper_bound（叶子节点版）
+ * 返回叶子节点中第一个 > key 的位置的 Iid。
+ * 
+ * 注意：IxNodeHandle::upper_bound 从 l=1 开始，是为内部节点设计的。
+ * 叶子节点需要从 l=0 开始，所以这里在叶子上直接做二分查找。
  */
 Iid IxIndexHandle::upper_bound(const char *key) {
     auto [leaf_node, is_root_locked] = find_leaf_page(key, Operation::FIND, nullptr, false);
-    int pos = leaf_node->upper_bound(key);
+    
+    // 叶子节点的 upper_bound：第一个 > key 的位置，从 l=0 开始
+    int l = 0, r = leaf_node->get_size();
+    while (l < r) {
+        int mid = (l + r) >> 1;
+        int cmp = ix_compare(key, leaf_node->get_key(mid),
+                             file_hdr_->col_types_, file_hdr_->col_lens_);
+        if (cmp < 0) {
+            r = mid;
+        } else {
+            l = mid + 1;
+        }
+    }
+    int pos = l;
     
     Iid iid;
     if (pos == leaf_node->get_size()) {
