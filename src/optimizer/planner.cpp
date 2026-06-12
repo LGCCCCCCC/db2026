@@ -482,7 +482,7 @@ std::shared_ptr<Plan> Planner::apply_projection_pushdown(std::shared_ptr<Plan> p
             }
         }
         
-        // 添加连接条件中使用的列
+        // 添加当前层 join 条件中使用的列（必须在子树中保留）
         for (const auto& cond : join_plan->conds_) {
             if (left_tables.count(cond.lhs_col.tab_name)) {
                 left_cols.push_back(cond.lhs_col);
@@ -502,22 +502,22 @@ std::shared_ptr<Plan> Planner::apply_projection_pushdown(std::shared_ptr<Plan> p
         remove_duplicate_cols(left_cols);
         remove_duplicate_cols(right_cols);
         
-        // 为 Join 的子树包裹 ProjectionPlan
-        // 但如果子树本身是 JoinPlan，不需要包裹（直接递归下推）
+        // 递归处理左子树
         if (!left_cols.empty()) {
             auto left_inner = apply_projection_pushdown(join_plan->left_, left_cols);
             if (std::dynamic_pointer_cast<JoinPlan>(left_inner)) {
-                // 子树是 Join，不包裹 Project
+                // 子树是 Join，不包裹 Project（递归下推已在内部处理）
                 join_plan->left_ = left_inner;
             } else {
+                // 子树是 Scan 或 FilterPlan（谓词下推后），包裹 Project
                 join_plan->left_ = std::make_shared<ProjectionPlan>(T_Projection, left_inner, left_cols);
             }
         }
         
+        // 递归处理右子树
         if (!right_cols.empty()) {
             auto right_inner = apply_projection_pushdown(join_plan->right_, right_cols);
             if (std::dynamic_pointer_cast<JoinPlan>(right_inner)) {
-                // 子树是 Join，不包裹 Project
                 join_plan->right_ = right_inner;
             } else {
                 join_plan->right_ = std::make_shared<ProjectionPlan>(T_Projection, right_inner, right_cols);
@@ -527,6 +527,7 @@ std::shared_ptr<Plan> Planner::apply_projection_pushdown(std::shared_ptr<Plan> p
         return join_plan;
     }
     
+    // 非 Join 节点直接返回（FilterPlan / ScanPlan 叶子节点）
     return plan;
 }
 

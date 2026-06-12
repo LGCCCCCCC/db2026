@@ -543,11 +543,8 @@ std::string QlManager::format_plan_recursive(std::shared_ptr<Plan> plan, int dep
         
         std::set<std::string> table_set;
         collect_table_names(join_plan, table_set);
-        // 将真实表名转为别名（有别名用别名，没有用原名），再排序输出
-        std::vector<std::string> tables;
-        for (const auto& t : table_set) {
-            tables.push_back(get_display_name(t, table_to_alias));
-        }
+        // tables 列表输出真实表名（按字典序排序），不使用别名
+        std::vector<std::string> tables(table_set.begin(), table_set.end());
         std::sort(tables.begin(), tables.end());
         
         for (size_t i = 0; i < tables.size(); i++) {
@@ -621,7 +618,10 @@ std::string QlManager::value_to_str(const Value& val) {
     if (val.type == TYPE_INT) {
         ss << val.int_val;
     } else if (val.type == TYPE_FLOAT) {
-        ss << val.float_val;
+        // 与 SQL 原始格式保持一致：去掉尾随零
+        char buf[64];
+        snprintf(buf, sizeof(buf), "%g", (double)val.float_val);
+        ss << buf;
     } else if (val.type == TYPE_STRING) {
         ss << "'" << std::string(val.str_val) << "'";
     }
