@@ -201,8 +201,6 @@ void SmManager::create_table(const std::string& tab_name, const std::vector<ColD
         throw TableExistsError(tab_name);
     }
     
-    std::cerr << "DEBUG create_table: Creating table " << tab_name << std::endl;
-    
     // Create table meta
     int curr_offset = 0;
     TabMeta tab;
@@ -218,8 +216,6 @@ void SmManager::create_table(const std::string& tab_name, const std::vector<ColD
         tab.cols.push_back(col);
     }
     
-    std::cerr << "DEBUG create_table: New table has " << tab.indexes.size() << " indexes (should be 0)" << std::endl;
-    
     // Create & open record file
     int record_size = curr_offset;  // record_size就是col meta所占的大小（表的元数据也是以记录的形式进行存储的）
     rm_manager_->create_file(tab_name, record_size);
@@ -228,9 +224,6 @@ void SmManager::create_table(const std::string& tab_name, const std::vector<ColD
     fhs_.emplace(tab_name, rm_manager_->open_file(tab_name));
 
     flush_meta();
-    
-    std::cerr << "DEBUG create_table: After flush, table " << tab_name 
-              << " has " << db_.tabs_[tab_name].indexes.size() << " indexes" << std::endl;
 }
 
 /**
@@ -245,14 +238,9 @@ void SmManager::drop_table(const std::string& tab_name, Context* context) {
     
     TabMeta &tab = db_.get_table(tab_name);
     
-    std::cerr << "DEBUG drop_table: Dropping table " << tab_name 
-              << " with " << tab.indexes.size() << " indexes" << std::endl;
-    
     // 删除表上的所有索引
     for (auto &index : tab.indexes) {
         auto index_name = ix_manager_->get_index_name(tab_name, index.cols);
-        
-        std::cerr << "DEBUG drop_table: Deleting index " << index_name << std::endl;
         
         // 先关闭索引句柄（如果打开的话）
         if (ihs_.count(index_name) > 0) {
@@ -280,13 +268,8 @@ void SmManager::drop_table(const std::string& tab_name, Context* context) {
     // 从数据库元数据中删除表信息
     db_.tabs_.erase(tab_name);
     
-    std::cerr << "DEBUG drop_table: After erase, is_table(" << tab_name << ")=" 
-              << db_.is_table(tab_name) << std::endl;
-    
     // 刷新元数据到磁盘
     flush_meta();
-    
-    std::cerr << "DEBUG drop_table: Completed" << std::endl;
 }
 
 /**
@@ -299,28 +282,14 @@ void SmManager::create_index(const std::string& tab_name, const std::vector<std:
     // 异常情况检查放前面
     auto& table_meta = db_.get_table(tab_name);
     
-    // 调试：输出当前表的索引数量
-    std::cerr << "DEBUG create_index: table=" << tab_name 
-              << ", existing indexes=" << table_meta.indexes.size() << std::endl;
-    for (size_t i = 0; i < table_meta.indexes.size(); ++i) {
-        std::cerr << "  Index " << i << ": col_num=" << table_meta.indexes[i].col_num;
-        for (const auto& col : table_meta.indexes[i].cols) {
-            std::cerr << " " << col.name;
-        }
-        std::cerr << std::endl;
-    }
-    
     // 检查索引是否已存在（优先检查元数据）
     if (table_meta.is_index(col_names)) {
-        std::cerr << "DEBUG: Index found in metadata!" << std::endl;
         throw IndexExistsError(tab_name, col_names);
     }
     
     // 如果磁盘上有残留文件但元数据中没有，先删除残留文件
     auto&& ix_name = ix_manager_->get_index_name(tab_name, col_names);
-    std::cerr << "DEBUG: Checking disk file: " << ix_name << std::endl;
     if (disk_manager_->is_file(ix_name)) {
-        std::cerr << "DEBUG: Found residual index file, deleting: " << ix_name << std::endl;
         // 构建 col_metas 用于删除
         std::vector<ColMeta> temp_cols;
         for (auto& col_name : col_names) {
@@ -328,20 +297,14 @@ void SmManager::create_index(const std::string& tab_name, const std::vector<std:
         }
         try {
             ix_manager_->destroy_index(tab_name, temp_cols);
-            std::cerr << "DEBUG: destroy_index() called successfully" << std::endl;
             
             // 验证文件是否真的被删除
             if (disk_manager_->is_file(ix_name)) {
-                std::cerr << "ERROR: File still exists after destroy_index()!" << std::endl;
                 throw InternalError("Failed to delete residual index file: " + ix_name);
             }
-            std::cerr << "DEBUG: Residual file deleted and verified" << std::endl;
         } catch (const std::exception& e) {
-            std::cerr << "ERROR: destroy_index() failed: " << e.what() << std::endl;
             throw;
         }
-    } else {
-        std::cerr << "DEBUG: No residual file found, proceeding with creation" << std::endl;
     }
     
     // 构建索引列元数据
@@ -357,22 +320,15 @@ void SmManager::create_index(const std::string& tab_name, const std::vector<std:
     // create_index() 调用 create_file() 不会覆盖已存在的文件
     // 如果文件已存在，create_file() 会抛出异常或者使用旧文件
     std::string actual_ix_name = ix_manager_->get_index_name(tab_name, col_metas);
-    std::cerr << "DEBUG: Actual index filename will be: " << actual_ix_name << std::endl;
     if (disk_manager_->is_file(actual_ix_name)) {
-        std::cerr << "WARNING: Deleting existing index file before create: " << actual_ix_name << std::endl;
         disk_manager_->destroy_file(actual_ix_name);
-        std::cerr << "DEBUG: Old file deleted" << std::endl;
     }
     
     // 创建索引文件
-    std::cerr << "DEBUG: Calling ix_manager_->create_index()" << std::endl;
     ix_manager_->create_index(tab_name, col_metas);
-    std::cerr << "DEBUG: Calling ix_manager_->open_index()" << std::endl;
     auto&& ih = ix_manager_->open_index(tab_name, col_metas);
     
     auto&& fh = fhs_[tab_name];
-    
-    std::cerr << "DEBUG: Starting to scan table and insert into index" << std::endl;
     
     // 扫描表，构建索引
     int offset = 0;
@@ -387,15 +343,9 @@ void SmManager::create_index(const std::string& tab_name, const std::vector<std:
             offset += col_meta.len;
         }
         
-        // 打印要插入的键值
-        if (col_metas[0].type == TYPE_INT) {
-            std::cerr << "DEBUG: Inserting key #" << record_count << ": " << *(int*)key << std::endl;
-        }
-        
         // 插入B+树，检查唯一性
         page_id_t result = ih->insert_entry(key, rid, context->txn_);
         if (result == IX_NO_PAGE) {
-            std::cerr << "ERROR: Duplicate key detected at record #" << record_count << std::endl;
             // 释放内存
             delete[] key;
             // 重复了，回滚
@@ -408,8 +358,6 @@ void SmManager::create_index(const std::string& tab_name, const std::vector<std:
     // 释放内存
     delete[] key;
     
-    std::cerr << "DEBUG: Successfully inserted " << record_count << " records into index" << std::endl;
-    
     // 更新表元索引数据
     IndexMeta index_meta;
     index_meta.tab_name = tab_name;
@@ -417,8 +365,6 @@ void SmManager::create_index(const std::string& tab_name, const std::vector<std:
     index_meta.col_num = static_cast<int>(col_names.size());
     index_meta.cols = col_metas;
     table_meta.indexes.push_back(index_meta);
-    
-    std::cerr << "DEBUG: Added index metadata, now table has " << table_meta.indexes.size() << " indexes" << std::endl;
     
     // 插入索引句柄
     ihs_[ix_name] = std::move(ih);

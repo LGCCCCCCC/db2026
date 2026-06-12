@@ -76,11 +76,6 @@ std::shared_ptr<Query> Analyze::do_analyze(std::shared_ptr<ast::TreeNode> parse)
         for (auto &bound_expr : x->select_list) {
             TabCol sel_col = {.tab_name = bound_expr->col->tab_name, .col_name = bound_expr->col->col_name};
             
-            std::cerr << "DEBUG analyze: Processing select_list item - tab_name='" << sel_col.tab_name 
-                      << "' col_name='" << sel_col.col_name 
-                      << "' agg_type=" << bound_expr->type 
-                      << "' alias='" << bound_expr->alias << "'" << std::endl;
-            
             // 如果列有表名/别名前缀，将别名转换为真实表名
             if (!sel_col.tab_name.empty() && alias_to_table.count(sel_col.tab_name)) {
                 sel_col.tab_name = alias_to_table[sel_col.tab_name];
@@ -277,14 +272,6 @@ std::shared_ptr<Query> Analyze::do_analyze(std::shared_ptr<ast::TreeNode> parse)
 
 
 TabCol Analyze::check_column(const std::vector<ColMeta> &all_cols, TabCol target) {
-    std::cerr << "DEBUG check_column: Looking for tab_name='" << target.tab_name 
-              << "' col_name='" << target.col_name << "'" << std::endl;
-    std::cerr << "DEBUG check_column: all_cols.size()=" << all_cols.size() << std::endl;
-    for (size_t i = 0; i < all_cols.size(); i++) {
-        std::cerr << "  all_cols[" << i << "]: tab_name='" << all_cols[i].tab_name 
-                  << "' name='" << all_cols[i].name << "'" << std::endl;
-    }
-    
     if (target.tab_name.empty()) {
         // Table name not specified, infer table name from column name
         std::string tab_name;
@@ -317,20 +304,11 @@ TabCol Analyze::check_column(const std::vector<ColMeta> &all_cols, TabCol target
 }
 
 void Analyze::get_all_cols(const std::vector<std::string> &tab_names, std::vector<ColMeta> &all_cols) {
-    std::cerr << "DEBUG get_all_cols: tab_names.size()=" << tab_names.size() << std::endl;
     for (auto &sel_tab_name : tab_names) {
-        std::cerr << "DEBUG get_all_cols: Getting columns for table '" << sel_tab_name << "'" << std::endl;
         // 这里db_不能写成get_db(), 注意要传指针
         const auto &sel_tab_cols = sm_manager_->db_.get_table(sel_tab_name).cols;
-        std::cerr << "DEBUG get_all_cols: Table '" << sel_tab_name << "' has " << sel_tab_cols.size() << " columns" << std::endl;
-        for (size_t i = 0; i < sel_tab_cols.size(); i++) {
-            std::cerr << "  Column[" << i << "]: name='" << sel_tab_cols[i].name 
-                      << "' tab_name='" << sel_tab_cols[i].tab_name 
-                      << "' type=" << sel_tab_cols[i].type << std::endl;
-        }
         all_cols.insert(all_cols.end(), sel_tab_cols.begin(), sel_tab_cols.end());
     }
-    std::cerr << "DEBUG get_all_cols: Total all_cols.size()=" << all_cols.size() << std::endl;
 }
 
 void Analyze::get_clause(const std::vector<std::shared_ptr<ast::BinaryExpr>> &sv_conds, std::vector<Condition> &conds) {

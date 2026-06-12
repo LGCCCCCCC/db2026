@@ -229,15 +229,6 @@ void QlManager::select_from(std::unique_ptr<AbstractExecutor> executorTreeRoot, 
     // Print records
     size_t num_rec = 0;
     // 执行query_plan
-    
-    std::cerr << "DEBUG select_from: sel_cols.size()=" << sel_cols.size() 
-              << ", executorTreeRoot->cols().size()=" << executorTreeRoot->cols().size() << std::endl;
-    for (size_t i = 0; i < executorTreeRoot->cols().size(); i++) {
-        const auto& col = executorTreeRoot->cols()[i];
-        std::cerr << "  executorTreeRoot->cols()[" << i << "]: offset=" << col.offset 
-                  << ", len=" << col.len << ", type=" << col.type << ", name=" << col.name << std::endl;
-    }
-    
     for (executorTreeRoot->beginTuple(); !executorTreeRoot->is_end(); executorTreeRoot->nextTuple()) {
         auto Tuple = executorTreeRoot->Next();
         
@@ -252,24 +243,18 @@ void QlManager::select_from(std::unique_ptr<AbstractExecutor> executorTreeRoot, 
             std::string col_str;
             char *rec_buf = Tuple->data + col.offset;
             
-            std::cerr << "DEBUG select_from: Reading col[" << col_idx << "] from offset=" << col.offset 
-                      << ", type=" << col.type << std::endl;
-            
             if (col.type == TYPE_INT) {
                 int val = *(int *)rec_buf;
                 col_str = std::to_string(val);
-                std::cerr << "  INT value=" << val << std::endl;
             } else if (col.type == TYPE_FLOAT) {
                 float val = *(float *)rec_buf;
                 // 使用智能格式化：去掉尾随零，保留有效数字
                 char buf[64];
                 snprintf(buf, sizeof(buf), "%f", static_cast<double>(val));
                 col_str = buf;
-                std::cerr << "  FLOAT value=" << val << std::endl;
             } else if (col.type == TYPE_STRING) {
                 col_str = std::string((char *)rec_buf, col.len);
                 col_str.resize(strlen(col_str.c_str()));
-                std::cerr << "  STRING value=" << col_str << std::endl;
             }
             columns.push_back(col_str);
         }
@@ -360,7 +345,6 @@ void QlManager::collect_stats_helper(std::shared_ptr<Plan> plan, Context *contex
         // Project: 递归处理子节点，然后继承子节点的行数
         collect_stats_helper(proj_plan->subplan_, context);
         proj_plan->rows_ = proj_plan->subplan_->rows_;
-        std::cerr << "DEBUG: Project inherits rows = " << proj_plan->rows_ << " from subplan" << std::endl;
     }
     else if (auto join_plan = std::dynamic_pointer_cast<JoinPlan>(plan)) {
         // Join: 需要特殊处理以统计嵌套循环的重复访问
@@ -424,17 +408,13 @@ void QlManager::collect_stats_helper(std::shared_ptr<Plan> plan, Context *contex
             
             join_plan->rows_ = join_rows;
         }
-        
-        std::cerr << "DEBUG: Join stats - left_base=" << left_base_rows 
-                  << ", right_base=" << right_base_rows 
-                  << ", use_inlj=" << join_plan->use_index_join_
-                  << ", join_output=" << join_plan->rows_ << std::endl;
     }
     else if (auto filter_plan = std::dynamic_pointer_cast<FilterPlan>(plan)) {
-        // Filter: 先统计子节点（Scan），然后统计过滤后的行数
+        // Filter: 先统计子节点（Scan），记录单次扫描行数，再统计过滤后单次输出行数
+        // 注意：NLJ 外层会调用 multiply_row_counts 来统一做倍增，这里只统计单次行数
         collect_stats_helper(filter_plan->subplan_, context);
         
-        // 执行 Filter 来统计输出行数
+        // 执行单次 Filter 来统计过滤后输出行数
         Portal portal(sm_manager_);
         auto filter_exec = std::make_unique<FilterExecutor>(
             portal.convert_plan_executor(filter_plan->subplan_, context),
@@ -445,6 +425,8 @@ void QlManager::collect_stats_helper(std::shared_ptr<Plan> plan, Context *contex
         for (filter_exec->beginTuple(); !filter_exec->is_end(); filter_exec->nextTuple()) {
             filter_output++;
         }
+        // 此处设置单次过滤行数，若此节点作为 NLJ 内表，
+        // 后续 multiply_row_counts 会将其与子 Scan 的 rows_ 一起乘以外表行数
         filter_plan->rows_ = filter_output;
     }
     else if (auto scan_plan = std::dynamic_pointer_cast<ScanPlan>(plan)) {
@@ -491,10 +473,11 @@ std::string QlManager::format_plan_recursive(std::shared_ptr<Plan> plan, int dep
             // SELECT * 显示 *
             ss << "*";
         } else {
-            // 使用表名.列名形式，按字典序排序
+            // 使用别名（或原表名）.列名形式，按字典序排序
             std::vector<std::string> col_strs;
             for (const auto& col : proj_plan->sel_cols_) {
-                col_strs.push_back(col.tab_name + "." + col.col_name);
+                std::string display_tab = get_display_name(col.tab_name, table_to_alias);
+                col_strs.push_back(display_tab + "." + col.col_name);
             }
             std::sort(col_strs.begin(), col_strs.end());
             for (size_t i = 0; i < col_strs.size(); i++) {
@@ -560,7 +543,11 @@ std::string QlManager::format_plan_recursive(std::shared_ptr<Plan> plan, int dep
         
         std::set<std::string> table_set;
         collect_table_names(join_plan, table_set);
-        std::vector<std::string> tables(table_set.begin(), table_set.end());
+        // 将真实表名转为别名（有别名用别名，没有用原名），再排序输出
+        std::vector<std::string> tables;
+        for (const auto& t : table_set) {
+            tables.push_back(get_display_name(t, table_to_alias));
+        }
         std::sort(tables.begin(), tables.end());
         
         for (size_t i = 0; i < tables.size(); i++) {

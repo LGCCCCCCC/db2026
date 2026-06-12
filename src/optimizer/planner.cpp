@@ -180,15 +180,11 @@ int push_conds(Condition *cond, std::shared_ptr<Plan> plan)
 std::shared_ptr<Plan> pop_scan(int *scantbl, std::string table, std::vector<std::string> &joined_tables, 
                 std::vector<std::shared_ptr<Plan>> plans)
 {
-    std::cerr << "DEBUG pop_scan: looking for table '" << table << "', plans.size()=" << plans.size() << std::endl;
     for (size_t i = 0; i < plans.size(); i++) {
         // 跳过已经被使用的表
         if (scantbl[i] == 1) {
-            std::cerr << "DEBUG pop_scan: plans[" << i << "] already used, skipping" << std::endl;
             continue;
         }
-        
-        std::cerr << "DEBUG pop_scan: plans[" << i << "] = " << (plans[i] ? "not null" : "NULL") << std::endl;
         
         // 检查 plan 是否为 ScanPlan 或 FilterPlan
         auto scan_plan = std::dynamic_pointer_cast<ScanPlan>(plans[i]);
@@ -197,24 +193,20 @@ std::shared_ptr<Plan> pop_scan(int *scantbl, std::string table, std::vector<std:
         std::string plan_table_name;
         if (scan_plan) {
             plan_table_name = scan_plan->tab_name_;
-            std::cerr << "DEBUG pop_scan: plans[" << i << "] is ScanPlan for table '" << plan_table_name << "'" << std::endl;
         } else if (filter_plan) {
             // FilterPlan 包装了 ScanPlan，需要获取底层的表名
             auto underlying_scan = std::dynamic_pointer_cast<ScanPlan>(filter_plan->subplan_);
             if (underlying_scan) {
                 plan_table_name = underlying_scan->tab_name_;
-                std::cerr << "DEBUG pop_scan: plans[" << i << "] is FilterPlan wrapping ScanPlan for table '" << plan_table_name << "'" << std::endl;
             }
         }
         
         if (!plan_table_name.empty() && plan_table_name == table) {
             scantbl[i] = 1;
             joined_tables.emplace_back(plan_table_name);
-            std::cerr << "DEBUG pop_scan: found table '" << table << "' at index " << i << std::endl;
             return plans[i];
         }
     }
-    std::cerr << "DEBUG pop_scan: table '" << table << "' NOT FOUND!" << std::endl;
     return nullptr;
 }
 
@@ -267,12 +259,6 @@ std::shared_ptr<Plan> Planner::make_one_rel(std::shared_ptr<Query> query)
 {
     auto x = std::dynamic_pointer_cast<ast::SelectStmt>(query->parse);
     std::vector<std::string> tables = query->tables;
-    
-    // DEBUG: 输出表列表
-    std::cerr << "DEBUG make_one_rel: tables.size() = " << tables.size() << std::endl;
-    for (size_t i = 0; i < tables.size(); i++) {
-        std::cerr << "DEBUG make_one_rel: tables[" << i << "] = '" << tables[i] << "'" << std::endl;
-    }
     
     // Scan table , 生成表算子列表tab_nodes
     std::vector<std::shared_ptr<Plan>> table_scan_executors(tables.size());
@@ -550,6 +536,12 @@ void Planner::collect_table_names_from_plan(std::shared_ptr<Plan> plan, std::set
     } else if (auto join_plan = std::dynamic_pointer_cast<JoinPlan>(plan)) {
         collect_table_names_from_plan(join_plan->left_, tables);
         collect_table_names_from_plan(join_plan->right_, tables);
+    } else if (auto filter_plan = std::dynamic_pointer_cast<FilterPlan>(plan)) {
+        // 谓词下推后单表节点结构为 FilterPlan → ScanPlan，需要穿透识别
+        collect_table_names_from_plan(filter_plan->subplan_, tables);
+    } else if (auto proj_plan = std::dynamic_pointer_cast<ProjectionPlan>(plan)) {
+        // 投影下推后可能有 ProjectionPlan → FilterPlan → ScanPlan，同样需要穿透
+        collect_table_names_from_plan(proj_plan->subplan_, tables);
     }
 }
 
