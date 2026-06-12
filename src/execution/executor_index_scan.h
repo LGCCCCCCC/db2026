@@ -18,6 +18,9 @@ See the Mulan PSL v2 for more details. */
 #include "executor_abstract.h"
 #include "index/ix.h"
 #include "system/sm.h"
+#include "transaction/mvcc_manager.h"
+#include "transaction/ssi_manager.h"
+#include "transaction/txn_defs.h"
 
 static std::map<CompOp, CompOp> swap_op = {
     {OP_EQ, OP_EQ}, {OP_NE, OP_NE}, {OP_LT, OP_GT},
@@ -159,8 +162,71 @@ class IndexScanExecutor : public AbstractExecutor {
         ih_ = sm_manager_->ihs_[index_name].get();
     }
 
+    // ========== MVCC 和 SSI 辅助函数 ==========
+
+    /** Bug 8 修复：获取 rid 的 MVCC 可见版本，nullptr 表示不可见 */
+    std::unique_ptr<RmRecord> get_mvcc_record(const Rid& rid) {
+        if (context_ == nullptr || context_->mvcc_mgr_ == nullptr || context_->txn_ == nullptr) {
+            try { return fh_->get_record(rid, context_); } catch (...) { return nullptr; }
+        }
+        if (!is_mvcc_level(context_->txn_->get_isolation_level())) {
+            try { return fh_->get_record(rid, context_); } catch (...) { return nullptr; }
+        }
+        std::unique_ptr<RmRecord> ver_record;
+        int result = context_->mvcc_mgr_->get_visible_version(
+            tab_name_, rid,
+            context_->txn_->get_transaction_id(),
+            context_->txn_->get_start_ts(),
+            context_->txn_->get_active_at_begin(),
+            ver_record);
+        if (result == 0) {
+            try { return fh_->get_record(rid, context_); } catch (...) { return nullptr; }
+        } else if (result == 1 && ver_record != nullptr) {
+            return ver_record;
+        }
+        return nullptr;
+    }
+
+    /** SSI: 记录点读并检测读端依赖，形成危险结构时抛出异常 */
+    void ssi_do_point_read(const Rid& rid) {
+        if (context_ == nullptr || context_->ssi_mgr_ == nullptr || context_->txn_ == nullptr) return;
+        if (!is_ssi_level(context_->txn_->get_isolation_level())) return;
+        txn_id_t txn_id = context_->txn_->get_transaction_id();
+        context_->ssi_mgr_->add_read_record(txn_id, tab_name_, rid);
+        // 检查快照不可见的写入者
+        auto invisible_writers = context_->mvcc_mgr_->get_invisible_writers(
+            tab_name_, rid, txn_id,
+            context_->txn_->get_start_ts(),
+            context_->txn_->get_active_at_begin());
+        if (!invisible_writers.empty()) {
+            bool danger = context_->ssi_mgr_->on_read(txn_id, tab_name_, invisible_writers);
+            if (danger) {
+                throw TransactionAbortException(txn_id, AbortReason::DEADLOCK_PREVENTION);
+            }
+        }
+    }
+
 
     void beginTuple() override {
+        // SSI: 记录谓词读并检测读端依赖
+        if (context_ != nullptr && context_->ssi_mgr_ != nullptr && context_->txn_ != nullptr &&
+            is_ssi_level(context_->txn_->get_isolation_level())) {
+            context_->ssi_mgr_->add_predicate_read(
+                context_->txn_->get_transaction_id(), tab_name_, conds_);
+            // 检查表级不可见写入者
+            auto invisible_writers = context_->mvcc_mgr_->get_invisible_writers_for_table(
+                tab_name_, context_->txn_->get_transaction_id(),
+                context_->txn_->get_start_ts(), context_->txn_->get_active_at_begin());
+            if (!invisible_writers.empty()) {
+                bool danger = context_->ssi_mgr_->on_read(
+                    context_->txn_->get_transaction_id(), tab_name_, invisible_writers);
+                if (danger) {
+                    throw TransactionAbortException(context_->txn_->get_transaction_id(),
+                                                    AbortReason::DEADLOCK_PREVENTION);
+                }
+            }
+        }
+
         if (already_begin_) {
             is_end_ = false;
             scan_ = std::make_unique<IxScan>(ih_, lower_, upper_, sm_manager_->get_bpm());
@@ -168,13 +234,10 @@ class IndexScanExecutor : public AbstractExecutor {
             while (!scan_->is_end()) {
                 rid_ = scan_->rid();
                 if (rid_.page_no < 1) { scan_->next(); continue; }  // 跳过无效Rid
-                try {
-                    rm_record_ = fh_->get_record(rid_, context_);
-                } catch (...) {
-                    scan_->next();
-                    continue;
-                }
+                rm_record_ = get_mvcc_record(rid_);
+                if (rm_record_ == nullptr) { scan_->next(); continue; }
                 if (conds_.empty() || cmp_conds(rm_record_.get(), conds_)) {
+                    ssi_do_point_read(rid_);
                     return;
                 }
                 scan_->next();
@@ -320,13 +383,10 @@ class IndexScanExecutor : public AbstractExecutor {
         while (!scan_->is_end()) {
             rid_ = scan_->rid();
             if (rid_.page_no < 1) { scan_->next(); continue; }  // 跳过无效Rid
-            try {
-                rm_record_ = fh_->get_record(rid_, context_);
-            } catch (...) {
-                scan_->next();
-                continue;  // 表中记录不存在，跳过
-            }
+            rm_record_ = get_mvcc_record(rid_);
+            if (rm_record_ == nullptr) { scan_->next(); continue; }
             if (conds_.empty() || cmp_conds(rm_record_.get(), conds_)) {
+                ssi_do_point_read(rid_);
                 return;
             }
             scan_->next();
@@ -344,12 +404,10 @@ class IndexScanExecutor : public AbstractExecutor {
         for (scan_->next(); !scan_->is_end(); scan_->next()) {
             rid_ = scan_->rid();
             if (rid_.page_no < 1) continue;  // 跳过无效Rid
-            try {
-                rm_record_ = fh_->get_record(rid_, context_);
-            } catch (...) {
-                continue;  // 表中记录不存在，跳过
-            }
+            rm_record_ = get_mvcc_record(rid_);
+            if (rm_record_ == nullptr) continue;
             if (conds_.empty() || cmp_conds(rm_record_.get(), conds_)) {
+                ssi_do_point_read(rid_);
                 return;
             }
         }

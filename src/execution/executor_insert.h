@@ -15,6 +15,7 @@ See the Mulan PSL v2 for more details. */
 #include "index/ix.h"
 #include "system/sm.h"
 #include "transaction/mvcc_manager.h"
+#include "transaction/txn_defs.h"
 
 class InsertExecutor : public AbstractExecutor {
    private:
@@ -90,18 +91,21 @@ class InsertExecutor : public AbstractExecutor {
         }
         
         // MVCC: 创建新版本
-        if (context_->mvcc_mgr_ != nullptr && context_->txn_ != nullptr) {
-            context_->mvcc_mgr_->create_version(tab_name_, rid_, rec, 
+        if (context_->mvcc_mgr_ != nullptr && context_->txn_ != nullptr &&
+            is_mvcc_level(context_->txn_->get_isolation_level())) {
+            context_->mvcc_mgr_->create_version(tab_name_, rid_, rec,
                                                  context_->txn_->get_transaction_id());
         }
         
-        // SSI: 检查写操作是否与其他事务的读产生 rw 反依赖
+        // SSI: 检查写操作是否与其他事务的读产生 rw 反依赖（仅 SER 级别）
         if (context_->ssi_mgr_ != nullptr && context_->txn_ != nullptr &&
-            context_->txn_->get_isolation_level() == IsolationLevel::SERIALIZABLE) {
+            is_ssi_level(context_->txn_->get_isolation_level())) {
             context_->ssi_mgr_->add_write_record(
                 context_->txn_->get_transaction_id(), tab_name_, rid_);
-            bool danger = context_->ssi_mgr_->check_write_creates_dependency(
-                context_->txn_->get_transaction_id(), tab_name_, rid_);
+            bool danger = context_->ssi_mgr_->on_write(
+                context_->txn_->get_transaction_id(), tab_name_, rid_,
+                rec.data, fh_->get_file_hdr().record_size,
+                context_->txn_->get_start_ts());
             if (danger) {
                 throw TransactionAbortException(context_->txn_->get_transaction_id(),
                                                 AbortReason::DEADLOCK_PREVENTION);

@@ -16,6 +16,7 @@ See the Mulan PSL v2 for more details. */
 #include "system/sm.h"
 #include "transaction/mvcc_manager.h"
 #include "transaction/ssi_manager.h"
+#include "transaction/txn_defs.h"
 
 class DeleteExecutor : public AbstractExecutor {
    private:
@@ -40,34 +41,40 @@ class DeleteExecutor : public AbstractExecutor {
 
     std::unique_ptr<RmRecord> Next() override {
         for (auto &rid : rids_) {
-            // MVCC: 写写冲突检测
-            if (context_ != nullptr && context_->mvcc_mgr_ != nullptr && context_->txn_ != nullptr) {
+            // 先读取旧记录（写写冲突检测和回滚均需要）
+            auto rec = fh_->get_record(rid, context_);
+
+            // MVCC: 写写冲突检测（SI 和 SER 均需要）
+            if (context_ != nullptr && context_->mvcc_mgr_ != nullptr && context_->txn_ != nullptr &&
+                is_mvcc_level(context_->txn_->get_isolation_level())) {
                 bool ok = context_->mvcc_mgr_->mark_delete(
                     tab_name_, rid,
                     context_->txn_->get_transaction_id(),
                     context_->txn_->get_start_ts(),
-                    context_->txn_->get_active_at_begin());
+                    context_->txn_->get_active_at_begin(),
+                    rec.get());  // Bug 3 修复：传入旧数据
                 if (!ok) {
-                    throw TransactionAbortException(context_->txn_->get_transaction_id(), 
+                    throw TransactionAbortException(context_->txn_->get_transaction_id(),
                                                     AbortReason::DEADLOCK_PREVENTION);
                 }
             }
-            
-            auto rec = fh_->get_record(rid, context_);
-            
-            // SSI: 检查删除是否与其他事务的读产生 rw 反依赖
+
+            // SSI: 检查删除是否与其他事务的读产生 rw 反依赖（仅 SER 级别）
             if (context_ != nullptr && context_->ssi_mgr_ != nullptr && context_->txn_ != nullptr &&
-                context_->txn_->get_isolation_level() == IsolationLevel::SERIALIZABLE) {
+                is_ssi_level(context_->txn_->get_isolation_level())) {
                 context_->ssi_mgr_->add_write_record(
                     context_->txn_->get_transaction_id(), tab_name_, rid);
-                bool danger = context_->ssi_mgr_->check_write_creates_dependency(
-                    context_->txn_->get_transaction_id(), tab_name_, rid);
+                // DELETE 检查被删除前的旧记录
+                bool danger = context_->ssi_mgr_->on_write(
+                    context_->txn_->get_transaction_id(), tab_name_, rid,
+                    rec->data, fh_->get_file_hdr().record_size,
+                    context_->txn_->get_start_ts());
                 if (danger) {
                     throw TransactionAbortException(context_->txn_->get_transaction_id(),
                                                     AbortReason::DEADLOCK_PREVENTION);
                 }
             }
-            
+
             // 记录写操作到事务（用于回滚，需要保存原始记录）
             if (context_->txn_ != nullptr) {
                 WriteRecord *wr = new WriteRecord(WType::DELETE_TUPLE, tab_name_, rid, *rec);

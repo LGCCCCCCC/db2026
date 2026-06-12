@@ -197,7 +197,7 @@ void QlManager::run_cmd_utility(std::shared_ptr<Plan> plan, txn_id_t *txn_id, Co
     } else if(auto x = std::dynamic_pointer_cast<SetIsolationLevelPlan>(plan)) {
         // 设置当前会话的隔离级别
         if (x->isolation_level_ == ast::SV_ISOLATION_SNAPSHOT) {
-            context->session_isolation_level_ = IsolationLevel::REPEATABLE_READ;  // SI
+            context->session_isolation_level_ = IsolationLevel::SNAPSHOT_ISOLATION;  // SI
         } else if (x->isolation_level_ == ast::SV_ISOLATION_SERIALIZABLE) {
             context->session_isolation_level_ = IsolationLevel::SERIALIZABLE;
         }
@@ -257,9 +257,9 @@ void QlManager::select_from(std::unique_ptr<AbstractExecutor> executorTreeRoot, 
                 col_str = std::to_string(val);
             } else if (col.type == TYPE_FLOAT) {
                 float val = *(float *)rec_buf;
-                // 使用 %g 格式：去掉尾随零，保留有效数字
+                // 使用 %f 格式
                 char buf[64];
-                snprintf(buf, sizeof(buf), "%g", static_cast<double>(val));
+                snprintf(buf, sizeof(buf), "%f", static_cast<double>(val));
                 col_str = buf;
             } else if (col.type == TYPE_STRING) {
                 col_str = std::string((char *)rec_buf, col.len);

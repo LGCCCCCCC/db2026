@@ -340,6 +340,31 @@ std::shared_ptr<Plan> Planner::make_one_rel(std::shared_ptr<Query> query)
         auto it = conds.begin();
         while (it != conds.end()) {
             std::shared_ptr<Plan> left , right;
+            
+            // 按 FROM 子句的表出现顺序决定外表(左)/内表(右)，保证计划树结构与 SQL 语义一致
+            std::string lhs_tab = it->lhs_col.tab_name;
+            std::string rhs_tab = it->rhs_col.tab_name;
+            int lhs_idx = -1, rhs_idx = -1;
+            for (size_t ti = 0; ti < tables.size(); ti++) {
+                if (tables[ti] == lhs_tab) lhs_idx = (int)ti;
+                if (tables[ti] == rhs_tab) rhs_idx = (int)ti;
+            }
+            
+            // 在 tables 中先出现的表作为外表（左），后出现的作为内表（右）
+            // 若无法确定顺序则保持条件原始方向
+            bool need_swap = (lhs_idx >= 0 && rhs_idx >= 0 && lhs_idx > rhs_idx);
+            if (need_swap) {
+                // 交换 lhs/rhs，使 FROM 中先出现的表作为外表
+                std::swap(lhs_tab, rhs_tab);
+                // 同时翻转条件方向
+                std::map<CompOp, CompOp> swap_op = {
+                    {OP_EQ, OP_EQ}, {OP_NE, OP_NE}, {OP_LT, OP_GT}, {OP_GT, OP_LT},
+                    {OP_LE, OP_GE}, {OP_GE, OP_LE},
+                };
+                std::swap(it->lhs_col, it->rhs_col);
+                it->op = swap_op.at(it->op);
+            }
+            
             left = pop_scan(scantbl, it->lhs_col.tab_name, joined_tables, table_scan_executors);
             right = pop_scan(scantbl, it->rhs_col.tab_name, joined_tables, table_scan_executors);
             std::vector<Condition> join_conds{*it};

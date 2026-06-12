@@ -17,6 +17,7 @@ See the Mulan PSL v2 for more details. */
 #include "system/sm.h"
 #include "transaction/mvcc_manager.h"
 #include "transaction/ssi_manager.h"
+#include "transaction/txn_defs.h"
 
 class SeqScanExecutor : public AbstractExecutor {
    private:
@@ -49,9 +50,15 @@ class SeqScanExecutor : public AbstractExecutor {
     }
 
     void beginTuple() override {
-        // SSI: 记录谓词读
-        ssi_track_predicate_read();
-        
+        // SSI: 记录谓词读，并检测读端依赖
+        if (ssi_track_predicate_read()) {
+            // 形成危险结构，abort 当前事务
+            if (context_ && context_->txn_) {
+                throw TransactionAbortException(context_->txn_->get_transaction_id(),
+                                                AbortReason::DEADLOCK_PREVENTION);
+            }
+        }
+
         scan_ = std::make_unique<RmScan>(fh_);
         if (scan_->is_end()) {
             return;
@@ -66,7 +73,11 @@ class SeqScanExecutor : public AbstractExecutor {
             }
             if (eval_conds(cols_, fed_conds_, rec.get())) {
                 mvcc_current_rec_ = std::move(rec);
-                ssi_track_read(rid_);
+                // SSI: 记录点读
+                if (ssi_track_read(rid_)) {
+                    throw TransactionAbortException(context_->txn_->get_transaction_id(),
+                                                    AbortReason::DEADLOCK_PREVENTION);
+                }
                 return;
             }
             scan_->next();
@@ -88,7 +99,11 @@ class SeqScanExecutor : public AbstractExecutor {
             }
             if (eval_conds(cols_, fed_conds_, rec.get())) {
                 mvcc_current_rec_ = std::move(rec);
-                ssi_track_read(rid_);
+                // SSI: 记录点读
+                if (ssi_track_read(rid_)) {
+                    throw TransactionAbortException(context_->txn_->get_transaction_id(),
+                                                    AbortReason::DEADLOCK_PREVENTION);
+                }
                 return;
             }
             scan_->next();
@@ -194,14 +209,14 @@ class SeqScanExecutor : public AbstractExecutor {
     std::unique_ptr<RmRecord> get_mvcc_record(const Rid& rid) {
         if (context_ == nullptr || context_->mvcc_mgr_ == nullptr || context_->txn_ == nullptr) {
             // 没有 MVCC 上下文，直接从物理文件读
-            return fh_->get_record(rid, context_);
+            try { return fh_->get_record(rid, context_); } catch (...) { return nullptr; }
         }
-        
-        // 隐式事务（非显式begin/commit）直接从物理文件读最新数据
-        if (!context_->txn_->get_txn_mode()) {
-            return fh_->get_record(rid, context_);
+
+        // 非 MVCC 隔离级别（如未显式设置）直接读物理文件最新数据
+        if (!is_mvcc_level(context_->txn_->get_isolation_level())) {
+            try { return fh_->get_record(rid, context_); } catch (...) { return nullptr; }
         }
-        
+
         std::unique_ptr<RmRecord> ver_record;
         int result = context_->mvcc_mgr_->get_visible_version(
             tab_name_, rid,
@@ -209,10 +224,10 @@ class SeqScanExecutor : public AbstractExecutor {
             context_->txn_->get_start_ts(),
             context_->txn_->get_active_at_begin(),
             ver_record);
-        
+
         if (result == 0) {
-            // 无版本链信息，从物理文件读（旧数据）
-            return fh_->get_record(rid, context_);
+            // 无版本链信息，从物理文件读（该记录可能是旧数据或已被回滚）
+            try { return fh_->get_record(rid, context_); } catch (...) { return nullptr; }
         } else if (result == 1 && ver_record != nullptr) {
             // 有可见版本，返回版本数据
             return ver_record;
@@ -235,28 +250,60 @@ class SeqScanExecutor : public AbstractExecutor {
     }
     
     // SSI: 记录读操作并检查依赖（在读到有效记录后调用）
-    void ssi_track_read(const Rid& rid) {
+    // 返回 true 表示形成危险结构，需要 abort
+    bool ssi_track_read(const Rid& rid) {
         if (context_ == nullptr || context_->ssi_mgr_ == nullptr || context_->txn_ == nullptr) {
-            return;
+            return false;
         }
-        // 只有 SERIALIZABLE 隔离级别才需要 SSI 跟踪
-        if (context_->txn_->get_isolation_level() != IsolationLevel::SERIALIZABLE) {
-            return;
+        if (!is_ssi_level(context_->txn_->get_isolation_level())) {
+            return false;
         }
-        context_->ssi_mgr_->add_read_record(
-            context_->txn_->get_transaction_id(), tab_name_, rid);
+        txn_id_t txn_id = context_->txn_->get_transaction_id();
+
+        // 记录点读
+        context_->ssi_mgr_->add_read_record(txn_id, tab_name_, rid);
+
+        // Bug 5 修复：检查有没有对本事务快照不可见的写入者
+        // 这些写入者的写入会改变本次读结果 → 建立 current_reader ->rw writer 依赖
+        auto invisible_writers = context_->mvcc_mgr_->get_invisible_writers(
+            tab_name_, rid,
+            txn_id,
+            context_->txn_->get_start_ts(),
+            context_->txn_->get_active_at_begin());
+
+        if (!invisible_writers.empty()) {
+            bool danger = context_->ssi_mgr_->on_read(txn_id, tab_name_, invisible_writers);
+            if (danger) return true;
+        }
+        return false;
     }
-    
-    // SSI: 记录谓词读（在 beginTuple 开始时调用）
-    void ssi_track_predicate_read() {
+
+    // SSI: 记录谓词读（在 beginTuple 开始时调用），同时检测读端依赖
+    // 返回 true 表示形成危险结构，需要 abort
+    bool ssi_track_predicate_read() {
         if (context_ == nullptr || context_->ssi_mgr_ == nullptr || context_->txn_ == nullptr) {
-            return;
+            return false;
         }
-        if (context_->txn_->get_isolation_level() != IsolationLevel::SERIALIZABLE) {
-            return;
+        if (!is_ssi_level(context_->txn_->get_isolation_level())) {
+            return false;
         }
-        context_->ssi_mgr_->add_predicate_read(
-            context_->txn_->get_transaction_id(), tab_name_, fed_conds_);
+        txn_id_t txn_id = context_->txn_->get_transaction_id();
+
+        // 记录谓词读（含空结果查询）
+        context_->ssi_mgr_->add_predicate_read(txn_id, tab_name_, fed_conds_);
+
+        // Bug 5 修复：对整张表检查快照不可见的写入者（用于谓词读的读端依赖）
+        auto invisible_writers = context_->mvcc_mgr_->get_invisible_writers_for_table(
+            tab_name_,
+            txn_id,
+            context_->txn_->get_start_ts(),
+            context_->txn_->get_active_at_begin());
+
+        if (!invisible_writers.empty()) {
+            bool danger = context_->ssi_mgr_->on_read(txn_id, tab_name_, invisible_writers);
+            if (danger) return true;
+        }
+        return false;
     }
 
     Rid &rid() override { return rid_; }

@@ -75,8 +75,8 @@ void TransactionManager::commit(Transaction* txn, LogManager* log_manager) {
     mvcc_manager_.commit_versions(txn->get_transaction_id(), commit_ts);
     mvcc_manager_.remove_active_txn(txn->get_transaction_id());
     
-    // SSI: 标记事务已提交
-    ssi_manager_.commit_txn(txn->get_transaction_id());
+    // SSI: 标记事务已提交（传入提交时间戳供危险结构检测）
+    ssi_manager_.commit_txn(txn->get_transaction_id(), commit_ts);
     
     // 释放所有锁
     auto lock_set = txn->get_lock_set();
