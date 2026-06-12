@@ -413,44 +413,32 @@ std::shared_ptr<Plan> Planner::generate_sort_plan(std::shared_ptr<Query> query, 
         has_aggregate = true;
     }
 
-    // 构建排序列信息
-    // 对于聚合计划，ORDER BY 的列名可能是别名或原始列名，需要从 query->cols + query->col_aliases 中匹配
-    // 对于非聚合计划，从原始表的 all_cols 中匹配
     std::vector<TabCol> sort_tab_cols;
     std::vector<bool> sort_is_descs;
 
-    // 只支持单列 ORDER BY（当前 AST 结构）
-    if (x->order) {
-        const std::string& order_col_name = x->order->cols->col_name;
-        const std::string& order_tab_name = x->order->cols->tab_name;
-        bool is_desc = (x->order->orderby_dir == ast::OrderBy_DESC);
+    for (const auto& order : x->orders) {
+        const std::string& order_col_name = order->cols->col_name;
+        const std::string& order_tab_name = order->cols->tab_name;
+        bool is_desc = (order->orderby_dir == ast::OrderBy_DESC);
 
+        TabCol found_col;
         if (has_aggregate) {
             // 在聚合输出列中查找：先按别名匹配，再按列名匹配
-            TabCol found_col;
             bool found = false;
             for (size_t i = 0; i < query->cols.size(); i++) {
                 const std::string& alias = (i < query->col_aliases.size()) ? query->col_aliases[i] : "";
                 const std::string& col_name = query->cols[i].col_name;
                 if ((!alias.empty() && alias == order_col_name) ||
                     col_name == order_col_name) {
-                    // 构造 TabCol 指向聚合输出列
-                    // tab_name 用别名（如果有），否则用原始 tab_name
                     found_col.tab_name = query->cols[i].tab_name;
                     found_col.col_name = (!alias.empty()) ? alias : col_name;
-                    // 如果有别名，输出列的 name 是别名
-                    if (!alias.empty()) {
-                        found_col.col_name = alias;
-                    }
                     found = true;
                     break;
                 }
             }
             if (!found) {
-                // 找不到时回退到原列名
                 found_col = {.tab_name = order_tab_name, .col_name = order_col_name};
             }
-            sort_tab_cols.push_back(found_col);
         } else {
             // 非聚合：从原始表列中查找
             std::vector<std::string> tables = query->tables;
@@ -459,16 +447,15 @@ std::shared_ptr<Plan> Planner::generate_sort_plan(std::shared_ptr<Query> query, 
                 const auto &sel_tab_cols = sm_manager_->db_.get_table(sel_tab_name).cols;
                 all_cols.insert(all_cols.end(), sel_tab_cols.begin(), sel_tab_cols.end());
             }
-            TabCol sel_col;
             for (auto &col : all_cols) {
                 if (col.name == order_col_name &&
                     (order_tab_name.empty() || col.tab_name == order_tab_name)) {
-                    sel_col = {.tab_name = col.tab_name, .col_name = col.name};
+                    found_col = {.tab_name = col.tab_name, .col_name = col.name};
                     break;
                 }
             }
-            sort_tab_cols.push_back(sel_col);
         }
+        sort_tab_cols.push_back(found_col);
         sort_is_descs.push_back(is_desc);
     }
 
@@ -476,7 +463,6 @@ std::shared_ptr<Plan> Planner::generate_sort_plan(std::shared_ptr<Query> query, 
         return plan;
     }
 
-    // 生成排序计划（统一使用 MultiSortPlan 支持扩展）
     return std::make_shared<MultiSortPlan>(std::move(plan), sort_tab_cols, sort_is_descs);
 }
 

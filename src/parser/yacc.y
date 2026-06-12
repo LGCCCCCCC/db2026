@@ -186,7 +186,7 @@ dml:
     {
         $$ = std::make_shared<UpdateStmt>($2, $4, $5);
     }
-    |   SELECT select_list FROM tableRefSimple joinClauses optWhereClause group_by_clause having_clauses opt_order_clause opt_limit_clause
+    |   SELECT select_list FROM tableRefSimple joinClauses optWhereClause group_by_clause having_clauses opt_order_clause_list opt_limit_clause
     {
         // 构建表列表
         std::vector<std::string> tables;
@@ -216,7 +216,7 @@ dml:
         
         $$ = select_stmt;
     }
-    |   SELECT select_list FROM tableRefsSimple optWhereClause group_by_clause having_clauses opt_order_clause opt_limit_clause
+    |   SELECT select_list FROM tableRefsSimple optWhereClause group_by_clause having_clauses opt_order_clause_list opt_limit_clause
     {
         // 逗号分隔多表查询 (FROM t, d)
         std::vector<std::string> tables;
@@ -235,12 +235,11 @@ dml:
         
         $$ = select_stmt;
     }
-    |   EXPLAIN SELECT select_list FROM tableRefSimple joinClauses optWhereClause group_by_clause having_clauses opt_order_clause
+    |   EXPLAIN SELECT select_list FROM tableRefSimple joinClauses optWhereClause group_by_clause having_clauses opt_order_clause_list
     {
         std::vector<std::string> tables;
-        tables.push_back($5.first);  // $5 是 tableRefSimple
+        tables.push_back($5.first);
         
-        // 添加 JOIN 的表
         for (const auto& join_expr : $6) {
             tables.push_back(join_expr->right);
         }
@@ -251,7 +250,6 @@ dml:
             select_stmt->tab_aliases[$5.second] = $5.first;
         }
         
-        // 添加 JOIN 表的别名
         for (const auto& join_expr : $6) {
             if (!join_expr->right_alias.empty()) {
                 select_stmt->tab_aliases[join_expr->right_alias] = join_expr->right;
@@ -262,12 +260,11 @@ dml:
         
         $$ = std::make_shared<ExplainStmt>(false, select_stmt);
     }
-    |   EXPLAIN ANALYZE SELECT select_list FROM tableRefSimple joinClauses optWhereClause group_by_clause having_clauses opt_order_clause
+    |   EXPLAIN ANALYZE SELECT select_list FROM tableRefSimple joinClauses optWhereClause group_by_clause having_clauses opt_order_clause_list
     {
         std::vector<std::string> tables;
-        tables.push_back($6.first);  // $6 是 tableRefSimple
+        tables.push_back($6.first);
         
-        // 添加 JOIN 的表
         for (const auto& join_expr : $7) {
             tables.push_back(join_expr->right);
         }
@@ -278,7 +275,6 @@ dml:
             select_stmt->tab_aliases[$6.second] = $6.first;
         }
         
-        // 添加 JOIN 表的别名
         for (const auto& join_expr : $7) {
             if (!join_expr->right_alias.empty()) {
                 select_stmt->tab_aliases[join_expr->right_alias] = join_expr->right;
@@ -724,8 +720,7 @@ selectStmt:
             tables.push_back(join_expr->right);
         }
         
-        // 无 ORDER BY 的 SELECT 语句（ORDER BY 在外层处理）
-        auto select_stmt = std::make_shared<SelectStmt>($2, tables, $6, $7, $8, std::shared_ptr<OrderBy>());
+        auto select_stmt = std::make_shared<SelectStmt>($2, tables, $6, $7, $8, std::vector<std::shared_ptr<OrderBy>>{});
         
         if (!$4.second.empty()) {
             select_stmt->tab_aliases[$4.second] = $4.first;
