@@ -17,6 +17,7 @@ See the Mulan PSL v2 for more details. */
 #include "log_manager.h"
 #include "storage/disk_manager.h"
 #include "system/sm_manager.h"
+#include "record/rm_file_handle.h"
 
 // 日志条目（用于 redo/undo 阶段）
 struct LogEntry {
@@ -44,8 +45,10 @@ public:
     void analyze();
     void redo();
     void undo();
-    
+
 private:
+    // 确保记录文件中 target_page_no 对应的页面存在，正确处理 pin/unpin
+    void ensure_page_exists(RmFileHandle* fh, int target_page_no);
     LogBuffer buffer_;
     DiskManager* disk_manager_;
     BufferPoolManager* buffer_pool_manager_;

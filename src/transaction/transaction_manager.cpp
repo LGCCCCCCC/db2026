@@ -36,9 +36,10 @@ Transaction * TransactionManager::begin(Transaction* txn, LogManager* log_manage
     }
     
     // MVCC: 设置事务开始时间戳和活跃事务快照
-    // 使用 alloc_commit_ts() 确保 start_ts 严格单调递增，
-    // 从而保证 begin 之前已提交的事务 commit_ts < start_ts
-    txn->set_start_ts(mvcc_manager_.alloc_commit_ts());
+    // begin 时用 get_current_ts() 读取当前值（不递增），
+    // commit 时用 alloc_commit_ts() 分配独立的提交时间戳。
+    // 可见性条件：commit_ts <= start_ts 表示在本事务快照之前已提交。
+    txn->set_start_ts(mvcc_manager_.get_current_ts());
     txn->set_active_at_begin(mvcc_manager_.get_active_txns_snapshot());
     mvcc_manager_.add_active_txn(txn->get_transaction_id());
     

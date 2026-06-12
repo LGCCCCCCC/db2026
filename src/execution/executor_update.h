@@ -187,7 +187,7 @@ class UpdateExecutor : public AbstractExecutor {
                 }
             }
             
-            // WAL: 写UPDATE日志（old_rec 在上面已经保存为 *rec），并立即刷盘
+            // WAL: 写UPDATE日志（commit时统一刷盘）
             if (context_ != nullptr && context_->log_mgr_ != nullptr && context_->txn_ != nullptr) {
                 RmRecord old_rec_copy(*rec);
                 UpdateLogRecord log_rec(context_->txn_->get_transaction_id(), 
@@ -195,7 +195,6 @@ class UpdateExecutor : public AbstractExecutor {
                 log_rec.prev_lsn_ = context_->txn_->get_prev_lsn();
                 lsn_t lsn = context_->log_mgr_->add_log_to_buffer(&log_rec);
                 context_->txn_->set_prev_lsn(lsn);
-                context_->log_mgr_->flush_log_to_disk();
             }
         }
         return nullptr;

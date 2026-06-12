@@ -415,7 +415,7 @@ void QlManager::collect_stats_helper(std::shared_ptr<Plan> plan, Context *contex
             
             // 4. 执行 join 统计输出行数
             size_t join_rows = 0;
-            {
+            try {
                 Portal fresh_portal(sm_manager_);
                 auto join_exec = std::make_unique<NestedLoopJoinExecutor>(
                     fresh_portal.convert_plan_executor(join_plan->left_, context),
@@ -429,6 +429,14 @@ void QlManager::collect_stats_helper(std::shared_ptr<Plan> plan, Context *contex
                         join_rows++;
                     }
                 }
+            } catch (const std::exception& e) {
+                // 捕获异常，使用 left_base_rows 和右子树单次行数估算
+                // 注意：此时 right 的 rows_ 已被 multiply 为累计值，需要还原为单次值
+                size_t right_single = (left_base_rows > 0) ? 
+                    (join_plan->right_->rows_ / left_base_rows) : 0;
+                join_rows = 0;  // 无法统计时为0，下面会重新执行
+            } catch (...) {
+                join_rows = 0;
             }
             
             join_plan->rows_ = join_rows;

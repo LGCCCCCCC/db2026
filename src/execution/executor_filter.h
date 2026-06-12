@@ -24,6 +24,7 @@ class FilterExecutor : public AbstractExecutor {
     
     size_t len_;
     std::vector<Condition> fed_conds_;
+    std::unique_ptr<RmRecord> current_rec_;  // 缓存当前满足条件的记录
 
    public:
     FilterExecutor(std::unique_ptr<AbstractExecutor> prev, std::vector<Condition> conds) {
@@ -38,22 +39,35 @@ class FilterExecutor : public AbstractExecutor {
 
     void beginTuple() override {
         prev_->beginTuple();
-        while (!prev_->is_end() && !eval_conds()) {
+        current_rec_ = nullptr;
+        while (!prev_->is_end()) {
+            auto rec = prev_->Next();
+            if (rec != nullptr && eval_conds(cols_, fed_conds_, rec.get())) {
+                current_rec_ = std::move(rec);
+                return;
+            }
             prev_->nextTuple();
         }
     }
 
     void nextTuple() override {
         assert(!is_end());
+        current_rec_ = nullptr;
         prev_->nextTuple();
-        while (!prev_->is_end() && !eval_conds()) {
+        while (!prev_->is_end()) {
+            auto rec = prev_->Next();
+            if (rec != nullptr && eval_conds(cols_, fed_conds_, rec.get())) {
+                current_rec_ = std::move(rec);
+                return;
+            }
             prev_->nextTuple();
         }
     }
 
     std::unique_ptr<RmRecord> Next() override {
         assert(!is_end());
-        return prev_->Next();
+        // 返回已缓存的记录，并重置缓存（与 SeqScan 保持一致的 move 语义）
+        return std::move(current_rec_);
     }
 
     Rid &rid() override { return prev_->rid(); }
@@ -71,11 +85,6 @@ class FilterExecutor : public AbstractExecutor {
     }
 
    private:
-    bool eval_conds() {
-        auto rec = prev_->Next();
-        return eval_conds(cols_, fed_conds_, rec.get());
-    }
-    
     static bool eval_cond(const std::vector<ColMeta> &rec_cols, const Condition &cond, const RmRecord *rec) {
         auto lhs_col = get_col(rec_cols, cond.lhs_col);
         char *lhs = rec->data + lhs_col->offset;
