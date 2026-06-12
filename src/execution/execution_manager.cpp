@@ -360,8 +360,7 @@ void QlManager::collect_stats_helper(std::shared_ptr<Plan> plan, Context *contex
     }
 
     if (auto proj_plan = std::dynamic_pointer_cast<ProjectionPlan>(plan)) {
-        // 投影下推产生的中间节点：透传给子节点统计，自身 rows 与子节点保持一致
-        // （这些节点不在 EXPLAIN 输出中显示，rows 仅用于 multiply_row_counts 内部传递）
+        // Project: 递归处理子节点，然后继承子节点的行数
         collect_stats_helper(proj_plan->subplan_, context);
         proj_plan->rows_ = proj_plan->subplan_->rows_;
     }
@@ -431,30 +430,37 @@ void QlManager::collect_stats_helper(std::shared_ptr<Plan> plan, Context *contex
         collect_stats_helper(filter_plan->subplan_, context);
         
         // 执行单次 Filter 来统计过滤后输出行数
-        Portal portal(sm_manager_);
-        auto filter_exec = std::make_unique<FilterExecutor>(
-            portal.convert_plan_executor(filter_plan->subplan_, context),
-            filter_plan->conds_
-        );
-        
-        size_t filter_output = 0;
-        for (filter_exec->beginTuple(); !filter_exec->is_end(); filter_exec->nextTuple()) {
-            filter_output++;
+        try {
+            Portal portal(sm_manager_);
+            auto filter_exec = std::make_unique<FilterExecutor>(
+                portal.convert_plan_executor(filter_plan->subplan_, context),
+                filter_plan->conds_
+            );
+            
+            size_t filter_output = 0;
+            for (filter_exec->beginTuple(); !filter_exec->is_end(); filter_exec->nextTuple()) {
+                filter_output++;
+            }
+            filter_plan->rows_ = filter_output;
+        } catch (...) {
+            // 统计失败时继承子节点行数（保守估计）
+            filter_plan->rows_ = filter_plan->subplan_->rows_;
         }
-        // 此处设置单次过滤行数，若此节点作为 NLJ 内表，
-        // 后续 multiply_row_counts 会将其与子 Scan 的 rows_ 一起乘以外表行数
-        filter_plan->rows_ = filter_output;
     }
     else if (auto scan_plan = std::dynamic_pointer_cast<ScanPlan>(plan)) {
         // Scan: 统计扫描的行数（单次）
-        Portal portal(sm_manager_);
-        auto scan_exec = portal.convert_plan_executor(scan_plan, context);
-        
-        size_t scan_rows = 0;
-        for (scan_exec->beginTuple(); !scan_exec->is_end(); scan_exec->nextTuple()) {
-            scan_rows++;
+        try {
+            Portal portal(sm_manager_);
+            auto scan_exec = portal.convert_plan_executor(scan_plan, context);
+            
+            size_t scan_rows = 0;
+            for (scan_exec->beginTuple(); !scan_exec->is_end(); scan_exec->nextTuple()) {
+                scan_rows++;
+            }
+            scan_plan->rows_ = scan_rows;
+        } catch (...) {
+            scan_plan->rows_ = 0;
         }
-        scan_plan->rows_ = scan_rows;
     }
 }
 
@@ -494,11 +500,6 @@ std::string QlManager::format_plan_recursive(std::shared_ptr<Plan> plan, int dep
     }
     
     if (auto proj_plan = std::dynamic_pointer_cast<ProjectionPlan>(plan)) {
-        // 投影下推产生的中间节点：不输出本节点，直接透传到子节点（保持当前深度）
-        if (proj_plan->is_pushdown_) {
-            return format_plan_recursive(proj_plan->subplan_, depth, with_stats, table_to_alias);
-        }
-
         ss << indent << "Project(columns=[";
         
         if (proj_plan->show_star_ || proj_plan->sel_cols_.empty()) {

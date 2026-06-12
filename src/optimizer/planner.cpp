@@ -613,13 +613,9 @@ std::shared_ptr<Plan> Planner::apply_projection_pushdown(std::shared_ptr<Plan> p
         if (!left_cols.empty()) {
             auto left_inner = apply_projection_pushdown(join_plan->left_, left_cols);
             if (std::dynamic_pointer_cast<JoinPlan>(left_inner)) {
-                // 子树是 Join，不包裹 Project（递归下推已在内部处理）
                 join_plan->left_ = left_inner;
             } else {
-                // 子树是 Scan 或 FilterPlan（谓词下推后），包裹 Project（标记为下推产生）
-                auto p = std::make_shared<ProjectionPlan>(T_Projection, left_inner, left_cols);
-                p->is_pushdown_ = true;
-                join_plan->left_ = p;
+                join_plan->left_ = std::make_shared<ProjectionPlan>(T_Projection, left_inner, left_cols);
             }
         }
         
@@ -629,10 +625,7 @@ std::shared_ptr<Plan> Planner::apply_projection_pushdown(std::shared_ptr<Plan> p
             if (std::dynamic_pointer_cast<JoinPlan>(right_inner)) {
                 join_plan->right_ = right_inner;
             } else {
-                // 子树是 Scan 或 FilterPlan，包裹 Project（标记为下推产生）
-                auto p = std::make_shared<ProjectionPlan>(T_Projection, right_inner, right_cols);
-                p->is_pushdown_ = true;
-                join_plan->right_ = p;
+                join_plan->right_ = std::make_shared<ProjectionPlan>(T_Projection, right_inner, right_cols);
             }
         }
         
