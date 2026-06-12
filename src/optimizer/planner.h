@@ -63,6 +63,7 @@ class Planner {
 
     // Helper functions for optimization
     std::shared_ptr<Plan> apply_projection_pushdown(std::shared_ptr<Plan> plan, const std::vector<TabCol>& required_cols);
+    std::shared_ptr<Plan> apply_projection_pushdown_star(std::shared_ptr<Plan> plan);
     void collect_table_names_from_plan(std::shared_ptr<Plan> plan, std::set<std::string>& tables);
     void remove_duplicate_cols(std::vector<TabCol>& cols);
     size_t get_all_cols_count(std::shared_ptr<Plan> plan);
