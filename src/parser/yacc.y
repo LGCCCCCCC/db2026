@@ -23,7 +23,7 @@ using namespace ast;
 // keywords
 %token SHOW TABLES CREATE TABLE DROP DESC INSERT INTO VALUES DELETE FROM ASC ORDER BY
 WHERE UPDATE SET SELECT INT CHAR FLOAT INDEX AND JOIN ON EXIT HELP TXN_BEGIN TXN_COMMIT TXN_ABORT TXN_ROLLBACK ORDER_BY ENABLE_NESTLOOP ENABLE_SORTMERGE EXPLAIN ANALYZE
-COUNT MAX MIN SUM AVG AS GROUP HAVING UNION
+COUNT MAX MIN SUM AVG AS GROUP HAVING UNION LIMIT
 TRANSACTION ISOLATION LEVEL SNAPSHOT SERIALIZABLE STATIC_CHECKPOINT
 // non-keywords
 %token LEQ NEQ GEQ T_EOF
@@ -64,6 +64,7 @@ TRANSACTION ISOLATION LEVEL SNAPSHOT SERIALIZABLE STATIC_CHECKPOINT
 %type <sv_orderby>  order_clause opt_order_clause
 %type <sv_orderbys> order_clause_list opt_order_clause_list
 %type <sv_orderby_dir> opt_asc_desc
+%type <sv_int> opt_limit_clause
 %type <sv_setKnobType> set_knob_type
 %type <sv_select_stmts> union_list
 %type <sv_node> selectStmt
@@ -185,7 +186,7 @@ dml:
     {
         $$ = std::make_shared<UpdateStmt>($2, $4, $5);
     }
-    |   SELECT select_list FROM tableRefSimple joinClauses optWhereClause group_by_clause having_clauses opt_order_clause
+    |   SELECT select_list FROM tableRefSimple joinClauses optWhereClause group_by_clause having_clauses opt_order_clause opt_limit_clause
     {
         // 构建表列表
         std::vector<std::string> tables;
@@ -196,7 +197,7 @@ dml:
             tables.push_back(join_expr->right);
         }
         
-        auto select_stmt = std::make_shared<SelectStmt>($2, tables, $6, $7, $8, $9);
+        auto select_stmt = std::make_shared<SelectStmt>($2, tables, $6, $7, $8, $9, $10);
         
         // 添加第一个表的别名
         if (!$4.second.empty()) {
@@ -215,7 +216,7 @@ dml:
         
         $$ = select_stmt;
     }
-    |   SELECT select_list FROM tableRefsSimple optWhereClause group_by_clause having_clauses opt_order_clause
+    |   SELECT select_list FROM tableRefsSimple optWhereClause group_by_clause having_clauses opt_order_clause opt_limit_clause
     {
         // 逗号分隔多表查询 (FROM t, d)
         std::vector<std::string> tables;
@@ -223,7 +224,7 @@ dml:
             tables.push_back(ta.first);
         }
         
-        auto select_stmt = std::make_shared<SelectStmt>($2, tables, $5, $6, $7, $8);
+        auto select_stmt = std::make_shared<SelectStmt>($2, tables, $5, $6, $7, $8, $9);
         
         // 处理别名
         for (const auto& ta : $4) {
@@ -481,6 +482,54 @@ asClause:
     {
         $$ = $2;
     }
+    |   AS COUNT
+    {
+        $$ = "count";
+    }
+    |   AS SUM
+    {
+        $$ = "sum";
+    }
+    |   AS MAX
+    {
+        $$ = "max";
+    }
+    |   AS MIN
+    {
+        $$ = "min";
+    }
+    |   AS AVG
+    {
+        $$ = "avg";
+    }
+    |   AS ASC
+    {
+        $$ = "asc";
+    }
+    |   AS DESC
+    {
+        $$ = "desc";
+    }
+    |   AS GROUP
+    {
+        $$ = "group";
+    }
+    |   AS HAVING
+    {
+        $$ = "having";
+    }
+    |   AS ORDER
+    {
+        $$ = "order";
+    }
+    |   AS BY
+    {
+        $$ = "by";
+    }
+    |   AS LIMIT
+    {
+        $$ = "limit";
+    }
     |   /* epsilon */
     {
         $$ = "";
@@ -652,6 +701,17 @@ opt_order_clause:
         $$ = $3; 
     }
     |   /* epsilon */ { /* ignore*/ }
+    ;
+
+opt_limit_clause:
+        LIMIT VALUE_INT
+    {
+        $$ = $2;
+    }
+    |   /* epsilon */
+    {
+        $$ = -1;
+    }
     ;
 
 selectStmt:

@@ -28,6 +28,7 @@ See the Mulan PSL v2 for more details. */
 #include "execution/executor_multi_sort.h"
 #include "execution/executor_aggregate.h"
 #include "execution/executor_union.h"
+#include "execution/executor_limit.h"
 #include "common/common.h"
 #include "optimizer/plan_printer.h"
 
@@ -105,6 +106,9 @@ class Portal
                         } else if (auto msort_plan = std::dynamic_pointer_cast<MultiSortPlan>(plan)) {
                             // MultiSort 递归处理其子计划
                             extract_sel_cols(msort_plan->subplan_);
+                        } else if (auto limit_plan = std::dynamic_pointer_cast<LimitPlan>(plan)) {
+                            // Limit 透传到子计划
+                            extract_sel_cols(limit_plan->subplan_);
                         } else if (auto filter_plan = std::dynamic_pointer_cast<FilterPlan>(plan)) {
                             // Filter 递归处理其子计划
                             extract_sel_cols(filter_plan->subplan_);
@@ -270,6 +274,10 @@ class Portal
             }
             return std::make_unique<UnionExecutor>(
                 std::move(children), x->output_cols_, x->output_len_);
+        } else if(auto x = std::dynamic_pointer_cast<LimitPlan>(plan)) {
+            return std::make_unique<LimitExecutor>(
+                convert_plan_executor(x->subplan_, context),
+                static_cast<size_t>(x->limit_));
         }
         return nullptr;
     }

@@ -207,6 +207,21 @@ class AggregatePlan : public Plan
         std::vector<std::string> col_aliases_;
 };
 
+// LIMIT 计划节点
+class LimitPlan : public Plan
+{
+    public:
+        LimitPlan(std::shared_ptr<Plan> subplan, int limit)
+        {
+            Plan::tag = T_Sort;  // 复用已有 tag
+            subplan_ = std::move(subplan);
+            limit_ = limit;
+        }
+        ~LimitPlan(){}
+        std::shared_ptr<Plan> subplan_;
+        int limit_;
+};
+
 // dml语句，包括insert; delete; update; select语句　
 class DMLPlan : public Plan
 {

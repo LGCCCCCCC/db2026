@@ -250,6 +250,12 @@ std::shared_ptr<Plan> Planner::physical_optimization(std::shared_ptr<Query> quer
     // 处理orderby
     plan = generate_sort_plan(query, std::move(plan)); 
 
+    // 处理 LIMIT
+    auto x_stmt = std::dynamic_pointer_cast<ast::SelectStmt>(query->parse);
+    if (x_stmt && x_stmt->limit > 0) {
+        plan = std::make_shared<LimitPlan>(std::move(plan), x_stmt->limit);
+    }
+
     return plan;
 }
 
@@ -491,7 +497,7 @@ std::shared_ptr<Plan> Planner::generate_select_plan(std::shared_ptr<Query> query
     bool is_select_star = query->is_select_star;
     std::shared_ptr<Plan> plannerRoot = physical_optimization(query, context);
     
-    // 检查计划树顶层是否已经包含聚合节点（直接或被 Sort 包裹）
+    // 检查计划树顶层是否已经包含聚合节点（直接或被 Sort/Limit 包裹）
     // 如果有聚合节点，AggregateExecutor 已经处理了投影，不需要再包裹 ProjectionPlan
     bool has_aggregate_at_top = false;
     if (std::dynamic_pointer_cast<AggregatePlan>(plannerRoot)) {
@@ -503,6 +509,20 @@ std::shared_ptr<Plan> Planner::generate_select_plan(std::shared_ptr<Query> query
     } else if (auto msort_plan = std::dynamic_pointer_cast<MultiSortPlan>(plannerRoot)) {
         if (std::dynamic_pointer_cast<AggregatePlan>(msort_plan->subplan_)) {
             has_aggregate_at_top = true;
+        }
+    } else if (auto limit_plan = std::dynamic_pointer_cast<LimitPlan>(plannerRoot)) {
+        // Limit 下面可能是 Aggregate 或 Sort(Aggregate)
+        auto sub = limit_plan->subplan_;
+        if (std::dynamic_pointer_cast<AggregatePlan>(sub)) {
+            has_aggregate_at_top = true;
+        } else if (auto msub = std::dynamic_pointer_cast<MultiSortPlan>(sub)) {
+            if (std::dynamic_pointer_cast<AggregatePlan>(msub->subplan_)) {
+                has_aggregate_at_top = true;
+            }
+        } else if (auto ssub = std::dynamic_pointer_cast<SortPlan>(sub)) {
+            if (std::dynamic_pointer_cast<AggregatePlan>(ssub->subplan_)) {
+                has_aggregate_at_top = true;
+            }
         }
     }
     

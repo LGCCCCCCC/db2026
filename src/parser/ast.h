@@ -272,6 +272,7 @@ struct SelectStmt : public TreeNode {
     
     bool has_sort;
     std::shared_ptr<OrderBy> order;
+    int limit;   // LIMIT n，-1 表示无限制
 
 
     SelectStmt(std::vector<std::shared_ptr<BoundExpr>> select_list_,
@@ -279,10 +280,11 @@ struct SelectStmt : public TreeNode {
                std::vector<std::shared_ptr<BinaryExpr>> conds_,
                std::vector<std::shared_ptr<Col>> group_bys_,
                std::vector<std::shared_ptr<HavingExpr>> havings_,
-               std::shared_ptr<OrderBy> order_) :
+               std::shared_ptr<OrderBy> order_,
+               int limit_ = -1) :
             select_list(std::move(select_list_)), tabs(std::move(tabs_)), conds(std::move(conds_)),
             group_bys(std::move(group_bys_)), havings(std::move(havings_)),
-            order(std::move(order_)) {
+            order(std::move(order_)), limit(limit_) {
                 has_sort = (bool)order;
             }
 };

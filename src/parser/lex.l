@@ -56,6 +56,7 @@ single_op ";"|"("|")"|","|"*"|"="|">"|"<"|"."
 {new_line} { /* ignore new line */ }
     /* keywords */
 "SHOW" { return SHOW; }
+"LIMIT" { return LIMIT; }
 "BEGIN" { return TXN_BEGIN; }
 "COMMIT" { return TXN_COMMIT; }
 "ABORT" { return TXN_ABORT; }
