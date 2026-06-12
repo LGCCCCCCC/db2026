@@ -193,12 +193,13 @@ void RecoveryManager::redo() {
                     ensure_page_exists(fh, log_rec.rid_.page_no);
 
                     if (!is_record_safe(buffer_pool_manager_, fh, log_rec.rid_)) {
-                        // slot 空闲：执行插入 + 维护索引
+                        // slot 空闲：执行数据插入
                         fh->insert_record(log_rec.rid_, log_rec.insert_value_.data);
-                        insert_into_indexes(sm_manager_, tab_name,
-                                            log_rec.rid_, log_rec.insert_value_.data);
                     }
-                    // slot 已有记录：说明此操作已持久化，幂等跳过
+                    // 无论 slot 是否有记录，都尝试维护索引
+                    // （索引 insert_entry 在 key 重复时幂等安全，处理数据已持久化但索引丢失的情况）
+                    insert_into_indexes(sm_manager_, tab_name,
+                                        log_rec.rid_, log_rec.insert_value_.data);
                     std::cerr << "[Recovery] redo INSERT txn=" << entry.txn_id << std::endl;
                     break;
                 }
@@ -224,11 +225,14 @@ void RecoveryManager::redo() {
 
                     auto* fh = sm_manager_->fhs_.at(tab_name).get();
                     if (is_record_safe(buffer_pool_manager_, fh, log_rec.rid_)) {
+                        // 记录存在：删除旧索引，写入新记录，插入新索引
                         delete_from_indexes(sm_manager_, tab_name, log_rec.old_value_.data);
                         fh->update_record(log_rec.rid_, log_rec.new_value_.data, nullptr);
                         insert_into_indexes(sm_manager_, tab_name,
                                             log_rec.rid_, log_rec.new_value_.data);
                     }
+                    // 记录不存在：说明 UPDATE 还未持久化，但我们仍需确保索引正确
+                    // （此情况下数据和索引都应该是 old 状态，无需操作）
                     std::cerr << "[Recovery] redo UPDATE txn=" << entry.txn_id << std::endl;
                     break;
                 }

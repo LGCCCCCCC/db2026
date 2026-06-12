@@ -41,7 +41,7 @@ Transaction * TransactionManager::begin(Transaction* txn, LogManager* log_manage
     // 可见性条件：commit_ts <= start_ts 表示在本事务快照之前已提交。
     txn->set_start_ts(mvcc_manager_.get_current_ts());
     txn->set_active_at_begin(mvcc_manager_.get_active_txns_snapshot());
-    mvcc_manager_.add_active_txn(txn->get_transaction_id());
+    mvcc_manager_.add_active_txn_with_ts(txn->get_transaction_id(), txn->get_start_ts());
     
     // WAL: 写BEGIN日志
     if (log_manager != nullptr) {
@@ -77,6 +77,18 @@ void TransactionManager::commit(Transaction* txn, LogManager* log_manager) {
     timestamp_t commit_ts = mvcc_manager_.alloc_commit_ts();
     mvcc_manager_.commit_versions(txn->get_transaction_id(), commit_ts);
     mvcc_manager_.remove_active_txn(txn->get_transaction_id());
+
+    // MVCC GC: 基于最小活跃事务 start_ts 清理不再需要的旧版本
+    {
+        timestamp_t min_ts = mvcc_manager_.get_min_active_start_ts();
+        if (min_ts == INVALID_TS) {
+            // 无活跃事务，所有版本都可以 GC
+            mvcc_manager_.gc_versions(commit_ts + 1);
+        } else {
+            // 有活跃事务，GC 早于最小 start_ts 的版本
+            mvcc_manager_.gc_versions(min_ts);
+        }
+    }
     
     // SSI: 标记事务已提交（传入提交时间戳供危险结构检测）
     ssi_manager_.commit_txn(txn->get_transaction_id(), commit_ts);

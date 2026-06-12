@@ -29,6 +29,8 @@
 #include <memory>
 #include <string>
 #include <algorithm>
+#include <unordered_map>
+#include <limits>
 
 #include "common/config.h"
 #include "record/rm_defs.h"
@@ -81,9 +83,29 @@ public:
         active_txns_.insert(txn_id);
     }
 
+    // 注册活跃事务及其 start_ts（用于 GC 水位计算）
+    void add_active_txn_with_ts(txn_id_t txn_id, timestamp_t start_ts) {
+        std::lock_guard<std::mutex> lock(latch_);
+        active_txns_.insert(txn_id);
+        txn_start_ts_[txn_id] = start_ts;
+    }
+
     void remove_active_txn(txn_id_t txn_id) {
         std::lock_guard<std::mutex> lock(latch_);
         active_txns_.erase(txn_id);
+        txn_start_ts_.erase(txn_id);
+    }
+
+    // 获取所有活跃事务中最小的 start_ts（用于 GC 安全水位）
+    // 如无活跃事务返回 INVALID_TS
+    timestamp_t get_min_active_start_ts() const {
+        std::lock_guard<std::mutex> lock(latch_);
+        if (txn_start_ts_.empty()) return INVALID_TS;
+        timestamp_t min_ts = std::numeric_limits<timestamp_t>::max();
+        for (auto& [tid, ts] : txn_start_ts_) {
+            if (ts < min_ts) min_ts = ts;
+        }
+        return min_ts;
     }
 
     bool is_txn_active(txn_id_t txn_id) const {
@@ -185,6 +207,43 @@ public:
                     if (ver.deleted_by == txn_id && ver.delete_ts == INVALID_TS) {
                         ver.delete_ts = commit_ts;
                     }
+                }
+            }
+        }
+    }
+
+    // GC: 清理对所有当前活跃事务都不可见的旧版本
+    // 在每次事务 commit 后调用，传入当前最小活跃事务的 start_ts
+    void gc_versions(timestamp_t min_active_start_ts) {
+        std::lock_guard<std::mutex> lock(version_latch_);
+        for (auto& [tab_name, rid_map] : version_store_) {
+            for (auto& [rid, versions] : rid_map) {
+                if (versions.empty()) continue;
+
+                // 找到最新的、对所有活跃事务都可见的已提交版本
+                // 该版本之前的所有旧版本都可以安全删除
+                int keep_from = 0;
+                for (int i = (int)versions.size() - 1; i >= 0; --i) {
+                    const auto& ver = versions[i];
+                    // 未提交版本必须保留
+                    if (ver.create_ts == INVALID_TS) continue;
+                    // 对所有活跃事务都可见（create_ts < min_active_start_ts）
+                    if (ver.create_ts < min_active_start_ts) {
+                        keep_from = i;  // 保留这条及之后的版本
+                        break;
+                    }
+                }
+                // 删除 keep_from 之前的所有旧版本
+                if (keep_from > 0) {
+                    versions.erase(versions.begin(), versions.begin() + keep_from);
+                }
+            }
+            // 清理空的 rid 条目
+            for (auto it = rid_map.begin(); it != rid_map.end(); ) {
+                if (it->second.empty()) {
+                    it = rid_map.erase(it);
+                } else {
+                    ++it;
                 }
             }
         }
@@ -397,6 +456,7 @@ private:
     mutable std::mutex latch_;
     std::atomic<timestamp_t> next_ts_;
     std::set<txn_id_t> active_txns_;
+    std::unordered_map<txn_id_t, timestamp_t> txn_start_ts_;  // 活跃事务 start_ts 映射
 
     std::map<std::string, std::map<Rid, std::vector<RecordVersion>, RidCompare>> version_store_;
     mutable std::mutex version_latch_;
