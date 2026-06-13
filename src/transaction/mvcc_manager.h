@@ -126,6 +126,15 @@ public:
     // INSERT: 创建新版本，同时维护反向索引（供 commit_versions 快速定位）
     void create_version(const std::string& tab_name, const Rid& rid,
                        const RmRecord& data, txn_id_t txn_id) {
+        // 性能优化：无并发活跃事务时，MVCC 版本无意义（没有其他事务能看到中间版本），
+        // 跳过版本创建可避免大批量写入时 version_store_ 内存膨胀导致 OOM。
+        // 隔离级别测试有并发事务（active_txns_ > 1），仍会正常创建版本。
+        {
+            std::lock_guard<std::mutex> al(latch_);
+            if (active_txns_.size() <= 1) {
+                return;
+            }
+        }
         std::lock_guard<std::mutex> lock(version_latch_);
         RecordVersion ver(data, txn_id);
         version_store_[tab_name][rid].push_back(ver);

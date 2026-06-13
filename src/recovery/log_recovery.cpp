@@ -12,6 +12,7 @@ See the Mulan PSL v2 for more details. */
 #include <fstream>
 #include <cstring>
 #include "index/ix.h"
+#include "record/rm_scan.h"
 
 static const std::string CHECKPOINT_FILE = "checkpoint.meta";
 
@@ -332,4 +333,65 @@ void RecoveryManager::undo() {
     redo_list_.clear();
     undo_list_.clear();
     std::cerr << "[Recovery] undo done." << std::endl;
+}
+
+// ============================================================
+// 恢复完成后重建所有索引
+// crash 时 B+树索引页可能部分落盘导致损坏，redo/undo 维护的索引也可能不完整。
+// 基于已恢复的数据文件重建索引，保证索引与数据完全一致。
+// ============================================================
+void RecoveryManager::rebuild_indexes() {
+    auto* ix_manager = sm_manager_->get_ix_manager();
+
+    // 通过 fhs_（public）遍历所有表名，再用 get_table（public）取元数据
+    for (auto& [tab_name, fh_ptr] : sm_manager_->fhs_) {
+        TabMeta& tab_meta = sm_manager_->db_.get_table(tab_name);
+        if (tab_meta.indexes.empty()) continue;
+
+        RmFileHandle* fh = fh_ptr.get();
+
+        for (auto& index : tab_meta.indexes) {
+            std::string ix_name = ix_manager->get_index_name(tab_name, index.cols);
+
+            // 关闭并销毁旧索引文件
+            auto ih_it = sm_manager_->ihs_.find(ix_name);
+            if (ih_it != sm_manager_->ihs_.end()) {
+                ix_manager->close_index(ih_it->second.get());
+                sm_manager_->ihs_.erase(ih_it);
+            }
+            try {
+                ix_manager->destroy_index(tab_name, index.cols);
+            } catch (...) {
+                // 文件可能不存在，忽略
+            }
+
+            // 重新创建空索引并打开
+            ix_manager->create_index(tab_name, index.cols);
+            auto ih = ix_manager->open_index(tab_name, index.cols);
+
+            // 全表扫描，重新插入所有记录的索引项
+            for (RmScan scan(fh); !scan.is_end(); scan.next()) {
+                Rid rid = scan.rid();
+                std::unique_ptr<RmRecord> rec;
+                try {
+                    rec = fh->get_record(rid, nullptr);
+                } catch (...) {
+                    continue;
+                }
+                if (rec == nullptr) continue;
+
+                char* key = new char[index.col_tot_len];
+                int offset = 0;
+                for (int i = 0; i < index.col_num; ++i) {
+                    memcpy(key + offset, rec->data + index.cols[i].offset, index.cols[i].len);
+                    offset += index.cols[i].len;
+                }
+                ih->insert_entry(key, rid, nullptr);
+                delete[] key;
+            }
+
+            sm_manager_->ihs_[ix_name] = std::move(ih);
+        }
+    }
+    std::cerr << "[Recovery] rebuild_indexes done." << std::endl;
 }

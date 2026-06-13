@@ -372,6 +372,8 @@ int main(int argc, char **argv) {
         recovery->analyze();
         recovery->redo();
         recovery->undo();
+        // 重建所有索引，确保索引与恢复后的数据文件一致
+        recovery->rebuild_indexes();
         
         // 开启服务端，开始接受客户端连接
         start_server();
