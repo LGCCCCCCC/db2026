@@ -67,13 +67,18 @@ void TransactionManager::commit(Transaction* txn, LogManager* log_manager) {
         return;
     }
     
-    // WAL: 写COMMIT日志并刷盘（commit前必须保证日志持久化）
+    // WAL: 写COMMIT日志
+    // 对显式事务必须强制刷盘（保证持久性）
+    // 对隐式单语句事务只写缓冲区（通过批量刷盘提升性能）
     if (log_manager != nullptr) {
         CommitLogRecord log_rec(txn->get_transaction_id());
         log_rec.prev_lsn_ = txn->get_prev_lsn();
         lsn_t lsn = log_manager->add_log_to_buffer(&log_rec);
         txn->set_prev_lsn(lsn);
-        log_manager->flush_log_to_disk();
+        // 只有显式事务（begin...commit）才强制同步刷盘
+        if (txn->get_txn_mode()) {
+            log_manager->flush_log_to_disk();
+        }
     }
     
     // MVCC: 分配提交时间戳并提交所有版本
@@ -109,12 +114,7 @@ void TransactionManager::commit(Transaction* txn, LogManager* log_manager) {
     lock_set->clear();
     txn->get_write_set()->clear();
     
-    // 刷日志
-    if (log_manager != nullptr) {
-        log_manager->flush_log_to_disk();
-    }
-    
-    // 更新事务状态
+    // 更新事务状态（不再需要第二次 flush_log_to_disk）
     txn->set_state(TransactionState::COMMITTED);
 }
 

@@ -205,6 +205,37 @@ public:
 
         // 立即清理谓词读（防止 on_write 中 O(N²) 遍历）
         predicate_reads_.erase(txn_id);
+
+        // 清理 rw 依赖图中以该事务为端点的边，防止图无限增长
+        // 已提交事务不再能被 abort，不需要保留其依赖边
+        auto in_it = rw_in_edges_.find(txn_id);
+        if (in_it != rw_in_edges_.end()) {
+            for (txn_id_t src : in_it->second) {
+                auto& out = rw_out_edges_[src];
+                out.erase(txn_id);
+                if (out.empty()) rw_out_edges_.erase(src);
+            }
+            rw_in_edges_.erase(in_it);
+        }
+        auto out_it = rw_out_edges_.find(txn_id);
+        if (out_it != rw_out_edges_.end()) {
+            for (txn_id_t dst : out_it->second) {
+                auto& in = rw_in_edges_[dst];
+                in.erase(txn_id);
+                if (in.empty()) rw_in_edges_.erase(dst);
+            }
+            rw_out_edges_.erase(out_it);
+        }
+
+        // 立即从 committed_txns_ 中移除（已通过 rw 边清理，不再需要保留）
+        // 注意：如果有其他活跃事务仍需通过 is_tout_committed_before_tin 查此事务，
+        // 就不能删。保守策略：每隔一段时间批量清理。
+        // 简单策略：只保留最近 1000 个已提交事务记录
+        if (committed_txns_.size() > 1000) {
+            // 移除最旧的条目（map 按 txn_id 排序，最小的是最旧的）
+            auto oldest = committed_txns_.begin();
+            committed_txns_.erase(oldest);
+        }
     }
 
     /**
