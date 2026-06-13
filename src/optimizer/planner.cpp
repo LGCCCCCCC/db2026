@@ -293,23 +293,16 @@ std::shared_ptr<Plan> Planner::make_one_rel(std::shared_ptr<Query> query)
     std::vector<std::shared_ptr<Plan>> table_scan_executors(tables.size());
     for (size_t i = 0; i < tables.size(); i++) {
         auto curr_conds = pop_conds(query->conds, tables[i]);
+        // 题目要求只使用 SeqScan，不使用 IndexScan
         std::vector<std::string> index_col_names;
-        bool index_exist = get_index_cols(tables[i], curr_conds, index_col_names);
         
         std::shared_ptr<Plan> scan_plan;
-        if (index_exist == false) {  // 该表没有索引
-            index_col_names.clear();
-            // 创建不带条件的扫描节点
-            scan_plan = std::make_shared<ScanPlan>(T_SeqScan, sm_manager_, tables[i], 
-                                                    std::vector<Condition>(), index_col_names);
-        } else {  // 存在索引
-            // 对于索引扫描，将条件放在扫描节点
-            scan_plan = std::make_shared<ScanPlan>(T_IndexScan, sm_manager_, tables[i], 
-                                                    curr_conds, index_col_names);
-        }
+        // 创建不带条件的顺序扫描节点
+        scan_plan = std::make_shared<ScanPlan>(T_SeqScan, sm_manager_, tables[i], 
+                                                std::vector<Condition>(), index_col_names);
         
-        // 对于顺序扫描，将条件下推为Filter节点
-        if (!index_exist && !curr_conds.empty()) {
+        // 将条件下推为Filter节点
+        if (!curr_conds.empty()) {
             scan_plan = std::make_shared<FilterPlan>(scan_plan, curr_conds);
         }
         
@@ -1191,9 +1184,10 @@ std::vector<ColMeta> Planner::get_plan_output_cols(std::shared_ptr<Plan> plan)
  */
 void Planner::check_index_join(std::shared_ptr<JoinPlan> join_plan)
 {
-    // 获取右表的表名
-    std::string right_tab_name;
-    std::shared_ptr<ScanPlan> right_scan;
+    // 题目要求只使用 SeqScan，禁用 INLJ
+    // 所有连接均使用 NLJ + SeqScan 执行
+    return;
+}
     
     // 右表可能被 ProjectionPlan 或 FilterPlan 包裹
     auto right_plan = join_plan->right_;
