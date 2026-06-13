@@ -128,11 +128,27 @@ int main(int argc, char *argv[]) {
             continue;
         }
 
-        // 拼接到待处理命令
+        // 拼接到待处理命令，跳过纯注释行
         if (!pending_command.empty()) {
             pending_command += " ";
         }
-        pending_command += line;
+        // 如果本行是纯注释（去掉首尾空白后以 -- 开头），跳过不拼接
+        std::string trimmed_line = line;
+        // 去掉首尾空白
+        size_t start = trimmed_line.find_first_not_of(" \t\r\n");
+        if (start == std::string::npos) {
+            // 空行，不拼接，也不重置
+            if (!pending_command.empty() && pending_command.back() == ' ') {
+                pending_command.pop_back();  // 去掉刚才加的空格
+            }
+        } else if (trimmed_line.substr(start, 2) == "--") {
+            // 纯注释行，直接跳过
+            if (!pending_command.empty() && pending_command.back() == ' ') {
+                pending_command.pop_back();
+            }
+        } else {
+            pending_command += line;
+        }
 
         // 检查是否是退出命令
         if (pending_command == "exit" || pending_command == "exit;" || 
