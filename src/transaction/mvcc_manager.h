@@ -584,11 +584,14 @@ public:
     }
 
     /**
-     * 返回某张表上对 txn_id 快照不可见的写入者集合（谓词读依赖）
+     * 返回某张表上对 txn_id 快照不可见的写入者集合（谓词读依赖）。
+     * @param rec_matcher 可选回调：判断某条版本数据是否落在当前查询谓词范围内。
+     *                    只有写入的记录会改变本次查询结果时才建立依赖。传 nullptr 表示不过滤。
      */
     std::set<txn_id_t> get_invisible_writers_for_table(
             const std::string& tab_name, txn_id_t txn_id,
-            timestamp_t start_ts, const std::set<txn_id_t>& active_at_begin) {
+            timestamp_t start_ts, const std::set<txn_id_t>& active_at_begin,
+            const std::function<bool(const char*)>& rec_matcher = nullptr) {
         std::lock_guard<std::mutex> lock(version_latch_);
         std::set<txn_id_t> writers;
         auto it = version_store_.find(tab_name);
@@ -596,6 +599,9 @@ public:
 
         for (const auto& [rid, versions] : it->second) {
             for (const auto& ver : versions) {
+                // 该版本的数据是否落在查询谓词范围内（不匹配则该写入不影响本次查询结果）
+                bool matches = (rec_matcher == nullptr) ? true : rec_matcher(ver.data.data);
+                if (!matches) continue;
                 if (ver.created_by != INVALID_TXN_ID && ver.created_by != txn_id) {
                     bool invisible = false;
                     if (ver.create_ts == INVALID_TS) {

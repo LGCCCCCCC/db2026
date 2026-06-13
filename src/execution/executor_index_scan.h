@@ -214,10 +214,15 @@ class IndexScanExecutor : public AbstractExecutor {
             is_ssi_level(context_->txn_->get_isolation_level()) && !context_->ssi_no_read_track_) {
             context_->ssi_mgr_->add_predicate_read(
                 context_->txn_->get_transaction_id(), tab_name_, conds_);
-            // 检查表级不可见写入者
+            // 检查表级不可见写入者（精确谓词匹配：只有落在查询范围内的写入才建立依赖）
+            auto& cols_ref = cols_;
+            auto& conds_ref = conds_;
             auto invisible_writers = context_->mvcc_mgr_->get_invisible_writers_for_table(
                 tab_name_, context_->txn_->get_transaction_id(),
-                context_->txn_->get_start_ts(), context_->txn_->get_active_at_begin());
+                context_->txn_->get_start_ts(), context_->txn_->get_active_at_begin(),
+                [&cols_ref, &conds_ref](const char* data) {
+                    return eval_conds_on_record(data, cols_ref, conds_ref);
+                });
             if (!invisible_writers.empty()) {
                 bool danger = context_->ssi_mgr_->on_read(
                     context_->txn_->get_transaction_id(), tab_name_, invisible_writers);

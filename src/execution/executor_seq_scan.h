@@ -306,12 +306,17 @@ class SeqScanExecutor : public AbstractExecutor {
         // 记录谓词读（含空结果查询）
         context_->ssi_mgr_->add_predicate_read(txn_id, tab_name_, fed_conds_);
 
-        // Bug 5 修复：对整张表检查快照不可见的写入者（用于谓词读的读端依赖）
+        // 检查对本事务快照不可见、且落在本查询谓词范围内的写入者（精确谓词匹配）
+        auto& cols = cols_;
+        auto& conds = fed_conds_;
         auto invisible_writers = context_->mvcc_mgr_->get_invisible_writers_for_table(
             tab_name_,
             txn_id,
             context_->txn_->get_start_ts(),
-            context_->txn_->get_active_at_begin());
+            context_->txn_->get_active_at_begin(),
+            [&cols, &conds](const char* data) {
+                return eval_conds_on_record(data, cols, conds);
+            });
 
         if (!invisible_writers.empty()) {
             bool danger = context_->ssi_mgr_->on_read(txn_id, tab_name_, invisible_writers);
