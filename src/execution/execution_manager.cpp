@@ -676,9 +676,8 @@ std::string QlManager::value_to_str(const Value& val) {
     if (val.type == TYPE_INT) {
         ss << val.int_val;
     } else if (val.type == TYPE_FLOAT) {
-        // 与 SQL 原始格式保持一致：去掉尾随零
         char buf[64];
-        snprintf(buf, sizeof(buf), "%g", (double)val.float_val);
+        snprintf(buf, sizeof(buf), "%f", (double)val.float_val);
         ss << buf;
     } else if (val.type == TYPE_STRING) {
         ss << "'" << std::string(val.str_val) << "'";

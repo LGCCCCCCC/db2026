@@ -220,22 +220,45 @@ public:
             for (auto& [rid, versions] : rid_map) {
                 if (versions.empty()) continue;
 
-                // 找到最新的、对所有活跃事务都可见的已提交版本
+                // 找到最新的、对所有活跃事务都可见的已提交版本的索引
                 // 该版本之前的所有旧版本都可以安全删除
-                int keep_from = 0;
+                int keep_from = -1;  // -1 表示还没找到
                 for (int i = (int)versions.size() - 1; i >= 0; --i) {
                     const auto& ver = versions[i];
-                    // 未提交版本必须保留
-                    if (ver.create_ts == INVALID_TS) continue;
-                    // 对所有活跃事务都可见（create_ts < min_active_start_ts）
+                    if (ver.create_ts == INVALID_TS) continue;  // 未提交，跳过
                     if (ver.create_ts < min_active_start_ts) {
                         keep_from = i;  // 保留这条及之后的版本
                         break;
                     }
                 }
-                // 删除 keep_from 之前的所有旧版本
+
                 if (keep_from > 0) {
+                    // 删除 keep_from 之前的所有旧版本
                     versions.erase(versions.begin(), versions.begin() + keep_from);
+                } else if (keep_from == 0) {
+                    // 第0条就是最旧的可见版本，之前没有更旧的，什么都不删
+                } else {
+                    // keep_from == -1：所有版本都是未提交，或所有版本的 create_ts >= min_ts
+                    // 什么都不删
+                }
+
+                // 额外清理：如果版本链只有已提交删除的版本，且对所有活跃事务不可见，
+                // 可以将整个版本链清空（记录已物理删除且不再需要历史版本）
+                if (!versions.empty()) {
+                    bool all_deleted_and_invisible = true;
+                    for (auto& ver : versions) {
+                        // 有未提交版本，不能清空
+                        if (ver.create_ts == INVALID_TS) { all_deleted_and_invisible = false; break; }
+                        // 有对活跃事务可见的版本，不能清空
+                        if (ver.create_ts >= min_active_start_ts) { all_deleted_and_invisible = false; break; }
+                        // 该版本未被删除，说明记录仍存在，不能清空
+                        if (ver.delete_ts == INVALID_TS) { all_deleted_and_invisible = false; break; }
+                        // 删除时间戳对活跃事务可见
+                        if (ver.delete_ts >= min_active_start_ts) { all_deleted_and_invisible = false; break; }
+                    }
+                    if (all_deleted_and_invisible) {
+                        versions.clear();
+                    }
                 }
             }
             // 清理空的 rid 条目

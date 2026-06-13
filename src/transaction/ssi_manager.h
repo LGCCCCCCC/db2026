@@ -184,18 +184,38 @@ public:
     // ========== 事务生命周期管理 ==========
 
     /**
-     * 事务提交：记录提交时间戳，保留读写集和依赖供并发检测使用
+     * 事务提交：记录提交时间戳，同时清理读写集合防止内存无限增长
      */
     void commit_txn(txn_id_t txn_id, timestamp_t commit_ts) {
         std::lock_guard<std::mutex> lock(latch_);
         committed_txns_[txn_id] = commit_ts;
+
+        // 清理读集合（同时更新反向索引 record_readers_）
+        auto rs_it = read_sets_.find(txn_id);
+        if (rs_it != read_sets_.end()) {
+            for (auto& rec_key : rs_it->second) {
+                auto rr_it = record_readers_.find(rec_key);
+                if (rr_it != record_readers_.end()) {
+                    rr_it->second.erase(txn_id);
+                    if (rr_it->second.empty()) {
+                        record_readers_.erase(rr_it);
+                    }
+                }
+            }
+            read_sets_.erase(rs_it);
+        }
+
+        // 清理写集合
+        write_sets_.erase(txn_id);
+
+        // 清理谓词读（防止 on_write 中谓词遍历无限增长）
+        predicate_reads_.erase(txn_id);
+
+        // 注意：不清理 rw 依赖图边，保留供危险结构检测使用
     }
 
     /**
      * 事务回滚/中止：清理所有相关状态
-     *   - 读集合、写集合、谓词读全部清理
-     *   - 从 rw 依赖图中移除所有涉及该事务的边
-     *   - 后续危险结构检测不再受其影响
      */
     void cleanup_txn(txn_id_t txn_id) {
         std::lock_guard<std::mutex> lock(latch_);
@@ -208,6 +228,7 @@ public:
                 auto rr_it = record_readers_.find(rec_key);
                 if (rr_it != record_readers_.end()) {
                     rr_it->second.erase(txn_id);
+                    if (rr_it->second.empty()) record_readers_.erase(rr_it);
                 }
             }
             read_sets_.erase(rs_it);
@@ -224,6 +245,7 @@ public:
         if (in_it != rw_in_edges_.end()) {
             for (txn_id_t src : in_it->second) {
                 rw_out_edges_[src].erase(txn_id);
+                if (rw_out_edges_[src].empty()) rw_out_edges_.erase(src);
             }
             rw_in_edges_.erase(in_it);
         }
@@ -231,8 +253,37 @@ public:
         if (out_it != rw_out_edges_.end()) {
             for (txn_id_t dst : out_it->second) {
                 rw_in_edges_[dst].erase(txn_id);
+                if (rw_in_edges_[dst].empty()) rw_in_edges_.erase(dst);
             }
             rw_out_edges_.erase(out_it);
+        }
+
+        // 定期清理 aborted_txns_ 和过期的 committed_txns_（防止无限增长）
+        ++gc_counter_;
+        if (gc_counter_ >= 1000) {
+            gc_counter_ = 0;
+            // 清理不再被任何活跃依赖引用的已提交/已中止事务记录
+            // 简单策略：只要 committed_txns_ 中的事务不在任何边的端点，就可以删除
+            std::set<txn_id_t> referenced;
+            for (auto& [a, bs] : rw_out_edges_) {
+                referenced.insert(a);
+                for (auto b : bs) referenced.insert(b);
+            }
+            for (auto it = committed_txns_.begin(); it != committed_txns_.end(); ) {
+                if (!referenced.count(it->first)) {
+                    it = committed_txns_.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+            // aborted_txns_ 同样清理不再被引用的
+            for (auto it = aborted_txns_.begin(); it != aborted_txns_.end(); ) {
+                if (!referenced.count(*it)) {
+                    it = aborted_txns_.erase(it);
+                } else {
+                    ++it;
+                }
+            }
         }
     }
 
@@ -358,4 +409,7 @@ private:
 
     // 已回滚/中止事务
     std::set<txn_id_t> aborted_txns_;
+
+    // GC 计数器
+    int gc_counter_ = 0;
 };

@@ -210,8 +210,10 @@ void RecoveryManager::redo() {
                     if (!sm_manager_->db_.is_table(tab_name)) break;
 
                     auto* fh = sm_manager_->fhs_.at(tab_name).get();
+                    // 无论 slot 是否已为空，都尝试从索引删除该 key（幂等安全）
+                    delete_from_indexes(sm_manager_, tab_name, log_rec.delete_value_.data);
                     if (is_record_safe(buffer_pool_manager_, fh, log_rec.rid_)) {
-                        delete_from_indexes(sm_manager_, tab_name, log_rec.delete_value_.data);
+                        // slot 仍有记录，说明物理删除未持久化，执行删除
                         fh->delete_record(log_rec.rid_, nullptr);
                     }
                     std::cerr << "[Recovery] redo DELETE txn=" << entry.txn_id << std::endl;
@@ -225,14 +227,18 @@ void RecoveryManager::redo() {
 
                     auto* fh = sm_manager_->fhs_.at(tab_name).get();
                     if (is_record_safe(buffer_pool_manager_, fh, log_rec.rid_)) {
-                        // 记录存在：删除旧索引，写入新记录，插入新索引
+                        // 读出当前物理记录（可能是 old_value 也可能已经是 new_value）
+                        // 用当前值删旧索引（幂等：key 不存在时 delete_entry 返回 false）
+                        // 先尝试删除 old_value 对应的索引 key
                         delete_from_indexes(sm_manager_, tab_name, log_rec.old_value_.data);
+                        // 再尝试删除当前物理值对应的索引 key（处理数据已是 new_value 但索引未更新的情况）
+                        delete_from_indexes(sm_manager_, tab_name, log_rec.new_value_.data);
+                        // 写入 new_value
                         fh->update_record(log_rec.rid_, log_rec.new_value_.data, nullptr);
+                        // 插入 new_value 对应的索引 key（幂等：key 重复时 insert_entry 返回 IX_NO_PAGE）
                         insert_into_indexes(sm_manager_, tab_name,
                                             log_rec.rid_, log_rec.new_value_.data);
                     }
-                    // 记录不存在：说明 UPDATE 还未持久化，但我们仍需确保索引正确
-                    // （此情况下数据和索引都应该是 old 状态，无需操作）
                     std::cerr << "[Recovery] redo UPDATE txn=" << entry.txn_id << std::endl;
                     break;
                 }
@@ -270,8 +276,9 @@ void RecoveryManager::undo() {
                     if (!sm_manager_->db_.is_table(tab_name)) break;
 
                     auto* fh = sm_manager_->fhs_.at(tab_name).get();
+                    // 无论 slot 是否存在，都清理索引（幂等安全）
+                    delete_from_indexes(sm_manager_, tab_name, log_rec.insert_value_.data);
                     if (is_record_safe(buffer_pool_manager_, fh, log_rec.rid_)) {
-                        delete_from_indexes(sm_manager_, tab_name, log_rec.insert_value_.data);
                         fh->delete_record(log_rec.rid_, nullptr);
                     }
                     std::cerr << "[Recovery] undo INSERT txn=" << entry.txn_id << std::endl;

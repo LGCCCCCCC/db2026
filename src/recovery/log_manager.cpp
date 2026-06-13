@@ -25,8 +25,8 @@ lsn_t LogManager::add_log_to_buffer(LogRecord* log_record) {
     
     // 如果缓冲区满了，先刷盘
     if (log_buffer_.is_full(log_record->log_tot_len_)) {
-        // 临时释放锁刷盘（flush内部会再加锁，这里直接在锁内操作）
         disk_manager_->write_log(log_buffer_.buffer_, log_buffer_.offset_);
+        persist_lsn_ = global_lsn_ - 1;  // 更新持久化 LSN
         log_buffer_.offset_ = 0;
         memset(log_buffer_.buffer_, 0, sizeof(log_buffer_.buffer_));
     }
