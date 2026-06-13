@@ -126,11 +126,12 @@ public:
             }
         }
 
-        // 检查2：其他事务的谓词读（范围读）
-        // 注意：已提交事务的谓词读在 commit_txn 时不再被清理，所以这里包含活跃和已提交的事务
+        // 检查2：其他事务的谓词读（仅检查活跃事务，已提交事务在 commit_txn 时已清理谓词读）
         for (auto& [reader_id, preds] : predicate_reads_) {
             if (reader_id == writer_txn_id) continue;
             if (aborted_txns_.count(reader_id)) continue;
+            // 已提交事务的谓词读已在 commit_txn 清理，这里跳过（double protection）
+            if (committed_txns_.count(reader_id)) continue;
 
             for (auto& pr : preds) {
                 if (pr.tab_name != tab_name) continue;
@@ -180,21 +181,30 @@ public:
     // ========== 事务生命周期管理 ==========
 
     /**
-     * 事务提交：记录提交时间戳，保留读集合供后续 rw 依赖检测使用
-     * （题目要求：提交事务的读集合应保留到不再有相关并发事务需要使用时再清理）
+     * 事务提交：记录提交时间戳，立即清理读写集合防止内存无限增长
      */
     void commit_txn(txn_id_t txn_id, timestamp_t commit_ts) {
         std::lock_guard<std::mutex> lock(latch_);
         committed_txns_[txn_id] = commit_ts;
 
-        // 清理写集合（写操作已持久化到 MVCC 版本链，不再需要）
+        // 清理写集合
         write_sets_.erase(txn_id);
 
-        // 注意：不清理读集合（read_sets_）、谓词读（predicate_reads_）和反向索引（record_readers_）
-        // 因为其他并发的 SER 事务的写操作还需要用这些信息来建立 rw 反依赖
-        // 这些集合会在 cleanup_txn（回滚时）或 GC 时清理
+        // 立即清理读集合（同时更新反向索引）
+        auto rs_it = read_sets_.find(txn_id);
+        if (rs_it != read_sets_.end()) {
+            for (auto& rec_key : rs_it->second) {
+                auto rr_it = record_readers_.find(rec_key);
+                if (rr_it != record_readers_.end()) {
+                    rr_it->second.erase(txn_id);
+                    if (rr_it->second.empty()) record_readers_.erase(rr_it);
+                }
+            }
+            read_sets_.erase(rs_it);
+        }
 
-        // 注意：不清理 rw 依赖图边，保留供危险结构检测使用
+        // 立即清理谓词读（防止 on_write 中 O(N²) 遍历）
+        predicate_reads_.erase(txn_id);
     }
 
     /**

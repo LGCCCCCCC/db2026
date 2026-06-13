@@ -81,15 +81,18 @@ void TransactionManager::commit(Transaction* txn, LogManager* log_manager) {
     mvcc_manager_.commit_versions(txn->get_transaction_id(), commit_ts);
     mvcc_manager_.remove_active_txn(txn->get_transaction_id());
 
-    // MVCC GC: 基于最小活跃事务 start_ts 清理不再需要的旧版本
+    // MVCC GC: 每隔一定数量的提交才触发一次，避免每次 commit 都做 O(N) 遍历
     {
-        timestamp_t min_ts = mvcc_manager_.get_min_active_start_ts();
-        if (min_ts == INVALID_TS) {
-            // 无活跃事务，所有版本都可以 GC
-            mvcc_manager_.gc_versions(commit_ts + 1);
-        } else {
-            // 有活跃事务，GC 早于最小 start_ts 的版本
-            mvcc_manager_.gc_versions(min_ts);
+        static std::atomic<int> gc_commit_counter{0};
+        int cnt = ++gc_commit_counter;
+        // 每 5000 次 commit 触发一次 GC
+        if (cnt % 5000 == 0) {
+            timestamp_t min_ts = mvcc_manager_.get_min_active_start_ts();
+            if (min_ts == INVALID_TS) {
+                mvcc_manager_.gc_versions(commit_ts + 1);
+            } else {
+                mvcc_manager_.gc_versions(min_ts);
+            }
         }
     }
     

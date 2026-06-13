@@ -121,12 +121,14 @@ public:
 
     // ========== 版本链管理 ==========
 
-    // INSERT: 创建新版本
+    // INSERT: 创建新版本，同时维护反向索引（供 commit_versions 快速定位）
     void create_version(const std::string& tab_name, const Rid& rid,
                        const RmRecord& data, txn_id_t txn_id) {
         std::lock_guard<std::mutex> lock(version_latch_);
         RecordVersion ver(data, txn_id);
         version_store_[tab_name][rid].push_back(ver);
+        // 维护反向索引：txn_id → [(tab_name, rid)]
+        txn_versions_[txn_id].emplace_back(tab_name, rid);
     }
 
     // DELETE / UPDATE 前：标记旧版本被当前事务删除
@@ -157,6 +159,8 @@ public:
                 placeholder.create_ts = 0;  // 表示在所有事务之前已存在
                 placeholder.deleted_by = txn_id;
                 versions.push_back(placeholder);
+                // 维护反向索引
+                txn_versions_[txn_id].emplace_back(tab_name, rid);
             }
             return true;
         }
@@ -186,6 +190,7 @@ public:
             // 自己创建的版本
             if (ver.created_by == txn_id) {
                 ver.deleted_by = txn_id;
+                // 反向索引已在 create_version 时建立，无需重复添加
                 return true;
             }
 
@@ -209,6 +214,8 @@ public:
 
             // 无冲突，标记删除
             ver.deleted_by = txn_id;
+            // 维护反向索引（该版本由其他事务创建，deleted_by 是本事务）
+            txn_versions_[txn_id].emplace_back(tab_name, rid);
             return true;
         }
 
@@ -218,17 +225,39 @@ public:
         return true;
     }
 
-    // COMMIT: 将事务的所有版本设置提交时间戳
+    // COMMIT: 使用反向索引快速定位当前事务创建/删除的版本，避免 O(全量) 遍历
     void commit_versions(txn_id_t txn_id, timestamp_t commit_ts) {
         std::lock_guard<std::mutex> lock(version_latch_);
-        for (auto& [tab_name, rid_map] : version_store_) {
-            for (auto& [rid, versions] : rid_map) {
-                for (auto& ver : versions) {
+
+        // 通过反向索引快速定位该事务操作过的 (tab_name, rid)
+        auto txn_it = txn_versions_.find(txn_id);
+        if (txn_it != txn_versions_.end()) {
+            for (auto& [tab_name, rid] : txn_it->second) {
+                auto tab_it = version_store_.find(tab_name);
+                if (tab_it == version_store_.end()) continue;
+                auto rid_it = tab_it->second.find(rid);
+                if (rid_it == tab_it->second.end()) continue;
+                for (auto& ver : rid_it->second) {
                     if (ver.created_by == txn_id && ver.create_ts == INVALID_TS) {
                         ver.create_ts = commit_ts;
                     }
                     if (ver.deleted_by == txn_id && ver.delete_ts == INVALID_TS) {
                         ver.delete_ts = commit_ts;
+                    }
+                }
+            }
+            txn_versions_.erase(txn_it);  // 清理反向索引
+        } else {
+            // 没有反向索引信息（兼容旧数据），回退到全量遍历
+            for (auto& [tab_name, rid_map] : version_store_) {
+                for (auto& [rid, versions] : rid_map) {
+                    for (auto& ver : versions) {
+                        if (ver.created_by == txn_id && ver.create_ts == INVALID_TS) {
+                            ver.create_ts = commit_ts;
+                        }
+                        if (ver.deleted_by == txn_id && ver.delete_ts == INVALID_TS) {
+                            ver.delete_ts = commit_ts;
+                        }
                     }
                 }
             }
@@ -295,11 +324,18 @@ public:
         }
     }
 
-    // ABORT: 撤销事务的所有版本修改
+    // ABORT: 撤销事务的所有版本修改，使用反向索引快速定位
     void abort_versions(txn_id_t txn_id) {
         std::lock_guard<std::mutex> lock(version_latch_);
-        for (auto& [tab_name, rid_map] : version_store_) {
-            for (auto& [rid, versions] : rid_map) {
+
+        auto txn_it = txn_versions_.find(txn_id);
+        if (txn_it != txn_versions_.end()) {
+            for (auto& [tab_name, rid] : txn_it->second) {
+                auto tab_it = version_store_.find(tab_name);
+                if (tab_it == version_store_.end()) continue;
+                auto rid_it = tab_it->second.find(rid);
+                if (rid_it == tab_it->second.end()) continue;
+                auto& versions = rid_it->second;
                 // 移除该事务创建的版本
                 versions.erase(
                     std::remove_if(versions.begin(), versions.end(),
@@ -310,6 +346,23 @@ public:
                     if (ver.deleted_by == txn_id) {
                         ver.deleted_by = INVALID_TXN_ID;
                         ver.delete_ts = INVALID_TS;
+                    }
+                }
+            }
+            txn_versions_.erase(txn_it);
+        } else {
+            // 兼容回退：全量遍历
+            for (auto& [tab_name, rid_map] : version_store_) {
+                for (auto& [rid, versions] : rid_map) {
+                    versions.erase(
+                        std::remove_if(versions.begin(), versions.end(),
+                            [txn_id](const RecordVersion& v) { return v.created_by == txn_id; }),
+                        versions.end());
+                    for (auto& ver : versions) {
+                        if (ver.deleted_by == txn_id) {
+                            ver.deleted_by = INVALID_TXN_ID;
+                            ver.delete_ts = INVALID_TS;
+                        }
                     }
                 }
             }
@@ -505,5 +558,7 @@ private:
     std::unordered_map<txn_id_t, timestamp_t> txn_start_ts_;  // 活跃事务 start_ts 映射
 
     std::map<std::string, std::map<Rid, std::vector<RecordVersion>, RidCompare>> version_store_;
+    // 反向索引：txn_id → [(tab_name, rid)]，供 commit_versions 快速定位
+    std::unordered_map<txn_id_t, std::vector<std::pair<std::string, Rid>>> txn_versions_;
     mutable std::mutex version_latch_;
 };
