@@ -226,10 +226,18 @@ void QlManager::select_from(std::unique_ptr<AbstractExecutor> executorTreeRoot, 
     rec_printer.print_separator(context);
     rec_printer.print_record(captions, context);
     rec_printer.print_separator(context);
+    // 始终写入表头到 output.txt（空结果时也要写表头）
+    std::fstream outfile;
+    outfile.open("output.txt", std::ios::out | std::ios::app);
+    outfile << "|";
+    for(int i = 0; i < (int)captions.size(); ++i) {
+        outfile << " " << captions[i] << " |";
+    }
+    outfile << "\n";
+
     // Print records
     size_t num_rec = 0;
-    std::vector<std::vector<std::string>> all_rows;
-    // 执行query_plan，先收集所有结果
+    // 执行query_plan
     for (executorTreeRoot->beginTuple(); !executorTreeRoot->is_end(); executorTreeRoot->nextTuple()) {
         auto Tuple = executorTreeRoot->Next();
         
@@ -258,30 +266,15 @@ void QlManager::select_from(std::unique_ptr<AbstractExecutor> executorTreeRoot, 
         }
         // print record into buffer
         rec_printer.print_record(columns, context);
-        all_rows.push_back(std::move(columns));
-        num_rec++;
-    }
-
-    // 只有有结果时才写 output.txt
-    if (num_rec > 0) {
-        std::fstream outfile;
-        outfile.open("output.txt", std::ios::out | std::ios::app);
-        // 写表头
+        // 写数据行到 output.txt
         outfile << "|";
-        for(int i = 0; i < captions.size(); ++i) {
-            outfile << " " << captions[i] << " |";
+        for(int i = 0; i < (int)columns.size(); ++i) {
+            outfile << " " << columns[i] << " |";
         }
         outfile << "\n";
-        // 写数据行
-        for (const auto& row : all_rows) {
-            outfile << "|";
-            for(int i = 0; i < row.size(); ++i) {
-                outfile << " " << row[i] << " |";
-            }
-            outfile << "\n";
-        }
-        outfile.close();
+        num_rec++;
     }
+    outfile.close();
     // Print footer into buffer
     rec_printer.print_separator(context);
     // Print record count into buffer

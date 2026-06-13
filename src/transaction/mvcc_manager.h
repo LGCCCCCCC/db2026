@@ -136,8 +136,19 @@ public:
                     txn_id_t txn_id, timestamp_t start_ts,
                     const std::set<txn_id_t>& active_at_begin,
                     const RmRecord* old_data = nullptr) {
+        // 先在 version_latch_ 外获取活跃事务快照，避免持有 version_latch_ 时再加 latch_
+        std::set<txn_id_t> active_snapshot;
+        {
+            std::lock_guard<std::mutex> al(latch_);
+            active_snapshot = active_txns_;
+        }
+
         std::lock_guard<std::mutex> lock(version_latch_);
         auto& versions = version_store_[tab_name][rid];
+
+        auto is_active = [&](txn_id_t tid) -> bool {
+            return active_snapshot.count(tid) > 0;
+        };
 
         if (versions.empty()) {
             // 版本链为空（纯物理数据），创建占位快照
@@ -158,8 +169,7 @@ public:
             // 如果该版本被在本事务 start_ts 之后才提交的删除覆盖，说明
             // 记录在本事务快照之后被删除 → 写写冲突
             if (ver.deleted_by != INVALID_TXN_ID && ver.deleted_by != txn_id) {
-                bool other_active = is_active_nolock(ver.deleted_by);
-                if (other_active) {
+                if (is_active(ver.deleted_by)) {
                     return false;  // 其他活跃事务正在删除 → 写写冲突
                 }
                 // 其他事务已提交删除：检查删除是否在本事务开始之后发生
@@ -180,7 +190,7 @@ public:
             }
 
             // 其他事务创建的版本：检查活跃性
-            if (ver.created_by != INVALID_TXN_ID && is_active_nolock(ver.created_by)) {
+            if (ver.created_by != INVALID_TXN_ID && is_active(ver.created_by)) {
                 return false;  // 另一个活跃事务未提交的写入 → 写写冲突
             }
 
@@ -193,7 +203,7 @@ public:
             // active_at_begin：开始时活跃、之后提交
             if (ver.created_by != INVALID_TXN_ID &&
                 active_at_begin.count(ver.created_by) &&
-                !is_active_nolock(ver.created_by)) {
+                !is_active(ver.created_by)) {
                 return false;
             }
 

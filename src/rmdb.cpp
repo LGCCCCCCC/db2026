@@ -167,6 +167,8 @@ void *client_handler(void *sock_fd) {
                     // 重置事务模式和ID，确保下一条语句能正确创建新事务
                     context->txn_->set_txn_mode(false);
                     txn_id = INVALID_TXN_ID;
+                    // 同步更新会话隔离级别（确保 SET TRANSACTION ISOLATION LEVEL 的效果不因 abort 而丢失）
+                    session_isolation_level = context->session_isolation_level_;
                     std::cout << e.GetInfo() << std::endl;
 
                     std::fstream outfile;
