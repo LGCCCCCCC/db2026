@@ -340,8 +340,38 @@ std::shared_ptr<Plan> Planner::make_one_rel(std::shared_ptr<Query> query)
         auto it = conds.begin();
         while (it != conds.end()) {
             std::shared_ptr<Plan> left , right;
-            left = pop_scan(scantbl, it->lhs_col.tab_name, joined_tables, table_scan_executors);
-            right = pop_scan(scantbl, it->rhs_col.tab_name, joined_tables, table_scan_executors);
+            
+            // 按 FROM 子句顺序确定外表（左）和内表（右）
+            // 不依赖条件的 lhs/rhs 顺序，避免 ON t_b.col = t_a.col 导致顺序颠倒
+            std::string lhs_tab = it->lhs_col.tab_name;
+            std::string rhs_tab = it->rhs_col.tab_name;
+            
+            // 找 lhs_tab 和 rhs_tab 在 tables 中的位置
+            int lhs_idx = -1, rhs_idx = -1;
+            for (size_t i = 0; i < tables.size(); i++) {
+                if (tables[i] == lhs_tab) lhs_idx = (int)i;
+                if (tables[i] == rhs_tab) rhs_idx = (int)i;
+            }
+            
+            // FROM 子句中位置靠前的作为外表（左），靠后的作为内表（右）
+            bool need_swap = (lhs_idx >= 0 && rhs_idx >= 0 && lhs_idx > rhs_idx);
+            
+            if (need_swap) {
+                // 条件 lhs 的表在 FROM 中靠后，需要 swap
+                left = pop_scan(scantbl, rhs_tab, joined_tables, table_scan_executors);
+                right = pop_scan(scantbl, lhs_tab, joined_tables, table_scan_executors);
+                // 同时交换条件的方向，保证 lhs 仍是左表的列
+                std::map<CompOp, CompOp> swap_op = {
+                    {OP_EQ, OP_EQ}, {OP_NE, OP_NE}, {OP_LT, OP_GT}, {OP_GT, OP_LT},
+                    {OP_LE, OP_GE}, {OP_GE, OP_LE},
+                };
+                std::swap(it->lhs_col, it->rhs_col);
+                it->op = swap_op.at(it->op);
+            } else {
+                left = pop_scan(scantbl, lhs_tab, joined_tables, table_scan_executors);
+                right = pop_scan(scantbl, rhs_tab, joined_tables, table_scan_executors);
+            }
+            
             std::vector<Condition> join_conds{*it};
             
             // 判断使用哪种join方式
