@@ -90,11 +90,17 @@ class InsertExecutor : public AbstractExecutor {
             }
         }
         
-        // MVCC: 创建新版本
+        // MVCC: 创建新版本（在记录写操作之前，保证 abort 时版本链也会被清理）
         if (context_->mvcc_mgr_ != nullptr && context_->txn_ != nullptr &&
             is_mvcc_level(context_->txn_->get_isolation_level())) {
             context_->mvcc_mgr_->create_version(tab_name_, rid_, rec,
                                                  context_->txn_->get_transaction_id());
+        }
+        
+        // 记录写操作到事务（用于回滚）— 必须在 SSI 检测之前，确保 abort 时能回滚物理插入
+        if (context_->txn_ != nullptr) {
+            WriteRecord *wr = new WriteRecord(WType::INSERT_TUPLE, tab_name_, rid_);
+            context_->txn_->append_write_record(wr);
         }
         
         // SSI: 检查写操作是否与其他事务的读产生 rw 反依赖（仅 SER 级别）
@@ -110,12 +116,6 @@ class InsertExecutor : public AbstractExecutor {
                 throw TransactionAbortException(context_->txn_->get_transaction_id(),
                                                 AbortReason::DEADLOCK_PREVENTION);
             }
-        }
-        
-        // 记录写操作到事务（用于回滚）
-        if (context_->txn_ != nullptr) {
-            WriteRecord *wr = new WriteRecord(WType::INSERT_TUPLE, tab_name_, rid_);
-            context_->txn_->append_write_record(wr);
         }
         
         // WAL: 写INSERT日志（commit时统一刷盘）
