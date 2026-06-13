@@ -227,10 +227,6 @@ public:
 
     // COMMIT: 使用反向索引快速定位当前事务创建/删除的版本，避免 O(全量) 遍历
     void commit_versions(txn_id_t txn_id, timestamp_t commit_ts) {
-        std::lock_guard<std::mutex> lock(version_latch_);
-
-    // COMMIT: 使用反向索引快速定位当前事务创建/删除的版本，避免 O(全量) 遍历
-    void commit_versions(txn_id_t txn_id, timestamp_t commit_ts) {
         // 先在持锁前检查是否有并发活跃事务（避免持有 version_latch_ 后再加 latch_ 死锁）
         bool no_concurrent_txns;
         {
