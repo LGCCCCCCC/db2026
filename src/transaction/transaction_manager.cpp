@@ -67,24 +67,20 @@ void TransactionManager::commit(Transaction* txn, LogManager* log_manager) {
         return;
     }
     
-    // WAL: 写COMMIT日志
-    // 对显式事务必须强制刷盘（保证持久性）
-    // 对隐式单语句事务只写缓冲区（通过批量刷盘提升性能）
+    // WAL: 写COMMIT日志并刷盘（保证持久性，每次 commit 都必须刷盘）
     if (log_manager != nullptr) {
         CommitLogRecord log_rec(txn->get_transaction_id());
         log_rec.prev_lsn_ = txn->get_prev_lsn();
         lsn_t lsn = log_manager->add_log_to_buffer(&log_rec);
         txn->set_prev_lsn(lsn);
-        // 只有显式事务（begin...commit）才强制同步刷盘
-        if (txn->get_txn_mode()) {
-            log_manager->flush_log_to_disk();
-        }
+        log_manager->flush_log_to_disk();
     }
     
     // MVCC: 分配提交时间戳并提交所有版本
     timestamp_t commit_ts = mvcc_manager_.alloc_commit_ts();
-    mvcc_manager_.commit_versions(txn->get_transaction_id(), commit_ts);
+    // 先移除活跃事务记录，再 commit_versions（使得 commit_versions 中判断无并发时准确）
     mvcc_manager_.remove_active_txn(txn->get_transaction_id());
+    mvcc_manager_.commit_versions(txn->get_transaction_id(), commit_ts);
 
     // MVCC GC: 每隔一定数量的提交才触发一次，避免每次 commit 都做 O(N) 遍历
     {

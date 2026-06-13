@@ -227,11 +227,17 @@ public:
 
     // COMMIT: 使用反向索引快速定位当前事务创建/删除的版本，避免 O(全量) 遍历
     void commit_versions(txn_id_t txn_id, timestamp_t commit_ts) {
-        // 先在 version_latch_ 外获取活跃事务快照，用于判断能否激进 GC
-        std::set<txn_id_t> active_txns_snapshot;
+        std::lock_guard<std::mutex> lock(version_latch_);
+
+    // COMMIT: 使用反向索引快速定位当前事务创建/删除的版本，避免 O(全量) 遍历
+    void commit_versions(txn_id_t txn_id, timestamp_t commit_ts) {
+        // 先在持锁前检查是否有并发活跃事务（避免持有 version_latch_ 后再加 latch_ 死锁）
+        bool no_concurrent_txns;
         {
             std::lock_guard<std::mutex> al(latch_);
-            active_txns_snapshot = active_txns_;
+            // active_txns_ 在 remove_active_txn 之后才调用此函数，
+            // 所以若为空表示无其他并发事务
+            no_concurrent_txns = active_txns_.empty();
         }
 
         std::lock_guard<std::mutex> lock(version_latch_);
@@ -244,6 +250,8 @@ public:
                 if (tab_it == version_store_.end()) continue;
                 auto rid_it = tab_it->second.find(rid);
                 if (rid_it == tab_it->second.end()) continue;
+
+                // 更新时间戳
                 for (auto& ver : rid_it->second) {
                     if (ver.created_by == txn_id && ver.create_ts == INVALID_TS) {
                         ver.create_ts = commit_ts;
@@ -252,21 +260,21 @@ public:
                         ver.delete_ts = commit_ts;
                     }
                 }
-                // 激进清理：如果当前没有活跃事务，可以只保留最新版本（或删除已删记录）
-                // 注意：此时已经释放了 latch_（在 version_latch_ 外已取消 active 检查），
-                // 用 active_txns_ 快照判断是否可以激进清理
-                auto& versions = rid_it->second;
-                if (!versions.empty() && active_txns_snapshot.empty()) {
-                    bool last_deleted = (versions.back().delete_ts != INVALID_TS);
-                    if (last_deleted) {
-                        // 记录已被提交删除且无活跃事务，整条移除
-                        versions.clear();
-                        tab_it->second.erase(rid_it);
-                    } else if (versions.size() > 1) {
-                        // 只保留最新版本
-                        RecordVersion latest = versions.back();
-                        versions.clear();
-                        versions.push_back(latest);
+
+                // 无并发事务时立即清理版本链，防止 version_store_ 无限增长
+                if (no_concurrent_txns) {
+                    auto& versions = rid_it->second;
+                    if (!versions.empty()) {
+                        const auto& latest = versions.back();
+                        if (latest.delete_ts != INVALID_TS) {
+                            // 最新版本已提交删除，整条从 map 移除
+                            tab_it->second.erase(rid_it);
+                        } else if (versions.size() > 1) {
+                            // 只保留最新版本
+                            RecordVersion latest_copy = versions.back();
+                            versions.clear();
+                            versions.push_back(std::move(latest_copy));
+                        }
                     }
                 }
             }
