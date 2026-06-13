@@ -60,22 +60,12 @@ void SetTransaction(txn_id_t *txn_id, Context *context) {
     context->txn_ = txn_manager->get_transaction(*txn_id);
     // 检查事务是否为空或已经结束，需要创建新事务
     bool need_new_txn = (context->txn_ == nullptr);
-    Transaction* old_txn = nullptr;
     if (!need_new_txn) {
         TransactionState state = context->txn_->get_state();
         need_new_txn = (state == TransactionState::COMMITTED || state == TransactionState::ABORTED);
-        if (need_new_txn) {
-            old_txn = context->txn_;  // 保存旧事务，稍后清理
-        }
     }
     
     if (need_new_txn) {
-        // 清理已完成的旧事务对象（避免 txn_map 无限增长）
-        if (old_txn != nullptr) {
-            txn_id_t old_id = old_txn->get_transaction_id();
-            txn_manager->cleanup_txn(old_id);
-            old_txn = nullptr;
-        }
         context->txn_ = txn_manager->begin(nullptr, context->log_mgr_);
         *txn_id = context->txn_->get_transaction_id();
         context->txn_->set_txn_mode(false);
@@ -172,13 +162,10 @@ void *client_handler(void *sock_fd) {
                     data_send[str.length()] = '\0';
                     offset = str.length();
 
-                    // 回滚事务，并立即清理事务对象
-                    Transaction* aborted_txn = context->txn_;
-                    txn_id_t aborted_id = aborted_txn->get_transaction_id();
-                    txn_manager->abort(aborted_txn, log_manager.get());
-                    // 清理已 abort 的事务对象（abort 返回后不再访问 aborted_txn）
-                    txn_manager->cleanup_txn(aborted_id);
-                    context->txn_ = nullptr;
+                    // 回滚事务
+                    txn_manager->abort(context->txn_, log_manager.get());
+                    // 重置事务模式和ID，确保下一条语句能正确创建新事务
+                    context->txn_->set_txn_mode(false);
                     txn_id = INVALID_TXN_ID;
                     // 同步更新会话隔离级别（确保 SET TRANSACTION ISOLATION LEVEL 的效果不因 abort 而丢失）
                     session_isolation_level = context->session_isolation_level_;
@@ -241,25 +228,16 @@ void *client_handler(void *sock_fd) {
             break;
         }
         // 如果是单条语句，需要按照一个完整的事务来执行，所以执行完当前语句后，自动提交事务
-        if(context->txn_ != nullptr && context->txn_->get_txn_mode() == false)
+        if(context->txn_->get_txn_mode() == false)
         {
             // 只有事务状态还是活跃的（DEFAULT/GROWING/SHRINKING）才需要自动提交
             // COMMITTED/ABORTED 状态说明事务已经由 commit/abort 语句显式结束了
             TransactionState state = context->txn_->get_state();
-            Transaction* finished_txn = context->txn_;
             if (state != TransactionState::COMMITTED && state != TransactionState::ABORTED) {
                 txn_manager->commit(context->txn_, context->log_mgr_);
-                // 注意：commit 后 context->txn_ 状态已变为 COMMITTED
             }
-            // 隐式事务完成后立即清理，避免 txn_map 无限增长
-            txn_manager->cleanup_txn(finished_txn->get_transaction_id());
-            context->txn_ = nullptr;
             txn_id = INVALID_TXN_ID;
         }
-        
-        // 释放本次请求创建的 Context（每个请求都 new 一个，必须显式释放）
-        delete context;
-        context = nullptr;
     }
 
     // Clear
@@ -372,8 +350,6 @@ int main(int argc, char **argv) {
         recovery->analyze();
         recovery->redo();
         recovery->undo();
-        // 重建所有索引，确保索引与恢复后的数据文件一致
-        recovery->rebuild_indexes();
         
         // 开启服务端，开始接受客户端连接
         start_server();
