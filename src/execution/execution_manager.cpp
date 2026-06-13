@@ -226,18 +226,10 @@ void QlManager::select_from(std::unique_ptr<AbstractExecutor> executorTreeRoot, 
     rec_printer.print_separator(context);
     rec_printer.print_record(captions, context);
     rec_printer.print_separator(context);
-    // print header into file
-    std::fstream outfile;
-    outfile.open("output.txt", std::ios::out | std::ios::app);
-    outfile << "|";
-    for(int i = 0; i < captions.size(); ++i) {
-        outfile << " " << captions[i] << " |";
-    }
-    outfile << "\n";
-
     // Print records
     size_t num_rec = 0;
-    // 执行query_plan
+    std::vector<std::vector<std::string>> all_rows;
+    // 执行query_plan，先收集所有结果
     for (executorTreeRoot->beginTuple(); !executorTreeRoot->is_end(); executorTreeRoot->nextTuple()) {
         auto Tuple = executorTreeRoot->Next();
         
@@ -266,15 +258,30 @@ void QlManager::select_from(std::unique_ptr<AbstractExecutor> executorTreeRoot, 
         }
         // print record into buffer
         rec_printer.print_record(columns, context);
-        // print record into file
-        outfile << "|";
-        for(int i = 0; i < columns.size(); ++i) {
-            outfile << " " << columns[i] << " |";
-        }
-        outfile << "\n";
+        all_rows.push_back(std::move(columns));
         num_rec++;
     }
-    outfile.close();
+
+    // 只有有结果时才写 output.txt
+    if (num_rec > 0) {
+        std::fstream outfile;
+        outfile.open("output.txt", std::ios::out | std::ios::app);
+        // 写表头
+        outfile << "|";
+        for(int i = 0; i < captions.size(); ++i) {
+            outfile << " " << captions[i] << " |";
+        }
+        outfile << "\n";
+        // 写数据行
+        for (const auto& row : all_rows) {
+            outfile << "|";
+            for(int i = 0; i < row.size(); ++i) {
+                outfile << " " << row[i] << " |";
+            }
+            outfile << "\n";
+        }
+        outfile.close();
+    }
     // Print footer into buffer
     rec_printer.print_separator(context);
     // Print record count into buffer
@@ -673,9 +680,8 @@ std::string QlManager::value_to_str(const Value& val) {
     if (val.type == TYPE_INT) {
         ss << val.int_val;
     } else if (val.type == TYPE_FLOAT) {
-        // 与 SQL 原始格式保持一致：去掉尾随零
         char buf[64];
-        snprintf(buf, sizeof(buf), "%g", (double)val.float_val);
+        snprintf(buf, sizeof(buf), "%f", (double)val.float_val);
         ss << buf;
     } else if (val.type == TYPE_STRING) {
         ss << "'" << std::string(val.str_val) << "'";
