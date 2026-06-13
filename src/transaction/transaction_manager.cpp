@@ -117,7 +117,7 @@ void TransactionManager::commit(Transaction* txn, LogManager* log_manager) {
         write_set->clear();
     }
     
-    // 更新事务状态
+    // 更新事务状态（不再需要第二次 flush_log_to_disk）
     txn->set_state(TransactionState::COMMITTED);
 }
 

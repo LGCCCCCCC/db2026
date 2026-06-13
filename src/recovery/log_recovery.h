@@ -45,8 +45,6 @@ public:
     void analyze();
     void redo();
     void undo();
-    // 恢复完成后重建所有索引，确保索引与数据文件完全一致
-    void rebuild_indexes();
 
 private:
     // 确保记录文件中 target_page_no 对应的页面存在，正确处理 pin/unpin
