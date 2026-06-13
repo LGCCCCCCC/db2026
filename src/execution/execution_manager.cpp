@@ -257,10 +257,7 @@ void QlManager::select_from(std::unique_ptr<AbstractExecutor> executorTreeRoot, 
                 col_str = std::to_string(val);
             } else if (col.type == TYPE_FLOAT) {
                 float val = *(float *)rec_buf;
-                // 使用 %f 格式
-                char buf[64];
-                snprintf(buf, sizeof(buf), "%f", static_cast<double>(val));
-                col_str = buf;
+                col_str = std::to_string(val);
             } else if (col.type == TYPE_STRING) {
                 col_str = std::string((char *)rec_buf, col.len);
                 col_str.resize(strlen(col_str.c_str()));

@@ -41,8 +41,31 @@ class DeleteExecutor : public AbstractExecutor {
 
     std::unique_ptr<RmRecord> Next() override {
         for (auto &rid : rids_) {
-            // 先读取旧记录（写写冲突检测和回滚均需要）
-            auto rec = fh_->get_record(rid, context_);
+            // MVCC 可见性检查：先确认该记录对当前事务可见
+            // 对于 MVCC 级别，需要通过版本链获取可见的旧记录（避免读物理文件上已删除的 slot）
+            std::unique_ptr<RmRecord> rec;
+            if (context_ != nullptr && context_->mvcc_mgr_ != nullptr && context_->txn_ != nullptr &&
+                is_mvcc_level(context_->txn_->get_isolation_level())) {
+                std::unique_ptr<RmRecord> ver_record;
+                int vis = context_->mvcc_mgr_->get_visible_version(
+                    tab_name_, rid,
+                    context_->txn_->get_transaction_id(),
+                    context_->txn_->get_start_ts(),
+                    context_->txn_->get_active_at_begin(),
+                    ver_record);
+                if (vis == 1 && ver_record != nullptr) {
+                    rec = std::move(ver_record);
+                } else if (vis == 0) {
+                    // 无版本链，读物理文件
+                    try { rec = fh_->get_record(rid, context_); } catch (...) { continue; }
+                } else {
+                    // 不可见（已被删除或不在快照内），跳过
+                    continue;
+                }
+            } else {
+                // 非 MVCC 模式，直接读物理文件
+                try { rec = fh_->get_record(rid, context_); } catch (...) { continue; }
+            }
 
             // MVCC: 写写冲突检测（SI 和 SER 均需要）
             if (context_ != nullptr && context_->mvcc_mgr_ != nullptr && context_->txn_ != nullptr &&
@@ -52,7 +75,7 @@ class DeleteExecutor : public AbstractExecutor {
                     context_->txn_->get_transaction_id(),
                     context_->txn_->get_start_ts(),
                     context_->txn_->get_active_at_begin(),
-                    rec.get());  // Bug 3 修复：传入旧数据
+                    rec.get());
                 if (!ok) {
                     throw TransactionAbortException(context_->txn_->get_transaction_id(),
                                                     AbortReason::DEADLOCK_PREVENTION);

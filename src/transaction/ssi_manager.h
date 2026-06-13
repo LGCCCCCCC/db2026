@@ -81,15 +81,22 @@ public:
         write_sets_[txn_id].insert({tab_name, rid});
     }
 
+    /** 注册事务开始时间戳（用于判断 rw 依赖可见性） */
+    void register_txn_start(txn_id_t txn_id, timestamp_t start_ts) {
+        std::lock_guard<std::mutex> lock(latch_);
+        txn_start_ts_[txn_id] = start_ts;
+    }
+
     // ========== rw 反依赖检测入口 ==========
 
     /**
      * 写操作时：检查是否有其他 SER 事务读过被写记录（或其谓词覆盖被写记录）
      * 且该读事务的快照中不包含本次写入 → 建立 reader ->rw current_writer
      *
-     * 关键约束：只对仍活跃的事务建立依赖（已提交/已回滚的事务不参与）。
-     * 写入对读事务是否"不可见"通过 writer_start_ts 判断：
-     *   如果写事务 W 在读事务 R 开始之后才开始，则 W 的写入对 R 的快照不可见。
+     * rw 依赖 reader ->rw writer 成立的条件：writer 的写入对 reader 快照不可见。
+     * 由于 on_write 在 writer 执行写操作时（还未提交）调用，writer 的写入对任何
+     * 其他事务的快照都不可见（未提交）。因此，对所有活跃的和已提交的并发读事务
+     * 都建立 rw 依赖。
      *
      * @return true = 形成 SSI 危险结构，需要 abort 当前事务
      */
@@ -104,26 +111,14 @@ public:
         auto rec_key = std::make_pair(tab_name, rid);
         auto readers_it = record_readers_.find(rec_key);
         if (readers_it != record_readers_.end()) {
-            for (txn_id_t reader_id : readers_it->second) {
+            // 复制集合避免遍历中修改
+            auto readers_copy = readers_it->second;
+            for (txn_id_t reader_id : readers_copy) {
                 if (reader_id == writer_txn_id) continue;
                 if (aborted_txns_.count(reader_id)) continue;
-                if (committed_txns_.count(reader_id)) {
-                    // 读事务已提交：只有在写事务开始时读事务还活跃时才建立依赖
-                    // （即 committed_txns_[reader] > writer_start_ts，说明写事务开始时读事务还未提交）
-                    // 这里保守处理：只要读事务的提交时间戳 > writer_start_ts，就可能有冲突
-                    // 精确实现需要每个事务的 start_ts，这里用 writer_start_ts 近似
-                    // 实际上：读事务在 writer_start_ts 时刻已提交 → 写入对读事务快照可见 → 不需要 rw 依赖
-                    // 我们用 committed_ts <= writer_start_ts 来判断：已可见，不建立依赖
-                    timestamp_t r_commit_ts = committed_txns_.at(reader_id);
-                    if (r_commit_ts <= writer_start_ts) {
-                        // 读事务在写事务开始前就已提交 → 写入对读事务快照已可见（不，这里逻辑反了）
-                        // 实际上：读事务的 start_ts < commit_ts(写事务)，读事务读的是旧值
-                        // 无论如何，已提交的读事务不参与危险结构检测（它已经固化了）
-                        // 题目要求：只有活跃事务才会被 abort，已提交的不会
-                        // 但已提交的读事务仍然可以作为依赖链的一部分！
-                        // 保持依赖建立，让危险结构检测处理
-                    }
-                }
+
+                // writer 执行写操作时还未提交，写入对任何其他事务快照不可见
+                // 建立 reader ->rw writer 依赖
                 add_rw_dep_nolock(reader_id, writer_txn_id);
                 if (check_dangerous_structure_nolock(writer_txn_id)) {
                     danger = true;
@@ -132,6 +127,7 @@ public:
         }
 
         // 检查2：其他事务的谓词读（范围读）
+        // 注意：已提交事务的谓词读在 commit_txn 时不再被清理，所以这里包含活跃和已提交的事务
         for (auto& [reader_id, preds] : predicate_reads_) {
             if (reader_id == writer_txn_id) continue;
             if (aborted_txns_.count(reader_id)) continue;
@@ -184,32 +180,19 @@ public:
     // ========== 事务生命周期管理 ==========
 
     /**
-     * 事务提交：记录提交时间戳，同时清理读写集合防止内存无限增长
+     * 事务提交：记录提交时间戳，保留读集合供后续 rw 依赖检测使用
+     * （题目要求：提交事务的读集合应保留到不再有相关并发事务需要使用时再清理）
      */
     void commit_txn(txn_id_t txn_id, timestamp_t commit_ts) {
         std::lock_guard<std::mutex> lock(latch_);
         committed_txns_[txn_id] = commit_ts;
 
-        // 清理读集合（同时更新反向索引 record_readers_）
-        auto rs_it = read_sets_.find(txn_id);
-        if (rs_it != read_sets_.end()) {
-            for (auto& rec_key : rs_it->second) {
-                auto rr_it = record_readers_.find(rec_key);
-                if (rr_it != record_readers_.end()) {
-                    rr_it->second.erase(txn_id);
-                    if (rr_it->second.empty()) {
-                        record_readers_.erase(rr_it);
-                    }
-                }
-            }
-            read_sets_.erase(rs_it);
-        }
-
-        // 清理写集合
+        // 清理写集合（写操作已持久化到 MVCC 版本链，不再需要）
         write_sets_.erase(txn_id);
 
-        // 清理谓词读（防止 on_write 中谓词遍历无限增长）
-        predicate_reads_.erase(txn_id);
+        // 注意：不清理读集合（read_sets_）、谓词读（predicate_reads_）和反向索引（record_readers_）
+        // 因为其他并发的 SER 事务的写操作还需要用这些信息来建立 rw 反依赖
+        // 这些集合会在 cleanup_txn（回滚时）或 GC 时清理
 
         // 注意：不清理 rw 依赖图边，保留供危险结构检测使用
     }
@@ -220,6 +203,7 @@ public:
     void cleanup_txn(txn_id_t txn_id) {
         std::lock_guard<std::mutex> lock(latch_);
         aborted_txns_.insert(txn_id);
+        txn_start_ts_.erase(txn_id);
 
         // 清理读集合
         auto rs_it = read_sets_.find(txn_id);
@@ -240,7 +224,7 @@ public:
         // 清理谓词读
         predicate_reads_.erase(txn_id);
 
-        // 清理 rw 依赖图
+        // 清理 rw 依赖图中涉及该事务的所有边
         auto in_it = rw_in_edges_.find(txn_id);
         if (in_it != rw_in_edges_.end()) {
             for (txn_id_t src : in_it->second) {
@@ -258,27 +242,44 @@ public:
             rw_out_edges_.erase(out_it);
         }
 
-        // 定期清理 aborted_txns_ 和过期的 committed_txns_（防止无限增长）
+        // 定期清理不再需要的已提交事务的读集合和依赖关系
         ++gc_counter_;
-        if (gc_counter_ >= 1000) {
+        if (gc_counter_ >= 100) {
             gc_counter_ = 0;
-            // 清理不再被任何活跃依赖引用的已提交/已中止事务记录
-            // 简单策略：只要 committed_txns_ 中的事务不在任何边的端点，就可以删除
-            std::set<txn_id_t> referenced;
+            // 确定哪些事务还有"活跃"的并发关系，需要保留其读集合
+            // 简单策略：检查所有活跃事务（未提交/未回滚），如果已提交事务的
+            // 读集合不再被任何活跃 rw 依赖边引用，可以清理
+            std::set<txn_id_t> referenced_in_edges;
             for (auto& [a, bs] : rw_out_edges_) {
-                referenced.insert(a);
-                for (auto b : bs) referenced.insert(b);
+                referenced_in_edges.insert(a);
+                for (auto b : bs) referenced_in_edges.insert(b);
             }
+            
+            // 清理不再被 rw 边引用且已提交的事务的读集合
             for (auto it = committed_txns_.begin(); it != committed_txns_.end(); ) {
-                if (!referenced.count(it->first)) {
+                txn_id_t tid = it->first;
+                if (!referenced_in_edges.count(tid)) {
+                    // 没有 rw 边涉及该事务，清理其读集合
+                    auto rs_it = read_sets_.find(tid);
+                    if (rs_it != read_sets_.end()) {
+                        for (auto& rec_key : rs_it->second) {
+                            auto rr_it = record_readers_.find(rec_key);
+                            if (rr_it != record_readers_.end()) {
+                                rr_it->second.erase(tid);
+                                if (rr_it->second.empty()) record_readers_.erase(rr_it);
+                            }
+                        }
+                        read_sets_.erase(rs_it);
+                    }
+                    predicate_reads_.erase(tid);
+                    txn_start_ts_.erase(tid);
                     it = committed_txns_.erase(it);
                 } else {
                     ++it;
                 }
             }
-            // aborted_txns_ 同样清理不再被引用的
             for (auto it = aborted_txns_.begin(); it != aborted_txns_.end(); ) {
-                if (!referenced.count(*it)) {
+                if (!referenced_in_edges.count(*it)) {
                     it = aborted_txns_.erase(it);
                 } else {
                     ++it;
@@ -296,37 +297,48 @@ private:
         rw_in_edges_[writer].insert(reader);
     }
 
+    /** 获取事务 start_ts（不持有锁，调用方需持有 latch_） */
+    timestamp_t get_txn_start_ts_nolock(txn_id_t txn_id) const {
+        auto it = txn_start_ts_.find(txn_id);
+        if (it != txn_start_ts_.end()) return it->second;
+        return INVALID_TS;
+    }
+
     /**
      * 检查 SSI 危险结构（需持有 latch_）
      *
      * 危险结构：Tin ->rw Tpivot ->rw Tout
      * 题目约定：current_txn 是触发新依赖的事务，也是需要 abort 的对象。
      *
-     * 简化判断：只要存在两条连续 rw 依赖（T1 ->rw T2 ->rw T3）
-     * 且三个事务执行区间有重叠（通过"不全已提交"或"提交时间交叉"近似），
-     * 并满足 T1==T3 或 T3 提交早于 T1，则认为存在危险结构。
+     * 三种模式：
+     * 1. current_txn 是 Tpivot：找 Tin ->rw current_txn ->rw Tout
+     * 2. current_txn 是 Tout  ：找 Tin ->rw Tpivot ->rw current_txn
+     * 3. current_txn 是 Tin   ：找 current_txn ->rw Tpivot ->rw Tout (Tout==current 或 Tout 提交早于 Tin)
      *
-     * 本题测试场景中三个事务均为并发活跃事务，执行区间必然重叠，
-     * 因此直接检查路径存在性，不额外验证区间重叠。
+     * 满足条件：
+     *   1. Tin==Tout 或 Tout 提交早于 Tin
+     *   2. 三个事务的执行区间必须存在重叠（不能完全串行，即任意两者之间不能一个提交后另一个才开始）
      */
     bool check_dangerous_structure_nolock(txn_id_t current_txn) {
-        // 模式1：current_txn 是 Tpivot
-        //   找 Tin ->rw current_txn ->rw Tout
         auto in_it  = rw_in_edges_.find(current_txn);
         auto out_it = rw_out_edges_.find(current_txn);
+
+        // 模式1：current_txn 是 Tpivot：找 Tin ->rw current_txn ->rw Tout
         if (in_it != rw_in_edges_.end() && out_it != rw_out_edges_.end()) {
             for (txn_id_t tin : in_it->second) {
                 if (aborted_txns_.count(tin)) continue;
                 for (txn_id_t tout : out_it->second) {
                     if (aborted_txns_.count(tout)) continue;
-                    if (tin == tout) return true;
-                    if (is_tout_committed_before_tin(tout, tin)) return true;
+                    bool loop_condition = (tin == tout) || is_tout_committed_before_tin(tout, tin);
+                    if (!loop_condition) continue;
+                    // 检查区间重叠：三个事务的执行区间必须有重叠
+                    if (!have_overlapping_intervals(tin, current_txn, tout)) continue;
+                    return true;
                 }
             }
         }
 
-        // 模式2：current_txn 是 Tout
-        //   找 Tin ->rw Tpivot ->rw current_txn
+        // 模式2：current_txn 是 Tout：找 Tin ->rw Tpivot ->rw current_txn
         if (in_it != rw_in_edges_.end()) {
             for (txn_id_t pivot : in_it->second) {
                 if (aborted_txns_.count(pivot)) continue;
@@ -334,14 +346,15 @@ private:
                 if (pivot_in_it == rw_in_edges_.end()) continue;
                 for (txn_id_t tin : pivot_in_it->second) {
                     if (aborted_txns_.count(tin)) continue;
-                    if (tin == current_txn) return true;
-                    if (is_tout_committed_before_tin(current_txn, tin)) return true;
+                    bool loop_condition = (tin == current_txn) || is_tout_committed_before_tin(current_txn, tin);
+                    if (!loop_condition) continue;
+                    if (!have_overlapping_intervals(tin, pivot, current_txn)) continue;
+                    return true;
                 }
             }
         }
 
-        // 模式3：current_txn 是 Tin
-        //   找 current_txn ->rw Tpivot ->rw Tout，其中 Tout==current_txn 或 Tout 提交早于 current_txn
+        // 模式3：current_txn 是 Tin：找 current_txn ->rw Tpivot ->rw Tout
         if (out_it != rw_out_edges_.end()) {
             for (txn_id_t pivot : out_it->second) {
                 if (aborted_txns_.count(pivot)) continue;
@@ -349,13 +362,58 @@ private:
                 if (pivot_out_it == rw_out_edges_.end()) continue;
                 for (txn_id_t tout : pivot_out_it->second) {
                     if (aborted_txns_.count(tout)) continue;
-                    if (tout == current_txn) return true;
-                    if (is_tout_committed_before_tin(tout, current_txn)) return true;
+                    bool loop_condition = (tout == current_txn) || is_tout_committed_before_tin(tout, current_txn);
+                    if (!loop_condition) continue;
+                    if (!have_overlapping_intervals(current_txn, pivot, tout)) continue;
+                    return true;
                 }
             }
         }
 
         return false;
+    }
+
+    /**
+     * 检查三个事务的执行区间是否有重叠。
+     * 执行区间：[start_ts, commit_ts]（未提交则为 +∞）
+     *
+     * 三个事务 Tin, Tpivot, Tout 区间重叠的充要条件：
+     * 不存在任意一对事务完全串行（一个提交后另一个才开始）。
+     * 即：对任意两个事务 A, B，不能有 A.commit_ts < B.start_ts。
+     */
+    bool have_overlapping_intervals(txn_id_t t1, txn_id_t t2, txn_id_t t3) const {
+        // 获取每个事务的 start_ts 和 commit_ts（未提交 = INVALID_TS）
+        auto get_start = [&](txn_id_t tid) -> timestamp_t {
+            auto it = txn_start_ts_.find(tid);
+            return (it != txn_start_ts_.end()) ? it->second : INVALID_TS;
+        };
+        auto get_commit = [&](txn_id_t tid) -> timestamp_t {
+            auto it = committed_txns_.find(tid);
+            return (it != committed_txns_.end()) ? it->second : INVALID_TS;
+        };
+
+        timestamp_t s1 = get_start(t1), c1 = get_commit(t1);
+        timestamp_t s2 = get_start(t2), c2 = get_commit(t2);
+        timestamp_t s3 = get_start(t3), c3 = get_commit(t3);
+
+        // 如果任何 start_ts 未知，保守地认为有重叠（避免漏报）
+        if (s1 == INVALID_TS || s2 == INVALID_TS || s3 == INVALID_TS) return true;
+
+        // 检查每对事务是否完全串行（A 提交后 B 才开始 => A.commit_ts < B.start_ts）
+        // 如果有任意一对完全串行，则三者无重叠
+        // A 和 B 完全串行：A.commit_ts != INVALID_TS && A.commit_ts < B.start_ts
+        auto is_serial = [](timestamp_t ca, timestamp_t sb) -> bool {
+            return ca != INVALID_TS && ca < sb;
+        };
+
+        // 检查 t1 和 t2 是否串行
+        if (is_serial(c1, s2) || is_serial(c2, s1)) return false;
+        // 检查 t1 和 t3 是否串行
+        if (is_serial(c1, s3) || is_serial(c3, s1)) return false;
+        // 检查 t2 和 t3 是否串行
+        if (is_serial(c2, s3) || is_serial(c3, s2)) return false;
+
+        return true;  // 三者之间无完全串行对，区间有重叠
     }
 
     /**
@@ -372,13 +430,11 @@ private:
 
     /**
      * 检查记录数据是否满足谓词条件（用于 INSERT/UPDATE 时的谓词读依赖检测）
-     * 使用 tab_cols 进行偏移计算（需要调用方提供，这里简化为只检查空条件=全表匹配）
+     * 简化实现：条件非空时保守地认为可能匹配（全表扫描谓词）
      */
     bool record_matches_conditions(const char* data, size_t data_len,
                                    const std::vector<Condition>& conds,
                                    const std::string& tab_name) {
-        // 简化实现：条件非空时保守地认为可能匹配
-        // 精确实现需要表元数据（ColMeta）来计算偏移，由执行器层传入匹配函数
         (void)data; (void)data_len; (void)conds; (void)tab_name;
         return true;
     }
@@ -409,6 +465,9 @@ private:
 
     // 已回滚/中止事务
     std::set<txn_id_t> aborted_txns_;
+
+    // 事务开始时间戳（活跃和已提交事务）：txn_id → start_ts
+    std::map<txn_id_t, timestamp_t> txn_start_ts_;
 
     // GC 计数器
     int gc_counter_ = 0;

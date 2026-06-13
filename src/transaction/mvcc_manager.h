@@ -154,13 +154,23 @@ public:
         for (int i = (int)versions.size() - 1; i >= 0; i--) {
             auto& ver = versions[i];
 
-            // 跳过已被其他事务提交删除的版本
+            // 跳过已被其他事务提交删除的版本，但需要检测冲突：
+            // 如果该版本被在本事务 start_ts 之后才提交的删除覆盖，说明
+            // 记录在本事务快照之后被删除 → 写写冲突
             if (ver.deleted_by != INVALID_TXN_ID && ver.deleted_by != txn_id) {
                 bool other_active = is_active_nolock(ver.deleted_by);
                 if (other_active) {
                     return false;  // 其他活跃事务正在删除 → 写写冲突
                 }
-                continue;  // 已提交删除，跳过
+                // 其他事务已提交删除：检查删除是否在本事务开始之后发生
+                if (ver.delete_ts != INVALID_TS && ver.delete_ts >= start_ts) {
+                    return false;  // 在本事务开始时刻或之后提交的删除 → 冲突
+                }
+                // 检查该删除事务是否在本事务开始时还活跃（后来提交了）
+                if (active_at_begin.count(ver.deleted_by)) {
+                    return false;  // 本事务开始时该删除事务还活跃，后来才提交 → 冲突
+                }
+                continue;  // 已提交且在本事务快照之前的删除，跳过
             }
 
             // 自己创建的版本
@@ -192,6 +202,9 @@ public:
             return true;
         }
 
+        // 版本链中没有可标记的版本（全部已被提交删除且对本事务可见），
+        // 说明该记录已经不存在于本事务快照中，实际上不应该被 UPDATE/DELETE
+        // 这种情况返回 true（不冲突），由调用方（执行器）通过 get_visible_version 先过滤
         return true;
     }
 

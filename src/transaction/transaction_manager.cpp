@@ -43,6 +43,9 @@ Transaction * TransactionManager::begin(Transaction* txn, LogManager* log_manage
     txn->set_active_at_begin(mvcc_manager_.get_active_txns_snapshot());
     mvcc_manager_.add_active_txn_with_ts(txn->get_transaction_id(), txn->get_start_ts());
     
+    // SSI: 注册事务开始时间戳，用于 on_write 中判断 rw 依赖的可见性
+    ssi_manager_.register_txn_start(txn->get_transaction_id(), txn->get_start_ts());
+    
     // WAL: 写BEGIN日志
     if (log_manager != nullptr) {
         BeginLogRecord log_rec(txn->get_transaction_id());

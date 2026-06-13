@@ -42,8 +42,31 @@ class UpdateExecutor : public AbstractExecutor {
     }
     std::unique_ptr<RmRecord> Next() override {
         for (auto &rid : rids_) {
-            // 先读取旧记录
-            auto rec = fh_->get_record(rid, context_);
+            // MVCC 可见性检查：先确认该记录对当前事务可见
+            // 对于 MVCC 级别，通过版本链获取可见的旧记录
+            std::unique_ptr<RmRecord> rec;
+            if (context_ != nullptr && context_->mvcc_mgr_ != nullptr && context_->txn_ != nullptr &&
+                is_mvcc_level(context_->txn_->get_isolation_level())) {
+                std::unique_ptr<RmRecord> ver_record;
+                int vis = context_->mvcc_mgr_->get_visible_version(
+                    tab_name_, rid,
+                    context_->txn_->get_transaction_id(),
+                    context_->txn_->get_start_ts(),
+                    context_->txn_->get_active_at_begin(),
+                    ver_record);
+                if (vis == 1 && ver_record != nullptr) {
+                    rec = std::move(ver_record);
+                } else if (vis == 0) {
+                    // 无版本链，读物理文件
+                    try { rec = fh_->get_record(rid, context_); } catch (...) { continue; }
+                } else {
+                    // 不可见，跳过（写写冲突检测仍需通过版本链做，但此记录对当前事务不可见不应更新）
+                    continue;
+                }
+            } else {
+                // 非 MVCC 模式，直接读物理文件
+                try { rec = fh_->get_record(rid, context_); } catch (...) { continue; }
+            }
 
             // MVCC: 写写冲突检测 + 标记旧版本被当前事务修改（SI 和 SER 均需要）
             if (context_ != nullptr && context_->mvcc_mgr_ != nullptr && context_->txn_ != nullptr &&
@@ -53,7 +76,7 @@ class UpdateExecutor : public AbstractExecutor {
                     context_->txn_->get_transaction_id(),
                     context_->txn_->get_start_ts(),
                     context_->txn_->get_active_at_begin(),
-                    rec.get());  // Bug 3 修复：传入旧数据
+                    rec.get());
                 if (!ok) {
                     throw TransactionAbortException(context_->txn_->get_transaction_id(),
                                                     AbortReason::DEADLOCK_PREVENTION);
@@ -123,14 +146,14 @@ class UpdateExecutor : public AbstractExecutor {
             }
             
             // Update record
-            fh_->update_record(rid, new_rec.data, context_);
-            
-            // MVCC: 创建新版本（update = 旧版本被标记删除 + 创建新版本）
+            // MVCC: 先创建新版本（在物理更新之前，避免并发读到脏数据），
+            //       然后再物理更新，保证版本链已存在时读到的是版本链数据
             if (context_ != nullptr && context_->mvcc_mgr_ != nullptr && context_->txn_ != nullptr &&
                 is_mvcc_level(context_->txn_->get_isolation_level())) {
                 context_->mvcc_mgr_->create_version(tab_name_, rid, new_rec,
                                                      context_->txn_->get_transaction_id());
             }
+            fh_->update_record(rid, new_rec.data, context_);
 
             // SSI: 检查更新是否与其他事务的读产生 rw 反依赖（仅 SER 级别）
             // UPDATE 需要同时检查更新前的旧记录和更新后的新记录
