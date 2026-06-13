@@ -108,7 +108,14 @@ void TransactionManager::commit(Transaction* txn, LogManager* log_manager) {
     
     // 清空锁集和写集
     lock_set->clear();
-    txn->get_write_set()->clear();
+    // delete 所有 WriteRecord，防止内存泄漏（abort 路径已在回滚循环中 delete）
+    {
+        auto write_set = txn->get_write_set();
+        for (auto* wr : *write_set) {
+            delete wr;
+        }
+        write_set->clear();
+    }
     
     // 更新事务状态（不再需要第二次 flush_log_to_disk）
     txn->set_state(TransactionState::COMMITTED);

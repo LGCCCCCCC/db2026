@@ -226,18 +226,22 @@ void QlManager::select_from(std::unique_ptr<AbstractExecutor> executorTreeRoot, 
     rec_printer.print_separator(context);
     rec_printer.print_record(captions, context);
     rec_printer.print_separator(context);
-    // 始终写入表头到 output.txt（空结果时也要写表头）
-    std::fstream outfile;
-    outfile.open("output.txt", std::ios::out | std::ios::app);
-    outfile << "|";
+
+    // 关键：output.txt 的写入必须缓存到内存，等整个扫描成功完成后再一次性写入。
+    // 因为 SELECT 在扫描过程中（beginTuple/nextTuple）可能因 SSI 危险结构抛出
+    // TransactionAbortException。如果在扫描前就写表头到 output.txt，abort 时
+    // output.txt 会残留表头行，导致与标准答案（只有 "abort"）不匹配。
+    std::stringstream file_buffer;
+    file_buffer << "|";
     for(int i = 0; i < (int)captions.size(); ++i) {
-        outfile << " " << captions[i] << " |";
+        file_buffer << " " << captions[i] << " |";
     }
-    outfile << "\n";
+    file_buffer << "\n";
 
     // Print records
     size_t num_rec = 0;
-    // 执行query_plan
+    // 执行query_plan（此循环中可能抛出 TransactionAbortException，
+    // 此时 file_buffer 不会写入 output.txt，由上层 catch 写 "abort"）
     for (executorTreeRoot->beginTuple(); !executorTreeRoot->is_end(); executorTreeRoot->nextTuple()) {
         auto Tuple = executorTreeRoot->Next();
         
@@ -264,17 +268,23 @@ void QlManager::select_from(std::unique_ptr<AbstractExecutor> executorTreeRoot, 
             }
             columns.push_back(col_str);
         }
-        // print record into buffer
+        // print record into buffer (客户端输出)
         rec_printer.print_record(columns, context);
-        // 写数据行到 output.txt
-        outfile << "|";
+        // 缓存数据行到内存
+        file_buffer << "|";
         for(int i = 0; i < (int)columns.size(); ++i) {
-            outfile << " " << columns[i] << " |";
+            file_buffer << " " << columns[i] << " |";
         }
-        outfile << "\n";
+        file_buffer << "\n";
         num_rec++;
     }
+
+    // 扫描成功完成（未抛出 abort），此时才写入 output.txt
+    std::fstream outfile;
+    outfile.open("output.txt", std::ios::out | std::ios::app);
+    outfile << file_buffer.str();
     outfile.close();
+
     // Print footer into buffer
     rec_printer.print_separator(context);
     // Print record count into buffer

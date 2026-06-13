@@ -31,6 +31,8 @@
 #include <algorithm>
 #include <unordered_map>
 #include <limits>
+#include <functional>
+#include <utility>
 
 #include "common/config.h"
 #include "record/rm_defs.h"
@@ -161,6 +163,7 @@ public:
                 versions.push_back(placeholder);
                 // 维护反向索引
                 txn_versions_[txn_id].emplace_back(tab_name, rid);
+                deleted_rids_[tab_name].insert(rid);
             }
             return true;
         }
@@ -191,6 +194,7 @@ public:
             if (ver.created_by == txn_id) {
                 ver.deleted_by = txn_id;
                 // 反向索引已在 create_version 时建立，无需重复添加
+                deleted_rids_[tab_name].insert(rid);
                 return true;
             }
 
@@ -216,6 +220,7 @@ public:
             ver.deleted_by = txn_id;
             // 维护反向索引（该版本由其他事务创建，deleted_by 是本事务）
             txn_versions_[txn_id].emplace_back(tab_name, rid);
+            deleted_rids_[tab_name].insert(rid);
             return true;
         }
 
@@ -265,6 +270,12 @@ public:
                         if (latest.delete_ts != INVALID_TS) {
                             // 最新版本已提交删除，整条从 map 移除
                             tab_it->second.erase(rid_it);
+                            // 同步清理删除索引
+                            auto di = deleted_rids_.find(tab_name);
+                            if (di != deleted_rids_.end()) {
+                                di->second.erase(rid);
+                                if (di->second.empty()) deleted_rids_.erase(di);
+                            }
                         } else if (versions.size() > 1) {
                             // 只保留最新版本
                             RecordVersion latest_copy = versions.back();
@@ -418,7 +429,50 @@ public:
         }
         auto& versions = rid_it->second;
         if (versions.empty()) return 0;
+        return compute_visible_nolock(versions, txn_id, start_ts, active_at_begin, out_record);
+    }
 
+    /**
+     * 收集本表中"物理上已不存在但对当前事务快照仍可见"的记录。
+     * 用于补充 SeqScan：当其他事务删除并提交了某记录，物理 slot 已释放，
+     * 但当前事务（旧快照）按 MVCC 规则仍应看到该记录。
+     *
+     * @param is_present 回调：判断某 rid 是否物理存在（物理存在的由普通扫描负责）
+     */
+    std::vector<std::pair<Rid, RmRecord>> get_visible_absent_records(
+            const std::string& tab_name, txn_id_t txn_id,
+            timestamp_t start_ts, const std::set<txn_id_t>& active_at_begin,
+            const std::function<bool(const Rid&)>& is_present) {
+        std::lock_guard<std::mutex> lock(version_latch_);
+        std::vector<std::pair<Rid, RmRecord>> result;
+        auto di = deleted_rids_.find(tab_name);
+        if (di == deleted_rids_.end()) return result;  // 本表无任何删除，快速返回
+        auto it = version_store_.find(tab_name);
+        if (it == version_store_.end()) return result;
+        for (const Rid& rid : di->second) {
+            if (is_present(rid)) continue;  // 物理存在，普通扫描已处理
+            auto rid_it = it->second.find(rid);
+            if (rid_it == it->second.end()) continue;
+            auto& versions = rid_it->second;
+            if (versions.empty()) continue;
+            std::unique_ptr<RmRecord> rec;
+            int vis = compute_visible_nolock(versions, txn_id, start_ts, active_at_begin, rec);
+            if (vis == 1 && rec != nullptr) {
+                result.emplace_back(rid, *rec);
+            }
+        }
+        return result;
+    }
+
+private:
+    /**
+     * 在给定版本链上计算对事务T的可见性（需持有 version_latch_）
+     * 返回: 1=可见(out_record), -1=不可见
+     */
+    int compute_visible_nolock(const std::vector<RecordVersion>& versions,
+                               txn_id_t txn_id, timestamp_t start_ts,
+                               const std::set<txn_id_t>& active_at_begin,
+                               std::unique_ptr<RmRecord>& out_record) {
         // 从最新版本向旧版本遍历
         for (int i = (int)versions.size() - 1; i >= 0; i--) {
             const auto& ver = versions[i];
@@ -426,15 +480,12 @@ public:
             // 规则A：自己创建的版本
             if (ver.created_by == txn_id) {
                 if (ver.deleted_by == txn_id) {
-                    // 自己删了自己创建的
-                    return -1;
+                    return -1;  // 自己删了自己创建的
                 }
                 if (ver.deleted_by == INVALID_TXN_ID) {
-                    // 自己创建且未被任何人删除
                     out_record = std::make_unique<RmRecord>(ver.data);
                     return 1;
                 }
-                // 被其他事务标记删除（不应发生，写写冲突会阻止）
                 out_record = std::make_unique<RmRecord>(ver.data);
                 return 1;
             }
@@ -442,16 +493,12 @@ public:
             // 规则B：其他事务创建的版本，判断是否在快照内
             bool create_visible = false;
             if (ver.created_by == INVALID_TXN_ID) {
-                // 初始快照版本（create_ts=0）
                 create_visible = (ver.create_ts == 0);
             } else if (ver.create_ts == INVALID_TS) {
-                // 未提交，不可见（防脏读）
                 create_visible = false;
             } else if (ver.create_ts >= start_ts) {
-                // 快照时刻或之后提交 → 不可见
                 create_visible = false;
             } else if (active_at_begin.count(ver.created_by)) {
-                // 快照时仍活跃
                 create_visible = false;
             } else {
                 create_visible = true;
@@ -461,36 +508,34 @@ public:
 
             // 版本创建可见，再检查是否被删除
             if (ver.deleted_by == INVALID_TXN_ID) {
-                // 未被删除
                 out_record = std::make_unique<RmRecord>(ver.data);
                 return 1;
             }
             if (ver.deleted_by == txn_id) {
-                // 被本事务删除
-                return -1;
+                return -1;  // 被本事务删除
             }
             // 被其他事务删除，检查删除是否可见
             bool delete_visible = false;
             if (ver.delete_ts == INVALID_TS) {
-                delete_visible = false;  // 删除未提交，仍可见
+                delete_visible = false;
             } else if (ver.delete_ts >= start_ts) {
-                delete_visible = false;  // 删除在快照时刻或之后提交，仍可见
+                delete_visible = false;
             } else if (active_at_begin.count(ver.deleted_by)) {
-                delete_visible = false;  // 删除者快照时仍活跃，仍可见
+                delete_visible = false;
             } else {
-                delete_visible = true;   // 删除在快照前已提交，不可见
+                delete_visible = true;
             }
 
             if (!delete_visible) {
                 out_record = std::make_unique<RmRecord>(ver.data);
                 return 1;
             }
-            // 删除可见，记录不存在
             return -1;
         }
-
         return -1;  // 版本链非空但没有可见版本
     }
+
+public:
 
     bool is_visible(const std::string& tab_name, const Rid& rid,
                    txn_id_t txn_id, timestamp_t start_ts,
@@ -588,5 +633,7 @@ private:
     std::map<std::string, std::map<Rid, std::vector<RecordVersion>, RidCompare>> version_store_;
     // 反向索引：txn_id → [(tab_name, rid)]，供 commit_versions 快速定位
     std::unordered_map<txn_id_t, std::vector<std::pair<std::string, Rid>>> txn_versions_;
+    // 删除索引：tab_name → 被标记删除过的 rid 集合（供补充扫描快速定位物理缺失记录）
+    std::map<std::string, std::set<Rid, RidCompare>> deleted_rids_;
     mutable std::mutex version_latch_;
 };

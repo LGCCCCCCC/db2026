@@ -32,6 +32,11 @@ class SeqScanExecutor : public AbstractExecutor {
     std::unique_ptr<RecScan> scan_;     // table_iterator
     std::unique_ptr<RmRecord> mvcc_current_rec_;  // MVCC 版本数据缓存
 
+    // 补充扫描：物理上已不存在但对当前快照仍可见的记录（被并发已提交事务删除的记录）
+    std::vector<std::pair<Rid, RmRecord>> extra_recs_;
+    size_t extra_idx_ = 0;
+    bool done_ = false;
+
     SmManager *sm_manager_;
 
    public:
@@ -52,76 +57,83 @@ class SeqScanExecutor : public AbstractExecutor {
     void beginTuple() override {
         // SSI: 记录谓词读，并检测读端依赖
         if (ssi_track_predicate_read()) {
-            // 形成危险结构，abort 当前事务
             if (context_ && context_->txn_) {
                 throw TransactionAbortException(context_->txn_->get_transaction_id(),
                                                 AbortReason::DEADLOCK_PREVENTION);
             }
         }
 
+        // 计算物理上缺失但快照可见的记录（被并发已提交/未提交事务删除，但当前快照仍应看到）
+        build_extra_records();
+        extra_idx_ = 0;
+        done_ = false;
+
         scan_ = std::make_unique<RmScan>(fh_);
-        if (scan_->is_end()) {
-            return;
-        }
-        while (!scan_->is_end()) {
-            rid_ = scan_->rid();
-            // MVCC: 获取可见版本
-            auto rec = get_mvcc_record(rid_);
-            if (rec == nullptr) {
-                scan_->next();
-                continue;
-            }
-            if (eval_conds(cols_, fed_conds_, rec.get())) {
-                mvcc_current_rec_ = std::move(rec);
-                // SSI: 记录点读
-                if (ssi_track_read(rid_)) {
-                    throw TransactionAbortException(context_->txn_->get_transaction_id(),
-                                                    AbortReason::DEADLOCK_PREVENTION);
-                }
-                return;
-            }
-            scan_->next();
-        }
+        advance();
     }
 
     void nextTuple() override {
-        if (scan_ == nullptr || scan_->is_end()) {
-            return;
-        }
-        scan_->next();
-        while (!scan_->is_end()) {
-            rid_ = scan_->rid();
-            // MVCC: 获取可见版本
-            auto rec = get_mvcc_record(rid_);
-            if (rec == nullptr) {
-                scan_->next();
-                continue;
-            }
-            if (eval_conds(cols_, fed_conds_, rec.get())) {
-                mvcc_current_rec_ = std::move(rec);
-                // SSI: 记录点读
-                if (ssi_track_read(rid_)) {
-                    throw TransactionAbortException(context_->txn_->get_transaction_id(),
-                                                    AbortReason::DEADLOCK_PREVENTION);
-                }
-                return;
-            }
-            scan_->next();
-        }
+        advance();
     }
 
     std::unique_ptr<RmRecord> Next() override {
-        if (scan_ == nullptr || scan_->is_end()) {
-            return nullptr;
-        }
-        // 返回在 beginTuple/nextTuple 中已缓存的 MVCC 版本（避免重复读取）
         return std::move(mvcc_current_rec_);
     }
-    
+
     bool is_end() const override {
-        return scan_ == nullptr || scan_->is_end();
+        return done_;
     }
-    
+
+   private:
+    // 推进到下一个匹配且可见的记录：先物理扫描，再补充缺失记录
+    void advance() {
+        // 阶段1：物理扫描
+        while (scan_ != nullptr && !scan_->is_end()) {
+            rid_ = scan_->rid();
+            scan_->next();  // 预先前进
+            auto rec = get_mvcc_record(rid_);
+            if (rec == nullptr) continue;
+            if (!eval_conds(cols_, fed_conds_, rec.get())) continue;
+            mvcc_current_rec_ = std::move(rec);
+            if (ssi_track_read(rid_)) {
+                throw TransactionAbortException(context_->txn_->get_transaction_id(),
+                                                AbortReason::DEADLOCK_PREVENTION);
+            }
+            return;
+        }
+        // 阶段2：补充扫描（物理缺失但快照可见的记录）
+        while (extra_idx_ < extra_recs_.size()) {
+            Rid er_rid = extra_recs_[extra_idx_].first;
+            RmRecord& er_rec = extra_recs_[extra_idx_].second;
+            ++extra_idx_;
+            if (!eval_conds(cols_, fed_conds_, &er_rec)) continue;
+            rid_ = er_rid;
+            mvcc_current_rec_ = std::make_unique<RmRecord>(er_rec);
+            if (ssi_track_read(rid_)) {
+                throw TransactionAbortException(context_->txn_->get_transaction_id(),
+                                                AbortReason::DEADLOCK_PREVENTION);
+            }
+            return;
+        }
+        done_ = true;
+        mvcc_current_rec_ = nullptr;
+    }
+
+    // 构建补充记录集合（仅 MVCC 级别）
+    void build_extra_records() {
+        extra_recs_.clear();
+        if (context_ == nullptr || context_->mvcc_mgr_ == nullptr || context_->txn_ == nullptr) return;
+        if (!is_mvcc_level(context_->txn_->get_isolation_level())) return;
+        extra_recs_ = context_->mvcc_mgr_->get_visible_absent_records(
+            tab_name_,
+            context_->txn_->get_transaction_id(),
+            context_->txn_->get_start_ts(),
+            context_->txn_->get_active_at_begin(),
+            [this](const Rid& r) { return fh_->is_record(r); });
+    }
+
+   public:
+
     size_t tupleLen() const override {
         return len_;
     }

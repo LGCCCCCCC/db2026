@@ -93,6 +93,16 @@ public:
         return res;
     }
 
+    // 清理并删除已完成的事务对象（commit/abort 之后调用）
+    void cleanup_txn(txn_id_t txn_id) {
+        std::unique_lock<std::mutex> lock(latch_);
+        auto it = txn_map.find(txn_id);
+        if (it != txn_map.end()) {
+            delete it->second;
+            txn_map.erase(it);
+        }
+    }
+
     static std::unordered_map<txn_id_t, Transaction *> txn_map;     // 全局事务表，存放事务ID与事务对象的映射关系
     std::shared_mutex txn_map_mutex_;
     /** ------------------------以下函数仅可能在MVCC当中使用------------------------------------------*/
