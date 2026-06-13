@@ -226,18 +226,10 @@ void QlManager::select_from(std::unique_ptr<AbstractExecutor> executorTreeRoot, 
     rec_printer.print_separator(context);
     rec_printer.print_record(captions, context);
     rec_printer.print_separator(context);
-    // print header into file
-    std::fstream outfile;
-    outfile.open("output.txt", std::ios::out | std::ios::app);
-    outfile << "|";
-    for(int i = 0; i < captions.size(); ++i) {
-        outfile << " " << captions[i] << " |";
-    }
-    outfile << "\n";
-
     // Print records
     size_t num_rec = 0;
-    // 执行query_plan
+    std::vector<std::vector<std::string>> all_rows;
+    // 执行query_plan，先收集所有结果
     for (executorTreeRoot->beginTuple(); !executorTreeRoot->is_end(); executorTreeRoot->nextTuple()) {
         auto Tuple = executorTreeRoot->Next();
         
@@ -266,15 +258,30 @@ void QlManager::select_from(std::unique_ptr<AbstractExecutor> executorTreeRoot, 
         }
         // print record into buffer
         rec_printer.print_record(columns, context);
-        // print record into file
-        outfile << "|";
-        for(int i = 0; i < columns.size(); ++i) {
-            outfile << " " << columns[i] << " |";
-        }
-        outfile << "\n";
+        all_rows.push_back(std::move(columns));
         num_rec++;
     }
-    outfile.close();
+
+    // 只有有结果时才写 output.txt
+    if (num_rec > 0) {
+        std::fstream outfile;
+        outfile.open("output.txt", std::ios::out | std::ios::app);
+        // 写表头
+        outfile << "|";
+        for(int i = 0; i < captions.size(); ++i) {
+            outfile << " " << captions[i] << " |";
+        }
+        outfile << "\n";
+        // 写数据行
+        for (const auto& row : all_rows) {
+            outfile << "|";
+            for(int i = 0; i < row.size(); ++i) {
+                outfile << " " << row[i] << " |";
+            }
+            outfile << "\n";
+        }
+        outfile.close();
+    }
     // Print footer into buffer
     rec_printer.print_separator(context);
     // Print record count into buffer
@@ -578,7 +585,16 @@ std::string QlManager::format_plan_recursive(std::shared_ptr<Plan> plan, int dep
     }
     else if (auto scan_plan = std::dynamic_pointer_cast<ScanPlan>(plan)) {
         ss << indent << "Scan(table=" << scan_plan->tab_name_;
-        ss << ", type=SeqScan";
+        if (scan_plan->tag == T_IndexScan && !scan_plan->index_col_names_.empty()) {
+            ss << ", type=IndexScan, using_index=(";
+            for (size_t i = 0; i < scan_plan->index_col_names_.size(); i++) {
+                if (i > 0) ss << ", ";
+                ss << scan_plan->index_col_names_[i];
+            }
+            ss << ")";
+        } else {
+            ss << ", type=SeqScan";
+        }
         if (with_stats) {
             ss << ", rows=" << plan->rows_;
         }
