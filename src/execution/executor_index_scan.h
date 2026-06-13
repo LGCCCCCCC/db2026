@@ -191,6 +191,7 @@ class IndexScanExecutor : public AbstractExecutor {
     void ssi_do_point_read(const Rid& rid) {
         if (context_ == nullptr || context_->ssi_mgr_ == nullptr || context_->txn_ == nullptr) return;
         if (!is_ssi_level(context_->txn_->get_isolation_level())) return;
+        if (context_->ssi_no_read_track_) return;  // 写操作的 rid 收集扫描不记录读
         txn_id_t txn_id = context_->txn_->get_transaction_id();
         context_->ssi_mgr_->add_read_record(txn_id, tab_name_, rid);
         // 检查快照不可见的写入者
@@ -210,7 +211,7 @@ class IndexScanExecutor : public AbstractExecutor {
     void beginTuple() override {
         // SSI: 记录谓词读并检测读端依赖
         if (context_ != nullptr && context_->ssi_mgr_ != nullptr && context_->txn_ != nullptr &&
-            is_ssi_level(context_->txn_->get_isolation_level())) {
+            is_ssi_level(context_->txn_->get_isolation_level()) && !context_->ssi_no_read_track_) {
             context_->ssi_mgr_->add_predicate_read(
                 context_->txn_->get_transaction_id(), tab_name_, conds_);
             // 检查表级不可见写入者

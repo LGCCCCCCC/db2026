@@ -270,6 +270,7 @@ class SeqScanExecutor : public AbstractExecutor {
         if (!is_ssi_level(context_->txn_->get_isolation_level())) {
             return false;
         }
+        if (context_->ssi_no_read_track_) return false;  // 写操作的 rid 收集扫描不记录读
         txn_id_t txn_id = context_->txn_->get_transaction_id();
 
         // 记录点读
@@ -299,6 +300,7 @@ class SeqScanExecutor : public AbstractExecutor {
         if (!is_ssi_level(context_->txn_->get_isolation_level())) {
             return false;
         }
+        if (context_->ssi_no_read_track_) return false;  // 写操作的 rid 收集扫描不记录读
         txn_id_t txn_id = context_->txn_->get_transaction_id();
 
         // 记录谓词读（含空结果查询）

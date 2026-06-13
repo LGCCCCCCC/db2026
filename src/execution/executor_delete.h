@@ -87,11 +87,14 @@ class DeleteExecutor : public AbstractExecutor {
                 is_ssi_level(context_->txn_->get_isolation_level())) {
                 context_->ssi_mgr_->add_write_record(
                     context_->txn_->get_transaction_id(), tab_name_, rid);
-                // DELETE 检查被删除前的旧记录
+                // DELETE 检查被删除前的旧记录是否满足其他事务的谓词读
+                const char* rec_data = rec->data;
+                auto& cols = tab_.cols;
                 bool danger = context_->ssi_mgr_->on_write(
                     context_->txn_->get_transaction_id(), tab_name_, rid,
-                    rec->data, fh_->get_file_hdr().record_size,
-                    context_->txn_->get_start_ts());
+                    [rec_data, &cols](const std::vector<Condition>& conds) {
+                        return eval_conds_on_record(rec_data, cols, conds);
+                    });
                 if (danger) {
                     throw TransactionAbortException(context_->txn_->get_transaction_id(),
                                                     AbortReason::DEADLOCK_PREVENTION);

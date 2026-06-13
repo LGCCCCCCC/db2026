@@ -85,16 +85,14 @@ public:
 
     /**
      * 写操作时：检查是否有其他 SER 事务读过被写记录（或其谓词覆盖被写记录）
-     * 且该读事务的快照中不包含本次写入 → 建立 reader ->rw current_writer
+     * → 建立 reader ->rw current_writer
      *
-     * 注意：提交事务的读集合和谓词读在 commit_txn 时保留（不清理），
-     * 以便此处仍能找到已提交但并发的读事务，建立正确的 rw 依赖。
-     *
+     * @param pred_matcher 回调：判断本次写入的记录是否满足给定谓词条件
+     *                     （由执行器提供，使用表元数据精确匹配）
      * @return true = 形成 SSI 危险结构，需要 abort 当前事务
      */
     bool on_write(txn_id_t writer_txn_id, const std::string& tab_name, const Rid& rid,
-                  const char* record_data, size_t record_len,
-                  timestamp_t writer_start_ts) {
+                  const std::function<bool(const std::vector<Condition>&)>& pred_matcher) {
         std::lock_guard<std::mutex> lock(latch_);
         if (aborted_txns_.count(writer_txn_id)) return false;
         bool danger = false;
@@ -107,7 +105,6 @@ public:
             for (txn_id_t reader_id : readers_copy) {
                 if (reader_id == writer_txn_id) continue;
                 if (aborted_txns_.count(reader_id)) continue;
-                // writer 执行写操作时还未提交，写入对任何其他事务快照都不可见
                 add_rw_dep_nolock(reader_id, writer_txn_id);
                 if (check_dangerous_structure_nolock(writer_txn_id)) {
                     danger = true;
@@ -115,21 +112,23 @@ public:
             }
         }
 
-        // 检查2：其他事务的谓词读（包含活跃事务和已提交并发事务）
+        // 检查2：其他事务的谓词读（仅当本次写入的记录确实满足该谓词时才建立依赖）
         for (auto& [reader_id, preds] : predicate_reads_) {
             if (reader_id == writer_txn_id) continue;
             if (aborted_txns_.count(reader_id)) continue;
 
+            bool matched = false;
             for (auto& pr : preds) {
                 if (pr.tab_name != tab_name) continue;
-                // 保守实现：条件为空（全表扫描）或任何条件都认为匹配
-                // 精确实现需要表元数据解析条件
-                (void)record_data; (void)record_len;
+                if (pred_matcher && !pred_matcher(pr.conditions)) continue;  // 记录不满足谓词，跳过
+                matched = true;
+                break;
+            }
+            if (matched) {
                 add_rw_dep_nolock(reader_id, writer_txn_id);
                 if (check_dangerous_structure_nolock(writer_txn_id)) {
                     danger = true;
                 }
-                break;  // 同一事务只需建立一次依赖
             }
         }
 
@@ -257,33 +256,28 @@ private:
      * 检查三个事务的执行区间 [start_ts, commit_ts/+∞] 是否两两有重叠。
      * 若任意一对完全串行（A 先提交后 B 才开始），则无重叠，返回 false。
      */
-    bool have_overlapping_intervals(txn_id_t t1, txn_id_t t2, txn_id_t t3) const {
-        timestamp_t s1 = get_start_ts_nolock(t1);
-        timestamp_t s2 = get_start_ts_nolock(t2);
-        timestamp_t s3 = get_start_ts_nolock(t3);
+    bool are_concurrent(txn_id_t a, txn_id_t b) const {
+        timestamp_t sa = get_start_ts_nolock(a);
+        timestamp_t sb = get_start_ts_nolock(b);
+        // 若 start_ts 未知（可能已被 GC 清理），保守认为并发
+        if (sa == INVALID_TS || sb == INVALID_TS) return true;
 
-        // 若 start_ts 未知（可能已被 GC 清理），保守认为有重叠
-        if (s1 == INVALID_TS || s2 == INVALID_TS || s3 == INVALID_TS) return true;
+        timestamp_t ca = get_commit_ts_nolock(a);
+        timestamp_t cb = get_commit_ts_nolock(b);
 
-        timestamp_t c1 = get_commit_ts_nolock(t1);
-        timestamp_t c2 = get_commit_ts_nolock(t2);
-        timestamp_t c3 = get_commit_ts_nolock(t3);
-
-        // A 和 B 完全串行：A 已提交 且 A.commit_ts < B.start_ts
-        auto serial = [](timestamp_t ca, timestamp_t sb) -> bool {
-            return ca != INVALID_TS && ca < sb;
+        // A 完全早于 B：A 已提交 且 A.commit_ts < B.start_ts
+        auto serial = [](timestamp_t c_first, timestamp_t s_second) -> bool {
+            return c_first != INVALID_TS && c_first < s_second;
         };
 
-        if (serial(c1, s2) || serial(c2, s1)) return false;
-        if (serial(c1, s3) || serial(c3, s1)) return false;
-        if (serial(c2, s3) || serial(c3, s2)) return false;
-
-        return true;
+        if (serial(ca, sb)) return false;  // A 在 B 开始前提交
+        if (serial(cb, sa)) return false;  // B 在 A 开始前提交
+        return true;                       // 区间重叠（并发）
     }
 
     /**
      * 检查 SSI 危险结构：Tin ->rw Tpivot ->rw Tout
-     * 条件：(Tin==Tout 或 Tout 提交早于 Tin) 且 三者执行区间有重叠
+     * 条件：(Tin==Tout 或 Tout 提交早于 Tin) 且 Tpivot 分别与 Tin、Tout 并发
      * current_txn 是触发新依赖的事务（也是回滚对象）。
      */
     bool check_dangerous_structure_nolock(txn_id_t current_txn) {
@@ -297,7 +291,8 @@ private:
                 for (txn_id_t tout : out_it->second) {
                     if (aborted_txns_.count(tout)) continue;
                     if (tin == tout || is_tout_before_tin(tout, tin)) {
-                        if (have_overlapping_intervals(tin, current_txn, tout)) return true;
+                        // 标准 SSI：pivot 分别与 Tin、Tout 并发即可（不要求 Tin 与 Tout 并发）
+                        if (are_concurrent(tin, current_txn) && are_concurrent(current_txn, tout)) return true;
                     }
                 }
             }
@@ -312,7 +307,7 @@ private:
                 for (txn_id_t tin : p_in->second) {
                     if (aborted_txns_.count(tin)) continue;
                     if (tin == current_txn || is_tout_before_tin(current_txn, tin)) {
-                        if (have_overlapping_intervals(tin, pivot, current_txn)) return true;
+                        if (are_concurrent(tin, pivot) && are_concurrent(pivot, current_txn)) return true;
                     }
                 }
             }
@@ -327,7 +322,7 @@ private:
                 for (txn_id_t tout : p_out->second) {
                     if (aborted_txns_.count(tout)) continue;
                     if (tout == current_txn || is_tout_before_tin(tout, current_txn)) {
-                        if (have_overlapping_intervals(current_txn, pivot, tout)) return true;
+                        if (are_concurrent(current_txn, pivot) && are_concurrent(pivot, tout)) return true;
                     }
                 }
             }

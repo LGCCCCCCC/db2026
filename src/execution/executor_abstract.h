@@ -15,6 +15,51 @@ See the Mulan PSL v2 for more details. */
 #include "index/ix.h"
 #include "system/sm.h"
 
+/**
+ * 判断一条记录是否满足给定条件集合（用于 SSI 谓词读的精确匹配）。
+ * conds 为空表示全表扫描谓词，恒匹配。
+ * 对无法精确判断的条件（列-列比较、找不到列、类型不兼容、rhs 未初始化）保守地认为匹配，
+ * 避免漏掉应当建立的 rw 依赖。
+ */
+inline bool eval_conds_on_record(const char* data, const std::vector<ColMeta>& cols,
+                                 const std::vector<Condition>& conds) {
+    for (const auto& cond : conds) {
+        if (!cond.is_rhs_val) return true;  // 列-列比较，保守匹配
+        if (cond.rhs_val.raw == nullptr) return true;  // rhs 未初始化，保守匹配
+        auto it = std::find_if(cols.begin(), cols.end(), [&](const ColMeta& c) {
+            return c.name == cond.lhs_col.col_name &&
+                   (cond.lhs_col.tab_name.empty() || c.tab_name == cond.lhs_col.tab_name);
+        });
+        if (it == cols.end()) return true;  // 找不到列，保守匹配
+        const ColMeta& col = *it;
+        const char* lhs = data + col.offset;
+        const char* rhs = cond.rhs_val.raw->data;
+        ColType lt = col.type, rt = cond.rhs_val.type;
+        int cmp;
+        if (lt == rt) {
+            cmp = ix_compare(lhs, rhs, lt, col.len);
+        } else if ((lt == TYPE_INT || lt == TYPE_FLOAT) && (rt == TYPE_INT || rt == TYPE_FLOAT)) {
+            float lv = (lt == TYPE_INT) ? static_cast<float>(*(const int*)lhs) : *(const float*)lhs;
+            float rv = (rt == TYPE_INT) ? static_cast<float>(*(const int*)rhs) : *(const float*)rhs;
+            cmp = (lv < rv) ? -1 : ((lv > rv) ? 1 : 0);
+        } else {
+            return true;  // 类型不兼容，保守匹配
+        }
+        bool ok;
+        switch (cond.op) {
+            case OP_EQ: ok = (cmp == 0); break;
+            case OP_NE: ok = (cmp != 0); break;
+            case OP_LT: ok = (cmp < 0); break;
+            case OP_GT: ok = (cmp > 0); break;
+            case OP_LE: ok = (cmp <= 0); break;
+            case OP_GE: ok = (cmp >= 0); break;
+            default: ok = true; break;
+        }
+        if (!ok) return false;
+    }
+    return true;
+}
+
 class AbstractExecutor {
    public:
     Rid _abstract_rid;
