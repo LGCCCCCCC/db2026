@@ -149,18 +149,13 @@ public:
                     txn_id_t txn_id, timestamp_t start_ts,
                     const std::set<txn_id_t>& active_at_begin,
                     const RmRecord* old_data = nullptr) {
-        // 先在 version_latch_ 外获取活跃事务快照，避免持有 version_latch_ 时再加 latch_
-        std::set<txn_id_t> active_snapshot;
-        {
-            std::lock_guard<std::mutex> al(latch_);
-            active_snapshot = active_txns_;
-        }
-
         std::lock_guard<std::mutex> lock(version_latch_);
         auto& versions = version_store_[tab_name][rid];
 
-        auto is_active = [&](txn_id_t tid) -> bool {
-            return active_snapshot.count(tid) > 0;
+        // 实时检查活跃性（在持有 version_latch_ 时获取，避免 TOCTOU 竞争）
+        auto is_active_realtime = [&](txn_id_t tid) -> bool {
+            std::lock_guard<std::mutex> al(latch_);
+            return active_txns_.count(tid) > 0;
         };
 
         if (versions.empty()) {
@@ -185,7 +180,7 @@ public:
             // 如果该版本被在本事务 start_ts 之后才提交的删除覆盖，说明
             // 记录在本事务快照之后被删除 → 写写冲突
             if (ver.deleted_by != INVALID_TXN_ID && ver.deleted_by != txn_id) {
-                if (is_active(ver.deleted_by)) {
+                if (is_active_realtime(ver.deleted_by)) {
                     return false;  // 其他活跃事务正在删除 → 写写冲突
                 }
                 // 其他事务已提交删除：检查删除是否在本事务开始之后发生
@@ -207,8 +202,8 @@ public:
                 return true;
             }
 
-            // 其他事务创建的版本：检查活跃性
-            if (ver.created_by != INVALID_TXN_ID && is_active(ver.created_by)) {
+            // 其他事务创建的版本：检查活跃性（实时）
+            if (ver.created_by != INVALID_TXN_ID && is_active_realtime(ver.created_by)) {
                 return false;  // 另一个活跃事务未提交的写入 → 写写冲突
             }
 
@@ -221,7 +216,7 @@ public:
             // active_at_begin：开始时活跃、之后提交
             if (ver.created_by != INVALID_TXN_ID &&
                 active_at_begin.count(ver.created_by) &&
-                !is_active(ver.created_by)) {
+                !is_active_realtime(ver.created_by)) {
                 return false;
             }
 
@@ -239,18 +234,57 @@ public:
         return true;
     }
 
+    /**
+     * INSERT 写写冲突检测：检查新插入的 rid 是否与其他活跃事务的 DELETE 冲突。
+     * 当 INSERT 分配到一个 rid 后，若该 rid 存在版本链且有活跃事务标记了删除，
+     * 则说明该 DELETE 事务尚未提交，INSERT 不应该复用这个位置 → 写写冲突。
+     * 返回 false = 有冲突，需要 abort。
+     */
+    bool check_insert_conflict(const std::string& tab_name, const Rid& rid,
+                               txn_id_t txn_id, timestamp_t start_ts,
+                               const std::set<txn_id_t>& active_at_begin) {
+        std::lock_guard<std::mutex> lock(version_latch_);
+        auto tab_it = version_store_.find(tab_name);
+        if (tab_it == version_store_.end()) return true;  // 没有版本信息，无冲突
+        auto rid_it = tab_it->second.find(rid);
+        if (rid_it == tab_it->second.end()) return true;  // 该 rid 没有版本链，无冲突
+        auto& versions = rid_it->second;
+        if (versions.empty()) return true;
+
+        // 检查版本链中是否有其他活跃事务的 DELETE 标记
+        for (int i = (int)versions.size() - 1; i >= 0; i--) {
+            auto& ver = versions[i];
+            if (ver.deleted_by != INVALID_TXN_ID && ver.deleted_by != txn_id) {
+                // 检查删除者是否仍活跃
+                std::lock_guard<std::mutex> al(latch_);
+                if (active_txns_.count(ver.deleted_by)) {
+                    return false;  // 其他活跃事务正在删除此位置 → 冲突
+                }
+            }
+            // 检查是否有其他活跃事务的未提交创建
+            if (ver.created_by != INVALID_TXN_ID && ver.created_by != txn_id) {
+                if (ver.create_ts == INVALID_TS) {
+                    // 未提交的创建 → 检查是否活跃
+                    std::lock_guard<std::mutex> al(latch_);
+                    if (active_txns_.count(ver.created_by)) {
+                        return false;  // 其他活跃事务在此位置有未提交写入 → 冲突
+                    }
+                }
+            }
+        }
+        return true;  // 无冲突
+    }
+
     // COMMIT: 使用反向索引快速定位当前事务创建/删除的版本，避免 O(全量) 遍历
     void commit_versions(txn_id_t txn_id, timestamp_t commit_ts) {
-        // 先在持锁前检查是否有并发活跃事务（避免持有 version_latch_ 后再加 latch_ 死锁）
+        // 在持有 version_latch_ 时检查是否有并发活跃事务
+        std::lock_guard<std::mutex> lock(version_latch_);
+
         bool no_concurrent_txns;
         {
             std::lock_guard<std::mutex> al(latch_);
-            // active_txns_ 在 remove_active_txn 之后才调用此函数，
-            // 所以若为空表示无其他并发事务
             no_concurrent_txns = active_txns_.empty();
         }
-
-        std::lock_guard<std::mutex> lock(version_latch_);
 
         // 通过反向索引快速定位该事务操作过的 (tab_name, rid)
         auto txn_it = txn_versions_.find(txn_id);

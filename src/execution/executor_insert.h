@@ -90,6 +90,33 @@ class InsertExecutor : public AbstractExecutor {
             }
         }
         
+        // MVCC: 写写冲突检测 — 检查分配到的 rid 是否与其他活跃事务的 DELETE/INSERT 冲突
+        if (context_->mvcc_mgr_ != nullptr && context_->txn_ != nullptr &&
+            is_mvcc_level(context_->txn_->get_isolation_level())) {
+            bool ok = context_->mvcc_mgr_->check_insert_conflict(
+                tab_name_, rid_,
+                context_->txn_->get_transaction_id(),
+                context_->txn_->get_start_ts(),
+                context_->txn_->get_active_at_begin());
+            if (!ok) {
+                // 冲突：回滚物理插入和索引
+                for (auto &index : tab_.indexes) {
+                    auto ih = sm_manager_->ihs_.at(sm_manager_->get_ix_manager()->get_index_name(tab_name_, index.cols)).get();
+                    char* key = new char[index.col_tot_len];
+                    int offset = 0;
+                    for (size_t j = 0; j < (size_t)index.col_num; ++j) {
+                        memcpy(key + offset, rec.data + index.cols[j].offset, index.cols[j].len);
+                        offset += index.cols[j].len;
+                    }
+                    ih->delete_entry(key, context_->txn_);
+                    delete[] key;
+                }
+                fh_->delete_record(rid_, context_);
+                throw TransactionAbortException(context_->txn_->get_transaction_id(),
+                                                AbortReason::DEADLOCK_PREVENTION);
+            }
+        }
+        
         // MVCC: 创建新版本（在记录写操作之前，保证 abort 时版本链也会被清理）
         if (context_->mvcc_mgr_ != nullptr && context_->txn_ != nullptr &&
             is_mvcc_level(context_->txn_->get_isolation_level())) {

@@ -125,7 +125,6 @@ public:
                   const std::function<bool(const std::vector<Condition>&)>& pred_matcher) {
         std::lock_guard<std::mutex> lock(latch_);
         if (aborted_txns_.count(writer_txn_id)) return false;
-        bool danger = false;
 
         // 检查1：其他事务的点读（直接读过这条记录）
         auto rec_key = std::make_pair(tab_name, rid);
@@ -137,7 +136,7 @@ public:
                 if (aborted_txns_.count(reader_id)) continue;
                 add_rw_dep_nolock(reader_id, writer_txn_id);
                 if (check_dangerous_structure_nolock(writer_txn_id)) {
-                    danger = true;
+                    return true;
                 }
             }
         }
@@ -150,6 +149,11 @@ public:
             bool matched = false;
             for (auto& pr : preds) {
                 if (pr.tab_name != tab_name) continue;
+                // 空条件 = 全表扫描谓词，恒匹配
+                if (pr.conditions.empty()) {
+                    matched = true;
+                    break;
+                }
                 if (pred_matcher && !pred_matcher(pr.conditions)) continue;  // 记录不满足谓词，跳过
                 matched = true;
                 break;
@@ -157,12 +161,12 @@ public:
             if (matched) {
                 add_rw_dep_nolock(reader_id, writer_txn_id);
                 if (check_dangerous_structure_nolock(writer_txn_id)) {
-                    danger = true;
+                    return true;
                 }
             }
         }
 
-        return danger;
+        return false;
     }
 
     /**
@@ -178,7 +182,6 @@ public:
                  const std::set<txn_id_t>& invisible_writers) {
         std::lock_guard<std::mutex> lock(latch_);
         if (aborted_txns_.count(reader_txn_id)) return false;
-        bool danger = false;
 
         for (txn_id_t writer_id : invisible_writers) {
             if (writer_id == reader_txn_id) continue;
@@ -186,10 +189,10 @@ public:
 
             add_rw_dep_nolock(reader_txn_id, writer_id);
             if (check_dangerous_structure_nolock(reader_txn_id)) {
-                danger = true;
+                return true;
             }
         }
-        return danger;
+        return false;
     }
 
     // ========== 事务生命周期管理 ==========
