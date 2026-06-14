@@ -34,11 +34,6 @@ class Planner {
     bool enable_nestedloop_join = true;
     bool enable_sortmerge_join = false;
 
-    // 当为 true 时，强制所有表扫描走 SeqScan（禁用索引选择和 INLJ）。
-    // 用于 EXPLAIN ANALYZE：题目四要求 Scan 节点的 type 固定为 SeqScan，
-    // 且选择运算以独立的 Filter 节点形式下推，因此生成 explain 内层计划时强制禁用索引。
-    bool force_seqscan_ = false;
-
    public:
     Planner(SmManager *sm_manager) : sm_manager_(sm_manager) {}
 
