@@ -288,6 +288,10 @@ private:
     /**
      * 检查三个事务的执行区间 [start_ts, commit_ts/+∞] 是否两两有重叠。
      * 若任意一对完全串行（A 先提交后 B 才开始），则无重叠，返回 false。
+     * 注意：使用 commit_ts < start_ts（严格小于）判断串行。
+     * 因为可见性规则为 commit_ts <= start_ts 表示可见，所以当
+     * commit_ts == start_ts 时 A 对 B 可见，但它们的执行区间仍可重叠
+     * （A 在 B 开始的瞬间提交），SSI 应视为并发。
      */
     bool are_concurrent(txn_id_t a, txn_id_t b) const {
         timestamp_t sa = get_start_ts_nolock(a);
@@ -298,7 +302,8 @@ private:
         timestamp_t ca = get_commit_ts_nolock(a);
         timestamp_t cb = get_commit_ts_nolock(b);
 
-        // A 完全早于 B：A 已提交 且 A.commit_ts < B.start_ts
+        // A 完全早于 B：A 已提交 且 A.commit_ts < B.start_ts（严格小于）
+        // 如果 A.commit_ts == B.start_ts，A 的写入对 B 可见，但执行区间仍有重叠
         auto serial = [](timestamp_t c_first, timestamp_t s_second) -> bool {
             return c_first != INVALID_TS && c_first < s_second;
         };
