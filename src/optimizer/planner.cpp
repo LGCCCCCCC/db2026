@@ -31,6 +31,11 @@ See the Mulan PSL v2 for more details. */
 bool Planner::get_index_cols(std::string tab_name, std::vector<Condition> curr_conds, std::vector<std::string>& index_col_names) {
     index_col_names.clear();
     
+    // 强制顺序扫描模式（EXPLAIN ANALYZE）：不使用任何索引
+    if (force_seqscan_) {
+        return false;
+    }
+    
     TabMeta& tab = sm_manager_->db_.get_table(tab_name);
     
     // 如果表没有索引，直接返回false
@@ -880,8 +885,13 @@ std::shared_ptr<Plan> Planner::do_planner(std::shared_ptr<Query> query, Context 
         inner_query->table_to_alias = query->table_to_alias;  // 传递别名映射
         inner_query->is_select_star = query->is_select_star;  // 传递 SELECT * 标志
         
+        // EXPLAIN ANALYZE 强制走 SeqScan：题目四要求 Scan 节点 type 固定为 SeqScan，
+        // 选择运算以独立 Filter 节点下推，因此生成内层计划时禁用索引选择和 INLJ。
+        bool saved_force_seqscan = force_seqscan_;
+        force_seqscan_ = true;
         // Generate the plan for the inner query
         std::shared_ptr<Plan> inner_plan = generate_select_plan(std::move(inner_query), context);
+        force_seqscan_ = saved_force_seqscan;
         
         // Wrap it in an ExplainPlan with alias mapping
         plannerRoot = std::make_shared<ExplainPlan>(x->analyze, std::move(inner_plan), query->table_to_alias);
@@ -1221,6 +1231,11 @@ std::vector<ColMeta> Planner::get_plan_output_cols(std::shared_ptr<Plan> plan)
  */
 void Planner::check_index_join(std::shared_ptr<JoinPlan> join_plan)
 {
+    // 强制顺序扫描模式（EXPLAIN ANALYZE）：不使用 INLJ
+    if (force_seqscan_) {
+        return;
+    }
+    
     // 获取右表的表名
     std::string right_tab_name;
     std::shared_ptr<ScanPlan> right_scan;
