@@ -68,9 +68,9 @@ public:
 
     // ========== 时间戳管理 ==========
 
-    // 获取当前时间戳（用于事务 begin 时的快照，不递增）
+    // 获取当前时间戳（用于事务 begin 时的快照，递增分配保证唯一）
     timestamp_t get_current_ts() {
-        return next_ts_.load();
+        return next_ts_.fetch_add(1);
     }
 
     // 分配新的提交时间戳（用于 commit，递增）
@@ -184,7 +184,7 @@ public:
                     return false;  // 其他活跃事务正在删除 → 写写冲突
                 }
                 // 其他事务已提交删除：检查删除是否在本事务开始之后发生
-                if (ver.delete_ts != INVALID_TS && ver.delete_ts >= start_ts) {
+                if (ver.delete_ts != INVALID_TS && ver.delete_ts > start_ts) {
                     return false;  // 在本事务开始之后提交的删除 → 冲突
                 }
                 // 检查该删除事务是否在本事务开始时还活跃（后来提交了）
@@ -208,8 +208,8 @@ public:
             }
 
             // 已提交版本：检查是否在本事务开始之后提交
-            // create_ts >= start_ts 表示在本事务开始之后或同时提交 → 冲突
-            if (ver.create_ts != INVALID_TS && ver.create_ts != 0 && ver.create_ts >= start_ts) {
+            // create_ts > start_ts 表示在本事务开始之后提交 → 冲突
+            if (ver.create_ts != INVALID_TS && ver.create_ts != 0 && ver.create_ts > start_ts) {
                 return false;  // 在本事务开始之后提交 → 冲突
             }
 
@@ -607,7 +607,7 @@ public:
                 bool invisible = false;
                 if (ver.create_ts == INVALID_TS) {
                     invisible = true;
-                } else if (ver.create_ts >= start_ts || active_at_begin.count(ver.created_by)) {
+                } else if (ver.create_ts > start_ts || active_at_begin.count(ver.created_by)) {
                     invisible = true;
                 }
                 if (invisible) writers.insert(ver.created_by);
@@ -617,7 +617,7 @@ public:
                 bool invisible = false;
                 if (ver.delete_ts == INVALID_TS) {
                     invisible = true;
-                } else if (ver.delete_ts >= start_ts || active_at_begin.count(ver.deleted_by)) {
+                } else if (ver.delete_ts > start_ts || active_at_begin.count(ver.deleted_by)) {
                     invisible = true;
                 }
                 if (invisible) writers.insert(ver.deleted_by);
@@ -649,7 +649,7 @@ public:
                     bool invisible = false;
                     if (ver.create_ts == INVALID_TS) {
                         invisible = true;
-                    } else if (ver.create_ts >= start_ts || active_at_begin.count(ver.created_by)) {
+                    } else if (ver.create_ts > start_ts || active_at_begin.count(ver.created_by)) {
                         invisible = true;
                     }
                     if (invisible) writers.insert(ver.created_by);
@@ -658,7 +658,7 @@ public:
                     bool invisible = false;
                     if (ver.delete_ts == INVALID_TS) {
                         invisible = true;
-                    } else if (ver.delete_ts >= start_ts || active_at_begin.count(ver.deleted_by)) {
+                    } else if (ver.delete_ts > start_ts || active_at_begin.count(ver.deleted_by)) {
                         invisible = true;
                     }
                     if (invisible) writers.insert(ver.deleted_by);
