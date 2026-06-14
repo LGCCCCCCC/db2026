@@ -14,7 +14,7 @@
  *     OR V.delete_ts != INVALID_TS AND V.delete_ts <= S AND V.deleted_by 不在 A 中
  *
  * 时间戳规则：
- *   - begin 时：start_ts = get_current_ts()（不递增，仅读取当前值）
+ *   - begin 时：start_ts = get_current_ts()（递增分配，确保唯一）
  *   - commit 时：commit_ts = alloc_commit_ts()（递增分配）
  *   因此 "commit_ts <= start_ts" 表示"在本事务开始之前已提交"（可见）
  */
@@ -28,8 +28,6 @@
 #include <atomic>
 #include <memory>
 #include <string>
-#include <thread>
-#include <chrono>
 #include <algorithm>
 #include <unordered_map>
 #include <limits>
@@ -70,9 +68,10 @@ public:
 
     // ========== 时间戳管理 ==========
 
-    // 获取当前时间戳（用于事务 begin 时的快照，不递增）
+    // 获取当前时间戳（用于事务 begin 时的快照，递增）
+    // 每个事务获得唯一的 start_ts，确保在其之后提交的事务的 commit_ts > start_ts
     timestamp_t get_current_ts() {
-        return next_ts_.load();
+        return next_ts_.fetch_add(1);
     }
 
     // 分配新的提交时间戳（用于 commit，递增）
@@ -151,89 +150,17 @@ public:
                     txn_id_t txn_id, timestamp_t start_ts,
                     const std::set<txn_id_t>& active_at_begin,
                     const RmRecord* old_data = nullptr) {
-        // 使用 wait-die 策略：如果当前事务比持有者更老（txn_id 更小），
-        // 则短暂重试等待持有者完成；如果更年轻，则立即 abort 自己。
-        const int MAX_RETRIES = 50;
-        const int RETRY_SLEEP_US = 1000;  // 1ms
-        
-        for (int retry = 0; retry <= MAX_RETRIES; ++retry) {
-            bool result = mark_delete_internal(tab_name, rid, txn_id, start_ts, active_at_begin, old_data);
-            if (result) return true;  // 成功或无冲突
-            
-            // 冲突检测：获取持有者的 txn_id
-            txn_id_t holder_id = get_conflict_holder(tab_name, rid, txn_id);
-            
-            if (holder_id == INVALID_TXN_ID) {
-                // 持有者已不存在（可能刚被 abort/commit），重试
-                std::this_thread::sleep_for(std::chrono::microseconds(RETRY_SLEEP_US));
-                continue;
-            }
-            
-            // Wait-die: 老事务（小txn_id）等待，年轻事务（大txn_id）死
-            if (txn_id < holder_id) {
-                // 当前事务更老，等待持有者完成
-                if (retry < MAX_RETRIES) {
-                    std::this_thread::sleep_for(std::chrono::microseconds(RETRY_SLEEP_US));
-                    continue;
-                }
-            }
-            
-            // 当前事务更年轻，或等待超时 → abort
-            return false;
-        }
-        return false;
-    }
-
-    // 获取与当前事务在指定 rid 上冲突的持有者事务 ID
-    txn_id_t get_conflict_holder(const std::string& tab_name, const Rid& rid, txn_id_t txn_id) {
-        std::lock_guard<std::mutex> lock(version_latch_);
-        auto it = version_store_.find(tab_name);
-        if (it == version_store_.end()) return INVALID_TXN_ID;
-        auto rid_it = it->second.find(rid);
-        if (rid_it == it->second.end()) return INVALID_TXN_ID;
-        auto& versions = rid_it->second;
-        
-        for (int i = (int)versions.size() - 1; i >= 0; i--) {
-            auto& ver = versions[i];
-            if (ver.deleted_by != INVALID_TXN_ID && ver.deleted_by != txn_id) {
-                std::lock_guard<std::mutex> al(latch_);
-                if (active_txns_.count(ver.deleted_by)) return ver.deleted_by;
-            }
-            if (ver.created_by != INVALID_TXN_ID && ver.created_by != txn_id) {
-                if (ver.create_ts == INVALID_TS) {
-                    std::lock_guard<std::mutex> al(latch_);
-                    if (active_txns_.count(ver.created_by)) return ver.created_by;
-                }
-            }
-            break;  // 只检查最新版本
-        }
-        return INVALID_TXN_ID;
-    }
-
-    // mark_delete 的实际逻辑
-    bool mark_delete_internal(const std::string& tab_name, const Rid& rid,
-                    txn_id_t txn_id, timestamp_t start_ts,
-                    const std::set<txn_id_t>& active_at_begin,
-                    const RmRecord* old_data) {
         std::lock_guard<std::mutex> lock(version_latch_);
         auto& versions = version_store_[tab_name][rid];
 
-        // 实时检查活跃性（在持有 version_latch_ 时获取，避免 TOCTOU 竞争）
-        // 同时检查事务状态：如果事务已被标记为 ABORTED（尚未完成清理），也不算冲突
+        // 实时检查活跃性
         auto is_active_realtime = [&](txn_id_t tid) -> bool {
             std::lock_guard<std::mutex> al(latch_);
-            if (active_txns_.count(tid) == 0) return false;
-            // 事务仍在活跃集合中，但可能已经被标记为 ABORTED（正在清理中）
-            // 通过 txn_map 检查其状态
-            return true;
+            return active_txns_.count(tid) > 0;
         };
 
         if (versions.empty()) {
-            // 版本链为空（纯物理数据或已被 GC 清理），需要检测写写冲突。
-            // 如果版本链曾经存在但被清理，说明有其他事务修改过此记录并提交。
-            // 此时需要借助物理文件中的记录做占位快照。
-            // 注意：版本链为空意味着此前对该 rid 的所有提交都在当前所有事务的 start_ts 之前，
-            // 因此不会有写写冲突（GC 条件保证了这一点）。直接创建占位即可。
+            // 版本链为空（纯物理数据），创建占位快照
             if (old_data != nullptr) {
                 RecordVersion placeholder(*old_data, INVALID_TXN_ID);
                 placeholder.create_ts = 0;  // 表示在所有事务之前已存在
@@ -250,9 +177,7 @@ public:
         for (int i = (int)versions.size() - 1; i >= 0; i--) {
             auto& ver = versions[i];
 
-            // 跳过已被其他事务提交删除的版本，但需要检测冲突：
-            // 如果该版本被在本事务 start_ts 之后才提交的删除覆盖，说明
-            // 记录在本事务快照之后被删除 → 写写冲突
+            // 跳过已被其他事务提交删除的版本，但需要检测冲突
             if (ver.deleted_by != INVALID_TXN_ID && ver.deleted_by != txn_id) {
                 if (is_active_realtime(ver.deleted_by)) {
                     return false;  // 其他活跃事务正在删除 → 写写冲突
@@ -282,7 +207,6 @@ public:
             }
 
             // 已提交版本：检查是否在本事务开始之后提交
-            // create_ts > start_ts 表示在本事务开始之后提交 → 冲突
             if (ver.create_ts != INVALID_TS && ver.create_ts != 0 && ver.create_ts > start_ts) {
                 return false;  // 在本事务开始之后提交 → 冲突
             }
@@ -302,9 +226,7 @@ public:
             return true;
         }
 
-        // 版本链中没有可标记的版本（全部已被提交删除且对本事务可见），
-        // 说明该记录已经不存在于本事务快照中，实际上不应该被 UPDATE/DELETE
-        // 这种情况返回 true（不冲突），由调用方（执行器）通过 get_visible_version 先过滤
+        // 版本链中没有可标记的版本
         return true;
     }
 
