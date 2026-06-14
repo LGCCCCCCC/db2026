@@ -68,9 +68,9 @@ public:
 
     // ========== 时间戳管理 ==========
 
-    // 获取当前时间戳（用于事务 begin 时的快照，递增分配保证唯一）
+    // 获取当前时间戳（用于事务 begin 时的快照，不递增）
     timestamp_t get_current_ts() {
-        return next_ts_.fetch_add(1);
+        return next_ts_.load();
     }
 
     // 分配新的提交时间戳（用于 commit，递增）

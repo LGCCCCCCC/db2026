@@ -36,12 +36,10 @@ Transaction * TransactionManager::begin(Transaction* txn, LogManager* log_manage
     }
     
     // MVCC: 设置事务开始时间戳和活跃事务快照
-    // 先获取唯一的开始时间戳，再将自己加入活跃集合，最后取快照
-    // 这样保证：(1) start_ts 唯一 (2) 快照中包含所有已开始但未提交的事务
-    timestamp_t start_ts = mvcc_manager_.get_current_ts();
-    txn->set_start_ts(start_ts);
-    mvcc_manager_.add_active_txn_with_ts(txn->get_transaction_id(), start_ts);
+    // 注意：必须无条件执行，因为事务的隔离级别在 begin() 之后才由调用方设置
+    txn->set_start_ts(mvcc_manager_.get_current_ts());
     txn->set_active_at_begin(mvcc_manager_.get_active_txns_snapshot());
+    mvcc_manager_.add_active_txn_with_ts(txn->get_transaction_id(), txn->get_start_ts());
     
     // SSI: 注册事务开始时间戳，用于 on_write 中判断 rw 依赖的可见性
     ssi_manager_.register_txn_start(txn->get_transaction_id(), txn->get_start_ts());
@@ -78,9 +76,10 @@ void TransactionManager::commit(Transaction* txn, LogManager* log_manager) {
     
     // MVCC: 分配提交时间戳并提交所有版本
     timestamp_t commit_ts = mvcc_manager_.alloc_commit_ts();
-    // 先移除活跃事务记录，再 commit_versions（使得 commit_versions 中判断无并发时准确）
-    mvcc_manager_.remove_active_txn(txn->get_transaction_id());
+    // 先 commit_versions 设置时间戳（保证版本链中的时间戳在移除活跃记录前已就绪）
     mvcc_manager_.commit_versions(txn->get_transaction_id(), commit_ts);
+    // 再移除活跃事务记录
+    mvcc_manager_.remove_active_txn(txn->get_transaction_id());
 
     // MVCC GC: 每隔一定数量的提交才触发一次
     {
