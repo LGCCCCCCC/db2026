@@ -84,7 +84,7 @@ void TransactionManager::commit(Transaction* txn, LogManager* log_manager) {
     {
         static std::atomic<int> gc_commit_counter{0};
         int cnt = ++gc_commit_counter;
-        if (cnt % 100 == 0) {
+        if (cnt % 5000 == 0) {
             timestamp_t min_ts = mvcc_manager_.get_min_active_start_ts();
             if (min_ts == INVALID_TS) {
                 mvcc_manager_.gc_versions(commit_ts + 1);

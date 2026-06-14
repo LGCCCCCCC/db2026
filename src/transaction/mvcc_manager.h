@@ -14,7 +14,7 @@
  *     OR V.delete_ts != INVALID_TS AND V.delete_ts <= S AND V.deleted_by 不在 A 中
  *
  * 时间戳规则：
- *   - begin 时：start_ts = get_current_ts()（递增分配，确保唯一）
+ *   - begin 时：start_ts = get_current_ts()（不递增，仅读取当前值）
  *   - commit 时：commit_ts = alloc_commit_ts()（递增分配）
  *   因此 "commit_ts <= start_ts" 表示"在本事务开始之前已提交"（可见）
  */
@@ -68,10 +68,9 @@ public:
 
     // ========== 时间戳管理 ==========
 
-    // 获取当前时间戳（用于事务 begin 时的快照，递增）
-    // 每个事务获得唯一的 start_ts，确保在其之后提交的事务的 commit_ts > start_ts
+    // 获取当前时间戳（用于事务 begin 时的快照，不递增）
     timestamp_t get_current_ts() {
-        return next_ts_.fetch_add(1);
+        return next_ts_.load();
     }
 
     // 分配新的提交时间戳（用于 commit，递增）
@@ -145,7 +144,8 @@ public:
 
     // DELETE / UPDATE 前：标记旧版本被当前事务删除
     // old_data 用于在版本链为空时保存旧数据快照
-    // 返回 false = 写写冲突
+    // 返回 false = 写写冲突（调用方需要 abort 当前事务）
+    // 当返回 false 时，已将当前事务从活跃集合移除，以便其他线程不再视其为冲突方
     bool mark_delete(const std::string& tab_name, const Rid& rid,
                     txn_id_t txn_id, timestamp_t start_ts,
                     const std::set<txn_id_t>& active_at_begin,
@@ -180,41 +180,82 @@ public:
             // 跳过已被其他事务提交删除的版本，但需要检测冲突
             if (ver.deleted_by != INVALID_TXN_ID && ver.deleted_by != txn_id) {
                 if (is_active_realtime(ver.deleted_by)) {
-                    return false;  // 其他活跃事务正在删除 → 写写冲突
+                    // 其他活跃事务正在删除 → 写写冲突
+                    // 先将自己从活跃集合移除，让其他线程不再阻塞于本事务
+                    {
+                        std::lock_guard<std::mutex> al(latch_);
+                        active_txns_.erase(txn_id);
+                    }
+                    return false;
                 }
-                // 其他事务已提交删除：检查删除是否在本事务开始之后发生
-                if (ver.delete_ts != INVALID_TS && ver.delete_ts > start_ts) {
-                    return false;  // 在本事务开始之后提交的删除 → 冲突
+                // 删除者已不活跃：检查是否真的提交了
+                if (ver.delete_ts == INVALID_TS) {
+                    // 删除者已 abort（未提交的删除，但删除者已不活跃），
+                    // 该删除标记等价于不存在，忽略 deleted_by，按正常版本处理
+                    // 不 continue，落到下面的逻辑
+                } else {
+                    // 其他事务已提交删除：检查删除是否在本事务开始之后发生
+                    if (ver.delete_ts > start_ts) {
+                        {
+                            std::lock_guard<std::mutex> al(latch_);
+                            active_txns_.erase(txn_id);
+                        }
+                        return false;
+                    }
+                    // 检查该删除事务是否在本事务开始时还活跃（后来提交了）
+                    if (active_at_begin.count(ver.deleted_by)) {
+                        {
+                            std::lock_guard<std::mutex> al(latch_);
+                            active_txns_.erase(txn_id);
+                        }
+                        return false;
+                    }
+                    continue;  // 已提交且在本事务快照之前的删除，跳过
                 }
-                // 检查该删除事务是否在本事务开始时还活跃（后来提交了）
-                if (active_at_begin.count(ver.deleted_by)) {
-                    return false;  // 本事务开始时该删除事务还活跃，后来才提交 → 冲突
-                }
-                continue;  // 已提交且在本事务快照之前的删除，跳过
             }
 
             // 自己创建的版本
             if (ver.created_by == txn_id) {
                 ver.deleted_by = txn_id;
-                // 反向索引已在 create_version 时建立，无需重复添加
                 deleted_rids_[tab_name].insert(rid);
                 return true;
             }
 
             // 其他事务创建的版本：检查活跃性（实时）
             if (ver.created_by != INVALID_TXN_ID && is_active_realtime(ver.created_by)) {
-                return false;  // 另一个活跃事务未提交的写入 → 写写冲突
+                // 另一个活跃事务未提交的写入 → 写写冲突
+                {
+                    std::lock_guard<std::mutex> al(latch_);
+                    active_txns_.erase(txn_id);
+                }
+                return false;
+            }
+
+            // 如果版本未提交（create_ts==INVALID）且创建者已不活跃，说明创建者已 abort
+            // 该版本等价于不存在，跳过继续检查旧版本
+            if (ver.create_ts == INVALID_TS && ver.created_by != INVALID_TXN_ID &&
+                !is_active_realtime(ver.created_by)) {
+                continue;  // 已 abort 的事务的未提交版本，跳过
             }
 
             // 已提交版本：检查是否在本事务开始之后提交
             if (ver.create_ts != INVALID_TS && ver.create_ts != 0 && ver.create_ts > start_ts) {
-                return false;  // 在本事务开始之后提交 → 冲突
+                {
+                    std::lock_guard<std::mutex> al(latch_);
+                    active_txns_.erase(txn_id);
+                }
+                return false;
             }
 
-            // active_at_begin：开始时活跃、之后提交
+            // active_at_begin：开始时活跃、之后提交（create_ts 必须有效才是真的提交）
             if (ver.created_by != INVALID_TXN_ID &&
+                ver.create_ts != INVALID_TS &&
                 active_at_begin.count(ver.created_by) &&
                 !is_active_realtime(ver.created_by)) {
+                {
+                    std::lock_guard<std::mutex> al(latch_);
+                    active_txns_.erase(txn_id);
+                }
                 return false;
             }
 
@@ -301,10 +342,28 @@ public:
                     }
                 }
 
-                // 版本链清理：为了保证写写冲突检测和 SSI 不可见写入者检测的正确性，
-                // 不再在 commit 时立即 GC。改为只在安全水位以下时才在 gc_versions 中清理。
-                // 这避免了后续事务因版本链被提前清空而遗漏冲突检测。
-                (void)no_concurrent_txns;  // 不再使用此变量做 GC 判断
+                // 无并发事务时立即清理版本链，防止 version_store_ 无限增长
+                if (no_concurrent_txns) {
+                    auto& versions = rid_it->second;
+                    if (!versions.empty()) {
+                        const auto& latest = versions.back();
+                        if (latest.delete_ts != INVALID_TS) {
+                            // 最新版本已提交删除，整条从 map 移除
+                            tab_it->second.erase(rid_it);
+                            // 同步清理删除索引
+                            auto di = deleted_rids_.find(tab_name);
+                            if (di != deleted_rids_.end()) {
+                                di->second.erase(rid);
+                                if (di->second.empty()) deleted_rids_.erase(di);
+                            }
+                        } else if (versions.size() > 1) {
+                            // 只保留最新版本
+                            RecordVersion latest_copy = versions.back();
+                            versions.clear();
+                            versions.push_back(std::move(latest_copy));
+                        }
+                    }
+                }
             }
             txn_versions_.erase(txn_it);  // 清理反向索引
         } else {
