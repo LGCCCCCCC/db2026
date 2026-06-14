@@ -146,6 +146,16 @@ int push_conds(Condition *cond, std::shared_ptr<Plan> plan)
             return 0;
         }
     }
+    else if(auto x = std::dynamic_pointer_cast<FilterPlan>(plan))
+    {
+        // 穿透 FilterPlan 到底层的 ScanPlan
+        return push_conds(cond, x->subplan_);
+    }
+    else if(auto x = std::dynamic_pointer_cast<ProjectionPlan>(plan))
+    {
+        // 穿透 ProjectionPlan 到底层
+        return push_conds(cond, x->subplan_);
+    }
     else if(auto x = std::dynamic_pointer_cast<JoinPlan>(plan))
     {
         int left_res = push_conds(cond, x->left_);
@@ -162,15 +172,7 @@ int push_conds(Condition *cond, std::shared_ptr<Plan> plan)
         if(left_res == 0 || right_res == 0) {
             return left_res + right_res;
         }
-        // 左子节点匹配到条件的右边
-        if(left_res == 2) {
-            // 需要将左右两边的条件变换位置
-            std::map<CompOp, CompOp> swap_op = {
-                {OP_EQ, OP_EQ}, {OP_NE, OP_NE}, {OP_LT, OP_GT}, {OP_GT, OP_LT}, {OP_LE, OP_GE}, {OP_GE, OP_LE},
-            };
-            std::swap(cond->lhs_col, cond->rhs_col);
-            cond->op = swap_op.at(cond->op);
-        }
+        // 不交换条件方向，保持与原始 SQL 一致
         x->conds_.emplace_back(std::move(*cond));
         return 3;
     }
@@ -357,16 +359,10 @@ std::shared_ptr<Plan> Planner::make_one_rel(std::shared_ptr<Query> query)
             bool need_swap = (lhs_idx >= 0 && rhs_idx >= 0 && lhs_idx > rhs_idx);
             
             if (need_swap) {
-                // 条件 lhs 的表在 FROM 中靠后，需要 swap
+                // 条件 lhs 的表在 FROM 中靠后，交换左右子树顺序
+                // 但不交换条件方向，保持与原始 SQL 一致
                 left = pop_scan(scantbl, rhs_tab, joined_tables, table_scan_executors);
                 right = pop_scan(scantbl, lhs_tab, joined_tables, table_scan_executors);
-                // 同时交换条件的方向，保证 lhs 仍是左表的列
-                std::map<CompOp, CompOp> swap_op = {
-                    {OP_EQ, OP_EQ}, {OP_NE, OP_NE}, {OP_LT, OP_GT}, {OP_GT, OP_LT},
-                    {OP_LE, OP_GE}, {OP_GE, OP_LE},
-                };
-                std::swap(it->lhs_col, it->rhs_col);
-                it->op = swap_op.at(it->op);
             } else {
                 left = pop_scan(scantbl, lhs_tab, joined_tables, table_scan_executors);
                 right = pop_scan(scantbl, rhs_tab, joined_tables, table_scan_executors);
