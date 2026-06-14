@@ -305,8 +305,28 @@ public:
                     }
                 }
 
-                // 版本链清理暂时禁用以排查问题
-                // if (no_concurrent_txns) { ... }
+                // 无并发事务时立即清理版本链，防止 version_store_ 无限增长
+                if (no_concurrent_txns) {
+                    auto& versions = rid_it->second;
+                    if (!versions.empty()) {
+                        const auto& latest = versions.back();
+                        if (latest.delete_ts != INVALID_TS) {
+                            // 最新版本已提交删除，整条从 map 移除
+                            tab_it->second.erase(rid_it);
+                            // 同步清理删除索引
+                            auto di = deleted_rids_.find(tab_name);
+                            if (di != deleted_rids_.end()) {
+                                di->second.erase(rid);
+                                if (di->second.empty()) deleted_rids_.erase(di);
+                            }
+                        } else if (versions.size() > 1) {
+                            // 只保留最新版本
+                            RecordVersion latest_copy = versions.back();
+                            versions.clear();
+                            versions.push_back(std::move(latest_copy));
+                        }
+                    }
+                }
             }
             txn_versions_.erase(txn_it);  // 清理反向索引
         } else {
