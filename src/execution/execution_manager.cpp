@@ -64,13 +64,6 @@ void QlManager::run_mutli_query(std::shared_ptr<Plan> plan, Context *context){
             case T_DropTable:
             {
                 sm_manager_->drop_table(x->tab_name_, context);
-                // 清理 MVCC 版本链和 SSI 记录，避免旧数据干扰同名新表
-                if (context->mvcc_mgr_ != nullptr) {
-                    context->mvcc_mgr_->clear_table_versions(x->tab_name_);
-                }
-                if (context->ssi_mgr_ != nullptr) {
-                    context->ssi_mgr_->clear_table(x->tab_name_);
-                }
                 break;
             }
             case T_CreateIndex:
