@@ -119,9 +119,17 @@ class SeqScanExecutor : public AbstractExecutor {
         mvcc_current_rec_ = nullptr;
     }
 
-    // 构建补充记录集合（仅 MVCC 级别）— 诊断：暂时禁用
+    // 构建补充记录集合（仅 MVCC 级别）
     void build_extra_records() {
         extra_recs_.clear();
+        if (context_ == nullptr || context_->mvcc_mgr_ == nullptr || context_->txn_ == nullptr) return;
+        if (!is_mvcc_level(context_->txn_->get_isolation_level())) return;
+        extra_recs_ = context_->mvcc_mgr_->get_visible_absent_records(
+            tab_name_,
+            context_->txn_->get_transaction_id(),
+            context_->txn_->get_start_ts(),
+            context_->txn_->get_active_at_begin(),
+            [this](const Rid& r) { return fh_->is_record(r); });
     }
 
    public:
@@ -211,8 +219,34 @@ class SeqScanExecutor : public AbstractExecutor {
     // MVCC: 获取当前 rid 对应的可见版本记录
     // 返回 nullptr 表示不可见
     std::unique_ptr<RmRecord> get_mvcc_record(const Rid& rid) {
-        // 诊断：SI/SER 模式也直接从物理文件读
-        try { return fh_->get_record(rid, context_); } catch (...) { return nullptr; }
+        if (context_ == nullptr || context_->mvcc_mgr_ == nullptr || context_->txn_ == nullptr) {
+            // 没有 MVCC 上下文，直接从物理文件读
+            try { return fh_->get_record(rid, context_); } catch (...) { return nullptr; }
+        }
+
+        // 非 MVCC 隔离级别（如未显式设置）直接读物理文件最新数据
+        if (!is_mvcc_level(context_->txn_->get_isolation_level())) {
+            try { return fh_->get_record(rid, context_); } catch (...) { return nullptr; }
+        }
+
+        std::unique_ptr<RmRecord> ver_record;
+        int result = context_->mvcc_mgr_->get_visible_version(
+            tab_name_, rid,
+            context_->txn_->get_transaction_id(),
+            context_->txn_->get_start_ts(),
+            context_->txn_->get_active_at_begin(),
+            ver_record);
+
+        if (result == 0) {
+            // 无版本链信息，从物理文件读（该记录可能是旧数据或已被回滚）
+            try { return fh_->get_record(rid, context_); } catch (...) { return nullptr; }
+        } else if (result == 1 && ver_record != nullptr) {
+            // 有可见版本，返回版本数据
+            return ver_record;
+        } else {
+            // 不可见
+            return nullptr;
+        }
     }
     
     // MVCC 可见性检查（保留兼容）
