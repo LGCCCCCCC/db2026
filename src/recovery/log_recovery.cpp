@@ -36,49 +36,25 @@ static bool is_record_safe(BufferPoolManager* bpm, RmFileHandle* fh, const Rid& 
 
 // ============================================================
 // 辅助函数：向索引插入 key（恢复期间无事务，幂等安全）
+// 注意：恢复后会重建所有索引，此函数保留但不再在 redo/undo 中调用
 // ============================================================
 static void insert_into_indexes(SmManager* sm_manager,
                                 const std::string& tab_name,
                                 const Rid& rid,
                                 const char* rec_data) {
-    if (!sm_manager->db_.is_table(tab_name)) return;
-    TabMeta& tab = sm_manager->db_.get_table(tab_name);
-    for (auto& index : tab.indexes) {
-        std::string ix_name = sm_manager->get_ix_manager()->get_index_name(tab_name, index.cols);
-        auto ih_it = sm_manager->ihs_.find(ix_name);
-        if (ih_it == sm_manager->ihs_.end()) continue;
-        char* key = new char[index.col_tot_len];
-        int key_off = 0;
-        for (int i = 0; i < index.col_num; ++i) {
-            memcpy(key + key_off, rec_data + index.cols[i].offset, index.cols[i].len);
-            key_off += index.cols[i].len;
-        }
-        ih_it->second->insert_entry(key, rid, nullptr);  // 重复 key 时返回 IX_NO_PAGE 不抛异常
-        delete[] key;
-    }
+    (void)sm_manager; (void)tab_name; (void)rid; (void)rec_data;
+    // 恢复后会重建所有索引，此处无需操作
 }
 
 // ============================================================
 // 辅助函数：从索引删除 key（幂等安全，key 不存在返回 false）
+// 注意：恢复后会重建所有索引，此函数保留但不再在 redo/undo 中调用
 // ============================================================
 static void delete_from_indexes(SmManager* sm_manager,
                                 const std::string& tab_name,
                                 const char* rec_data) {
-    if (!sm_manager->db_.is_table(tab_name)) return;
-    TabMeta& tab = sm_manager->db_.get_table(tab_name);
-    for (auto& index : tab.indexes) {
-        std::string ix_name = sm_manager->get_ix_manager()->get_index_name(tab_name, index.cols);
-        auto ih_it = sm_manager->ihs_.find(ix_name);
-        if (ih_it == sm_manager->ihs_.end()) continue;
-        char* key = new char[index.col_tot_len];
-        int key_off = 0;
-        for (int i = 0; i < index.col_num; ++i) {
-            memcpy(key + key_off, rec_data + index.cols[i].offset, index.cols[i].len);
-            key_off += index.cols[i].len;
-        }
-        ih_it->second->delete_entry(key, nullptr);  // key 不存在时返回 false 不抛异常
-        delete[] key;
-    }
+    (void)sm_manager; (void)tab_name; (void)rec_data;
+    // 恢复后会重建所有索引，此处无需操作
 }
 
 // ============================================================

@@ -35,16 +35,17 @@ Transaction * TransactionManager::begin(Transaction* txn, LogManager* log_manage
         txn_map[txn->get_transaction_id()] = txn;
     }
     
-    // MVCC: 设置事务开始时间戳和活跃事务快照
-    // begin 时用 get_current_ts() 读取当前值（不递增），
-    // commit 时用 alloc_commit_ts() 分配独立的提交时间戳。
-    // 可见性条件：commit_ts <= start_ts 表示在本事务快照之前已提交。
-    txn->set_start_ts(mvcc_manager_.get_current_ts());
-    txn->set_active_at_begin(mvcc_manager_.get_active_txns_snapshot());
-    mvcc_manager_.add_active_txn_with_ts(txn->get_transaction_id(), txn->get_start_ts());
+    // MVCC: 设置事务开始时间戳和活跃事务快照（仅 SI/SER 级别需要）
+    if (is_mvcc_level(txn->get_isolation_level())) {
+        txn->set_start_ts(mvcc_manager_.get_current_ts());
+        txn->set_active_at_begin(mvcc_manager_.get_active_txns_snapshot());
+        mvcc_manager_.add_active_txn_with_ts(txn->get_transaction_id(), txn->get_start_ts());
+    }
     
-    // SSI: 注册事务开始时间戳，用于 on_write 中判断 rw 依赖的可见性
-    ssi_manager_.register_txn_start(txn->get_transaction_id(), txn->get_start_ts());
+    // SSI: 注册事务开始时间戳（仅 SER 级别需要）
+    if (is_ssi_level(txn->get_isolation_level())) {
+        ssi_manager_.register_txn_start(txn->get_transaction_id(), txn->get_start_ts());
+    }
     
     // WAL: 写BEGIN日志
     if (log_manager != nullptr) {
@@ -67,7 +68,7 @@ void TransactionManager::commit(Transaction* txn, LogManager* log_manager) {
         return;
     }
     
-    // WAL: 写COMMIT日志并刷盘（保证持久性，每次 commit 都必须刷盘）
+    // WAL: 写COMMIT日志并刷盘（保证持久性）
     if (log_manager != nullptr) {
         CommitLogRecord log_rec(txn->get_transaction_id());
         log_rec.prev_lsn_ = txn->get_prev_lsn();
@@ -76,29 +77,32 @@ void TransactionManager::commit(Transaction* txn, LogManager* log_manager) {
         log_manager->flush_log_to_disk();
     }
     
-    // MVCC: 分配提交时间戳并提交所有版本
-    timestamp_t commit_ts = mvcc_manager_.alloc_commit_ts();
-    // 先移除活跃事务记录，再 commit_versions（使得 commit_versions 中判断无并发时准确）
-    mvcc_manager_.remove_active_txn(txn->get_transaction_id());
-    mvcc_manager_.commit_versions(txn->get_transaction_id(), commit_ts);
+    // MVCC: 分配提交时间戳并提交所有版本（仅 SI/SER 级别需要）
+    timestamp_t commit_ts = 0;
+    if (is_mvcc_level(txn->get_isolation_level())) {
+        commit_ts = mvcc_manager_.alloc_commit_ts();
+        mvcc_manager_.remove_active_txn(txn->get_transaction_id());
+        mvcc_manager_.commit_versions(txn->get_transaction_id(), commit_ts);
 
-    // MVCC GC: 每隔一定数量的提交才触发一次，避免每次 commit 都做 O(N) 遍历
-    {
-        static std::atomic<int> gc_commit_counter{0};
-        int cnt = ++gc_commit_counter;
-        // 每 5000 次 commit 触发一次 GC
-        if (cnt % 5000 == 0) {
-            timestamp_t min_ts = mvcc_manager_.get_min_active_start_ts();
-            if (min_ts == INVALID_TS) {
-                mvcc_manager_.gc_versions(commit_ts + 1);
-            } else {
-                mvcc_manager_.gc_versions(min_ts);
+        // MVCC GC: 每隔一定数量的提交才触发一次
+        {
+            static std::atomic<int> gc_commit_counter{0};
+            int cnt = ++gc_commit_counter;
+            if (cnt % 5000 == 0) {
+                timestamp_t min_ts = mvcc_manager_.get_min_active_start_ts();
+                if (min_ts == INVALID_TS) {
+                    mvcc_manager_.gc_versions(commit_ts + 1);
+                } else {
+                    mvcc_manager_.gc_versions(min_ts);
+                }
             }
         }
     }
     
-    // SSI: 标记事务已提交（传入提交时间戳供危险结构检测）
-    ssi_manager_.commit_txn(txn->get_transaction_id(), commit_ts);
+    // SSI: 标记事务已提交（仅 SER 级别需要）
+    if (is_ssi_level(txn->get_isolation_level())) {
+        ssi_manager_.commit_txn(txn->get_transaction_id(), commit_ts);
+    }
     
     // 释放所有锁
     auto lock_set = txn->get_lock_set();
@@ -257,12 +261,16 @@ void TransactionManager::abort(Transaction * txn, LogManager *log_manager) {
         log_manager->flush_log_to_disk();
     }
     
-    // 5. MVCC: 撤销所有版本修改
-    mvcc_manager_.abort_versions(txn->get_transaction_id());
-    mvcc_manager_.remove_active_txn(txn->get_transaction_id());
+    // 5. MVCC: 撤销所有版本修改（仅 SI/SER 级别）
+    if (is_mvcc_level(txn->get_isolation_level())) {
+        mvcc_manager_.abort_versions(txn->get_transaction_id());
+        mvcc_manager_.remove_active_txn(txn->get_transaction_id());
+    }
     
-    // 6. SSI: 清理事务的读写集和依赖关系
-    ssi_manager_.cleanup_txn(txn->get_transaction_id());
+    // 6. SSI: 清理事务的读写集和依赖关系（仅 SER 级别）
+    if (is_ssi_level(txn->get_isolation_level())) {
+        ssi_manager_.cleanup_txn(txn->get_transaction_id());
+    }
     
     // 7. 更新事务状态
     txn->set_state(TransactionState::ABORTED);

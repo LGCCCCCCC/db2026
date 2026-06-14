@@ -28,7 +28,6 @@ lsn_t LogManager::add_log_to_buffer(LogRecord* log_record) {
         disk_manager_->write_log(log_buffer_.buffer_, log_buffer_.offset_);
         persist_lsn_ = global_lsn_ - 1;  // 更新持久化 LSN
         log_buffer_.offset_ = 0;
-        memset(log_buffer_.buffer_, 0, sizeof(log_buffer_.buffer_));
     }
     
     // 序列化日志到缓冲区
@@ -48,6 +47,5 @@ void LogManager::flush_log_to_disk() {
         disk_manager_->write_log(log_buffer_.buffer_, log_buffer_.offset_);
         persist_lsn_ = global_lsn_ - 1;
         log_buffer_.offset_ = 0;
-        memset(log_buffer_.buffer_, 0, sizeof(log_buffer_.buffer_));
     }
 }

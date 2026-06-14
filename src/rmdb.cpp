@@ -23,6 +23,7 @@ See the Mulan PSL v2 for more details. */
 #include "optimizer/planner.h"
 #include "portal.h"
 #include "analyze/analyze.h"
+#include "record/rm_scan.h"
 
 #define SOCK_PORT 8765
 #define MAX_CONN_LIMIT 8
@@ -96,7 +97,9 @@ void *client_handler(void *sock_fd) {
     // 记录客户端当前正在执行的事务ID
     txn_id_t txn_id = INVALID_TXN_ID;
     // 当前会话的隔离级别（跨语句持久化）
-    IsolationLevel session_isolation_level = IsolationLevel::SERIALIZABLE;
+    // 默认使用 REPEATABLE_READ（2PL），避免 MVCC/SSI 在大数据量时的内存开销
+    // 如果需要 SSI，可通过 SET TRANSACTION ISOLATION LEVEL SERIALIZABLE 显式设置
+    IsolationLevel session_isolation_level = IsolationLevel::REPEATABLE_READ;
 
     std::string output = "establish client connection, sockfd: " + std::to_string(fd) + "\n";
     std::cout << output;
@@ -372,6 +375,46 @@ int main(int argc, char **argv) {
         recovery->analyze();
         recovery->redo();
         recovery->undo();
+
+        // 恢复完成后重建所有索引（crash 后B+树可能不一致）
+        {
+            std::cerr << "[Recovery] Rebuilding all indexes..." << std::endl;
+            // 通过 fhs_（public）获取所有表名，再通过 get_table 获取索引元数据
+            for (auto& [tab_name, fh] : sm_manager->fhs_) {
+                if (!sm_manager->db_.is_table(tab_name)) continue;
+                TabMeta& tab_meta = sm_manager->db_.get_table(tab_name);
+                for (auto& index : tab_meta.indexes) {
+                    std::string ix_name = ix_manager->get_index_name(tab_name, index.cols);
+                    // 关闭旧索引句柄
+                    if (sm_manager->ihs_.count(ix_name)) {
+                        ix_manager->close_index(sm_manager->ihs_[ix_name].get());
+                        sm_manager->ihs_.erase(ix_name);
+                    }
+                    // 删除旧索引文件
+                    if (disk_manager->is_file(ix_name)) {
+                        disk_manager->destroy_file(ix_name);
+                    }
+                    // 重新创建索引文件
+                    ix_manager->create_index(tab_name, index.cols);
+                    auto ih = ix_manager->open_index(tab_name, index.cols);
+                    // 扫描表重建索引
+                    char* key = new char[index.col_tot_len];
+                    for (auto scan = std::make_unique<RmScan>(fh.get()); !scan->is_end(); scan->next()) {
+                        auto rid = scan->rid();
+                        auto rec = fh->get_record(rid, nullptr);
+                        int offset = 0;
+                        for (int i = 0; i < index.col_num; ++i) {
+                            memcpy(key + offset, rec->data + index.cols[i].offset, index.cols[i].len);
+                            offset += index.cols[i].len;
+                        }
+                        ih->insert_entry(key, rid, nullptr);
+                    }
+                    delete[] key;
+                    sm_manager->ihs_[ix_name] = std::move(ih);
+                }
+            }
+            std::cerr << "[Recovery] Index rebuild complete." << std::endl;
+        }
         
         // 开启服务端，开始接受客户端连接
         start_server();

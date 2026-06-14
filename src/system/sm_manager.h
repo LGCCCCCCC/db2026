@@ -56,11 +56,20 @@ class SmManager {
     
     // 刷所有脏页到磁盘（用于静态检查点）
     void flush_all_pages() {
+        // 刷新所有表数据文件
         for (auto& [tab_name, fh] : fhs_) {
+            (void)tab_name;
             int fd = fh->GetFd();
             fh->flush_file_hdr();
             buffer_pool_manager_->flush_all_pages(fd);
         }
+        // 刷新所有索引文件
+        for (auto& [ix_name, ih] : ihs_) {
+            (void)ix_name;
+            buffer_pool_manager_->flush_all_pages(ih->GetFd());
+        }
+        // 刷新元数据
+        flush_meta();
     }  
 
     bool is_dir(const std::string& db_name);

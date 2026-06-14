@@ -29,7 +29,7 @@ public:
         : lock_mgr_(lock_mgr), log_mgr_(log_mgr), txn_(txn),
           data_send_(data_send), offset_(offset), mvcc_mgr_(nullptr), ssi_mgr_(nullptr) {
             ellipsis_ = false;
-            session_isolation_level_ = IsolationLevel::SERIALIZABLE;  // 默认隔离级别
+            session_isolation_level_ = IsolationLevel::REPEATABLE_READ;  // 默认隔离级别
           }
 
     // TransactionManager *txn_mgr_;
