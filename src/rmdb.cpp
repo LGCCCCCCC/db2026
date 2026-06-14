@@ -175,9 +175,12 @@ void *client_handler(void *sock_fd) {
                     data_send[str.length()] = '\0';
                     offset = str.length();
 
-                    // 回滚事务，并立即清理事务对象
+                    // 立即标记为 pending abort，让并发事务不再与之冲突
                     Transaction* aborted_txn = context->txn_;
                     txn_id_t aborted_id = aborted_txn->get_transaction_id();
+                    txn_manager->get_mvcc_manager()->mark_pending_abort(aborted_id);
+
+                    // 回滚事务，并立即清理事务对象
                     txn_manager->abort(aborted_txn, log_manager.get());
                     // 清理已 abort 的事务对象（abort 返回后不再访问 aborted_txn）
                     txn_manager->cleanup_txn(aborted_id);
