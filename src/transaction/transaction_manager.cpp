@@ -76,10 +76,9 @@ void TransactionManager::commit(Transaction* txn, LogManager* log_manager) {
     
     // MVCC: 分配提交时间戳并提交所有版本
     timestamp_t commit_ts = mvcc_manager_.alloc_commit_ts();
-    // 先 commit_versions 设置时间戳（保证版本链中的时间戳在移除活跃记录前已就绪）
-    mvcc_manager_.commit_versions(txn->get_transaction_id(), commit_ts);
-    // 再移除活跃事务记录
+    // 先移除活跃事务记录，再 commit_versions（使得 commit_versions 中判断无并发时准确）
     mvcc_manager_.remove_active_txn(txn->get_transaction_id());
+    mvcc_manager_.commit_versions(txn->get_transaction_id(), commit_ts);
 
     // MVCC GC: 每隔一定数量的提交才触发一次
     {
