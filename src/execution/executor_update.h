@@ -41,12 +41,6 @@ class UpdateExecutor : public AbstractExecutor {
         context_ = context;
     }
     std::unique_ptr<RmRecord> Next() override {
-        // 诊断：如果是 MVCC 级别，所有 UPDATE 直接 abort
-        if (context_ != nullptr && context_->txn_ != nullptr &&
-            is_mvcc_level(context_->txn_->get_isolation_level())) {
-            throw TransactionAbortException(context_->txn_->get_transaction_id(),
-                                            AbortReason::DEADLOCK_PREVENTION);
-        }
         for (auto &rid : rids_) {
             // MVCC 可见性检查：先确认该记录对当前事务可见
             // 对于 MVCC 级别，通过版本链获取可见的旧记录
