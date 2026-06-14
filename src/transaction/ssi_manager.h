@@ -47,6 +47,36 @@ public:
 
     // ========== 读集合管理 ==========
 
+    /** 清除指定表的所有 SSI 记录（用于 DROP TABLE） */
+    void clear_table(const std::string& tab_name) {
+        std::lock_guard<std::mutex> lock(latch_);
+        // 清理 read_sets_ 和 record_readers_ 中涉及该表的条目
+        for (auto& [txn_id, recs] : read_sets_) {
+            for (auto it = recs.begin(); it != recs.end(); ) {
+                if (it->first == tab_name) it = recs.erase(it);
+                else ++it;
+            }
+        }
+        for (auto it = record_readers_.begin(); it != record_readers_.end(); ) {
+            if (it->first.first == tab_name) it = record_readers_.erase(it);
+            else ++it;
+        }
+        // 清理 write_sets_ 中涉及该表的条目
+        for (auto& [txn_id, recs] : write_sets_) {
+            for (auto it = recs.begin(); it != recs.end(); ) {
+                if (it->first == tab_name) it = recs.erase(it);
+                else ++it;
+            }
+        }
+        // 清理 predicate_reads_ 中涉及该表的条目
+        for (auto& [txn_id, preds] : predicate_reads_) {
+            preds.erase(
+                std::remove_if(preds.begin(), preds.end(),
+                    [&tab_name](const PredicateRead& pr) { return pr.tab_name == tab_name; }),
+                preds.end());
+        }
+    }
+
     /** 记录事务读了某条记录（点读） */
     void add_read_record(txn_id_t txn_id, const std::string& tab_name, const Rid& rid) {
         std::lock_guard<std::mutex> lock(latch_);

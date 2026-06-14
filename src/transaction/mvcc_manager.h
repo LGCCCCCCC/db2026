@@ -121,6 +121,15 @@ public:
         return active_txns_;
     }
 
+    // ========== 表级清理 ==========
+
+    // 清除指定表的所有版本信息（用于 DROP TABLE）
+    void clear_table_versions(const std::string& tab_name) {
+        std::lock_guard<std::mutex> lock(version_latch_);
+        version_store_.erase(tab_name);
+        deleted_rids_.erase(tab_name);
+    }
+
     // ========== 版本链管理 ==========
 
     // INSERT: 创建新版本，同时维护反向索引（供 commit_versions 快速定位）
