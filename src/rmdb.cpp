@@ -100,6 +100,8 @@ void *client_handler(void *sock_fd) {
     // 默认使用 REPEATABLE_READ（2PL），避免 MVCC/SSI 在大数据量时的内存开销
     // 如果需要 SSI，可通过 SET TRANSACTION ISOLATION LEVEL SERIALIZABLE 显式设置
     IsolationLevel session_isolation_level = IsolationLevel::REPEATABLE_READ;
+    // 标记当前显式事务是否已被 abort（在abort后，后续语句直到commit/rollback前应被忽略）
+    bool session_txn_aborted = false;
 
     std::string output = "establish client connection, sockfd: " + std::to_string(fd) + "\n";
     std::cout << output;
@@ -134,6 +136,35 @@ void *client_handler(void *sock_fd) {
 
         memset(data_send, '\0', BUFFER_LENGTH);
         offset = 0;
+
+        // 如果当前显式事务已被abort，后续语句（commit/rollback/abort除外）应被忽略
+        if (session_txn_aborted) {
+            std::string input_str(data_recv);
+            // 去掉首尾空白并转小写做简单匹配
+            size_t s = input_str.find_first_not_of(" \t\r\n");
+            bool is_end_txn = false;
+            if (s != std::string::npos) {
+                std::string lower_input = input_str.substr(s);
+                // 转小写
+                for (auto& c : lower_input) c = std::tolower(c);
+                if (lower_input.find("commit") == 0 || lower_input.find("rollback") == 0 ||
+                    lower_input.find("abort") == 0) {
+                    is_end_txn = true;
+                }
+            }
+            if (is_end_txn) {
+                // commit/rollback/abort：清除 abort 标志，不产生任何输出
+                session_txn_aborted = false;
+                // 发送空响应给客户端
+                if (write(fd, data_send, 1) == -1) { break; }
+                continue;
+            } else {
+                // 其他语句在 abort 状态下被忽略，不产生任何输出或数据库变更
+                // 发送空响应给客户端
+                if (write(fd, data_send, 1) == -1) { break; }
+                continue;
+            }
+        }
 
         // 开启事务，初始化系统所需的上下文信息（包括事务对象指针、锁管理器指针、日志管理器指针、存放结果的buffer、记录结果长度的变量）
         Context *context = new Context(lock_manager.get(), log_manager.get(), nullptr, data_send, &offset);
@@ -178,11 +209,16 @@ void *client_handler(void *sock_fd) {
                     // 回滚事务，并立即清理事务对象
                     Transaction* aborted_txn = context->txn_;
                     txn_id_t aborted_id = aborted_txn->get_transaction_id();
+                    bool was_explicit = aborted_txn->get_txn_mode();  // 是否为显式事务
                     txn_manager->abort(aborted_txn, log_manager.get());
                     // 清理已 abort 的事务对象（abort 返回后不再访问 aborted_txn）
                     txn_manager->cleanup_txn(aborted_id);
                     context->txn_ = nullptr;
                     txn_id = INVALID_TXN_ID;
+                    // 如果是显式事务被abort，标记session状态：后续语句直到commit/rollback前应被忽略
+                    if (was_explicit) {
+                        session_txn_aborted = true;
+                    }
                     // 同步更新会话隔离级别（确保 SET TRANSACTION ISOLATION LEVEL 的效果不因 abort 而丢失）
                     session_isolation_level = context->session_isolation_level_;
                     std::cout << e.GetInfo() << std::endl;
