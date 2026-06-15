@@ -166,6 +166,12 @@ public:
             return active_txns_.count(tid) > 0 && aborting_txns_.count(tid) == 0;
         };
 
+        // 冲突时立即标记当前事务为 aborting，防止并发线程再因本事务而冲突
+        auto mark_self_aborting = [&]() {
+            std::lock_guard<std::mutex> al(latch_);
+            aborting_txns_.insert(txn_id);
+        };
+
         if (versions.empty()) {
             // 版本链为空（纯物理数据），创建占位快照
             if (old_data != nullptr) {
@@ -188,6 +194,7 @@ public:
             if (ver.deleted_by != INVALID_TXN_ID && ver.deleted_by != txn_id) {
                 if (is_active_realtime(ver.deleted_by)) {
                     // 其他活跃事务正在删除 → 写写冲突
+                    mark_self_aborting();
                     return false;
                 }
                 // 删除者已不活跃或正在 aborting：检查是否真的提交了
@@ -199,10 +206,12 @@ public:
                 } else {
                     // 其他事务已提交删除：检查删除是否在本事务开始之后发生
                     if (ver.delete_ts >= start_ts) {
+                        mark_self_aborting();
                         return false;
                     }
                     // 检查该删除事务是否在本事务开始时还活跃（后来提交了）
                     if (active_at_begin.count(ver.deleted_by)) {
+                        mark_self_aborting();
                         return false;
                     }
                     continue;  // 已提交且在本事务快照之前的删除，跳过
@@ -219,6 +228,7 @@ public:
             // 其他事务创建的版本：检查活跃性（实时）
             if (ver.created_by != INVALID_TXN_ID && is_active_realtime(ver.created_by)) {
                 // 另一个活跃事务未提交的写入 → 写写冲突
+                mark_self_aborting();
                 return false;
             }
 
@@ -231,6 +241,7 @@ public:
 
             // 已提交版本：检查是否在本事务开始之后提交（或同时提交）
             if (ver.create_ts != INVALID_TS && ver.create_ts != 0 && ver.create_ts >= start_ts) {
+                mark_self_aborting();
                 return false;
             }
 
@@ -239,6 +250,7 @@ public:
                 ver.create_ts != INVALID_TS &&
                 active_at_begin.count(ver.created_by) &&
                 !is_active_realtime(ver.created_by)) {
+                mark_self_aborting();
                 return false;
             }
 
