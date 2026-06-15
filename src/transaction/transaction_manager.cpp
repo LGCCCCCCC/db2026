@@ -128,6 +128,10 @@ void TransactionManager::abort(Transaction * txn, LogManager *log_manager) {
         return;
     }
     
+    // MVCC: 立即标记事务为 aborting，使并发事务在写写冲突检测中不再视其为活跃冲突方。
+    // 这防止"死锁"：若 T1 已因冲突即将 abort，T2 不应再因 T1 的标记而冲突。
+    mvcc_manager_.mark_aborting(txn->get_transaction_id());
+    
     // WAL: 写ABORT日志
     if (log_manager != nullptr) {
         AbortLogRecord log_rec(txn->get_transaction_id());
