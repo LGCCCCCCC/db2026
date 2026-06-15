@@ -127,6 +127,8 @@ void *client_handler(void *sock_fd) {
         }
         if (strcmp(data_recv, "crash") == 0) {
             std::cout << "Server crash" << std::endl;
+            // 模拟crash前确保日志缓冲区落盘（WAL一致性要求）
+            log_manager->flush_log_to_disk();
             exit(1);
         }
 

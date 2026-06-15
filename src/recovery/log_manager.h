@@ -177,6 +177,10 @@ public:
         log_tot_len_ += sizeof(size_t) + table_name_size_;
     }
 
+    ~InsertLogRecord() {
+        if (table_name_) delete[] table_name_;
+    }
+
     // 把insert日志记录序列化到dest中
     void serialize(char* dest) const override {
         LogRecord::serialize(dest);
