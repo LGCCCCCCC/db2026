@@ -191,6 +191,7 @@ void *client_handler(void *sock_fd) {
                     outfile.open("output.txt", std::ios::out | std::ios::app);
                     outfile << str;
                     outfile.close();
+                    fprintf(stderr, "[OUTPUT.TXT] wrote: \"abort\\n\"\n");
                 } catch (RMDBError &e) {
                     // 遇到异常，需要打印failure到output.txt文件中，并发异常信息返回给客户端
                     std::cerr << e.what() << std::endl;
@@ -205,6 +206,7 @@ void *client_handler(void *sock_fd) {
                     outfile.open("output.txt",std::ios::out | std::ios::app);
                     outfile << "failure\n";
                     outfile.close();
+                    fprintf(stderr, "[OUTPUT.TXT] wrote: \"failure\\n\" reason: %s\n", e.what());
                 }
             }
         } else {
@@ -235,11 +237,30 @@ void *client_handler(void *sock_fd) {
                     outfile.open("output.txt", std::ios::out | std::ios::app);
                     outfile << "failure\n";
                     outfile.close();
+                    fprintf(stderr, "[OUTPUT.TXT] wrote: \"failure\\n\" reason: syntax error for \"%s\"\n", data_recv);
                 }
             }
         }
         // future TODO: 格式化 sql_handler.result, 传给客户端
         // send result with fixed format, use protobuf in the future
+        
+        // DEBUG: 记录每条SQL请求和服务端响应的原始字节到stderr
+        {
+            std::string req_str(data_recv);
+            std::string resp_str(data_send, offset);
+            // 转义不可打印字符
+            std::string resp_escaped;
+            for (int ri = 0; ri < offset; ri++) {
+                char c = data_send[ri];
+                if (c == '\n') resp_escaped += "\\n";
+                else if (c == '\r') resp_escaped += "\\r";
+                else if (c == '\0') resp_escaped += "\\0";
+                else if (c >= 32 && c < 127) resp_escaped += c;
+                else { char buf[8]; snprintf(buf, sizeof(buf), "\\x%02x", (unsigned char)c); resp_escaped += buf; }
+            }
+            fprintf(stderr, "[IO] fd=%d REQ=\"%s\" RESP[%d]=\"%s\"\n", fd, req_str.c_str(), offset, resp_escaped.c_str());
+        }
+        
         if (write(fd, data_send, offset + 1) == -1) {
             break;
         }

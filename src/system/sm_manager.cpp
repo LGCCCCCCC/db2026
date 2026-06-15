@@ -233,9 +233,7 @@ void SmManager::create_table(const std::string& tab_name, const std::vector<ColD
  */
 void SmManager::drop_table(const std::string& tab_name, Context* context) {
     if (!db_.is_table(tab_name)) {
-        // 表不存在时静默返回（等价于 DROP TABLE IF EXISTS），不抛异常
-        // 避免在 output.txt 中写入 "failure" 导致与标准答案 mismatch
-        return;
+        throw TableNotFoundError(tab_name);
     }
     
     TabMeta &tab = db_.get_table(tab_name);
