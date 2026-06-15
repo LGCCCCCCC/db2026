@@ -7,6 +7,9 @@ RMDB is licensed under Mulan PSL v2. */
 #include "executor_abstract.h"
 #include "index/ix.h"
 #include "system/sm.h"
+#include "transaction/mvcc_manager.h"
+#include "transaction/ssi_manager.h"
+#include "transaction/txn_defs.h"
 
 /**
  * IndexNestedLoopJoinExecutor: 索引嵌套循环连接 (INLJ)
@@ -37,7 +40,7 @@ class IndexNestedLoopJoinExecutor : public AbstractExecutor {
     std::unique_ptr<RmRecord> left_rec_;        // 当前左表记录
     
     // 右表匹配记录缓存（因为可能有多条匹配）
-    std::vector<std::unique_ptr<RmRecord>> right_matches_;
+    std::vector<std::pair<Rid, std::unique_ptr<RmRecord>>> right_matches_;
     size_t right_match_idx_;
 
    public:
@@ -135,7 +138,7 @@ class IndexNestedLoopJoinExecutor : public AbstractExecutor {
         auto join_rec = std::make_unique<RmRecord>(len_);
         memcpy(join_rec->data, left_rec_->data, left_->tupleLen());
         memcpy(join_rec->data + left_->tupleLen(), 
-               right_matches_[right_match_idx_]->data, right_len_);
+               right_matches_[right_match_idx_].second->data, right_len_);
         
         return join_rec;
     }
@@ -147,6 +150,48 @@ class IndexNestedLoopJoinExecutor : public AbstractExecutor {
     std::string getType() override { return "IndexNestedLoopJoinExecutor"; }
 
    private:
+    // MVCC: 获取右表 rid 的可见版本记录，nullptr 表示不可见
+    std::unique_ptr<RmRecord> get_mvcc_record(const Rid& rid) {
+        if (context_ == nullptr || context_->mvcc_mgr_ == nullptr || context_->txn_ == nullptr) {
+            try { return right_fh_->get_record(rid, context_); } catch (...) { return nullptr; }
+        }
+        if (!is_mvcc_level(context_->txn_->get_isolation_level())) {
+            try { return right_fh_->get_record(rid, context_); } catch (...) { return nullptr; }
+        }
+        std::unique_ptr<RmRecord> ver_record;
+        int result = context_->mvcc_mgr_->get_visible_version(
+            right_tab_name_, rid,
+            context_->txn_->get_transaction_id(),
+            context_->txn_->get_start_ts(),
+            context_->txn_->get_active_at_begin(),
+            ver_record);
+        if (result == 0) {
+            try { return right_fh_->get_record(rid, context_); } catch (...) { return nullptr; }
+        } else if (result == 1 && ver_record != nullptr) {
+            return ver_record;
+        }
+        return nullptr;
+    }
+
+    // SSI: 记录右表点读并检测读端依赖
+    void ssi_track_right_read(const Rid& rid) {
+        if (context_ == nullptr || context_->ssi_mgr_ == nullptr || context_->txn_ == nullptr) return;
+        if (!is_ssi_level(context_->txn_->get_isolation_level())) return;
+        if (context_->ssi_no_read_track_) return;
+        txn_id_t txn_id = context_->txn_->get_transaction_id();
+        context_->ssi_mgr_->add_read_record(txn_id, right_tab_name_, rid);
+        auto invisible_writers = context_->mvcc_mgr_->get_invisible_writers(
+            right_tab_name_, rid, txn_id,
+            context_->txn_->get_start_ts(),
+            context_->txn_->get_active_at_begin());
+        if (!invisible_writers.empty()) {
+            bool danger = context_->ssi_mgr_->on_read(txn_id, right_tab_name_, invisible_writers);
+            if (danger) {
+                throw TransactionAbortException(txn_id, AbortReason::DEADLOCK_PREVENTION);
+            }
+        }
+    }
+
     /**
      * 根据当前左表记录，通过索引查找右表中匹配的行
      */
@@ -159,8 +204,8 @@ class IndexNestedLoopJoinExecutor : public AbstractExecutor {
         // 从连接条件中提取键值
         // 连接条件形如: left_table.col = right_table.col
         // 需要从 left_rec_ 中提取连接键的值
-        char* key = new char[index_meta_.col_tot_len];
-        memset(key, 0, index_meta_.col_tot_len);
+        std::unique_ptr<char[]> key(new char[index_meta_.col_tot_len]);
+        memset(key.get(), 0, index_meta_.col_tot_len);
         
         bool key_built = false;
         int key_offset = 0;  // 索引键中的偏移，从0开始累加
@@ -192,7 +237,7 @@ class IndexNestedLoopJoinExecutor : public AbstractExecutor {
                         for (const auto& lcol : left_cols) {
                             if (lcol.name == left_col_name && 
                                 (left_col_tab.empty() || lcol.tab_name == left_col_tab)) {
-                                memcpy(key + cur_key_offset, 
+                                memcpy(key.get() + cur_key_offset, 
                                        left_rec_->data + lcol.offset, 
                                        index_meta_.cols[i].len);
                                 key_built = true;
@@ -207,25 +252,25 @@ class IndexNestedLoopJoinExecutor : public AbstractExecutor {
         }
         
         if (!key_built) {
-            delete[] key;
             return;
         }
         
         // 使用索引查找匹配行
-        Iid lower = right_ih_->lower_bound(key);
-        Iid upper = right_ih_->upper_bound(key);
+        Iid lower = right_ih_->lower_bound(key.get());
+        Iid upper = right_ih_->upper_bound(key.get());
         
         auto scan = std::make_unique<IxScan>(right_ih_, lower, upper, sm_manager_->get_bpm());
         
         while (!scan->is_end()) {
             Rid rid = scan->rid();
-            auto rec = right_fh_->get_record(rid, context_);
+            // MVCC: 获取可见版本而非直接读物理文件
+            auto rec = get_mvcc_record(rid);
             if (rec) {
-                right_matches_.push_back(std::move(rec));
+                // SSI: 记录右表点读
+                ssi_track_right_read(rid);
+                right_matches_.push_back({rid, std::move(rec)});
             }
             scan->next();
         }
-        
-        delete[] key;
     }
 };
