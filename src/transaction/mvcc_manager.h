@@ -202,7 +202,7 @@ public:
                     // 不 continue，落到下面的正常版本逻辑
                 } else {
                     // 其他事务已提交删除：检查删除是否在本事务开始之后发生
-                    if (ver.delete_ts > start_ts) {
+                    if (ver.delete_ts >= start_ts) {
                         {
                             std::lock_guard<std::mutex> al(latch_);
                             active_txns_.erase(txn_id);
@@ -245,8 +245,8 @@ public:
                 continue;  // 已 abort 的事务的未提交版本，跳过
             }
 
-            // 已提交版本：检查是否在本事务开始之后提交
-            if (ver.create_ts != INVALID_TS && ver.create_ts != 0 && ver.create_ts > start_ts) {
+            // 已提交版本：检查是否在本事务开始之后提交（或同时提交）
+            if (ver.create_ts != INVALID_TS && ver.create_ts != 0 && ver.create_ts >= start_ts) {
                 {
                     std::lock_guard<std::mutex> al(latch_);
                     active_txns_.erase(txn_id);
@@ -595,7 +595,7 @@ private:
                 create_visible = (ver.create_ts == 0);
             } else if (ver.create_ts == INVALID_TS) {
                 create_visible = false;
-            } else if (ver.create_ts > start_ts) {
+            } else if (ver.create_ts >= start_ts) {
                 create_visible = false;
             } else if (active_at_begin.count(ver.created_by)) {
                 create_visible = false;
@@ -617,7 +617,7 @@ private:
             bool delete_visible = false;
             if (ver.delete_ts == INVALID_TS) {
                 delete_visible = false;
-            } else if (ver.delete_ts > start_ts) {
+            } else if (ver.delete_ts >= start_ts) {
                 delete_visible = false;
             } else if (active_at_begin.count(ver.deleted_by)) {
                 delete_visible = false;
@@ -663,7 +663,7 @@ public:
                 bool invisible = false;
                 if (ver.create_ts == INVALID_TS) {
                     invisible = true;
-                } else if (ver.create_ts > start_ts || active_at_begin.count(ver.created_by)) {
+                } else if (ver.create_ts >= start_ts || active_at_begin.count(ver.created_by)) {
                     invisible = true;
                 }
                 if (invisible) writers.insert(ver.created_by);
@@ -673,7 +673,7 @@ public:
                 bool invisible = false;
                 if (ver.delete_ts == INVALID_TS) {
                     invisible = true;
-                } else if (ver.delete_ts > start_ts || active_at_begin.count(ver.deleted_by)) {
+                } else if (ver.delete_ts >= start_ts || active_at_begin.count(ver.deleted_by)) {
                     invisible = true;
                 }
                 if (invisible) writers.insert(ver.deleted_by);
@@ -705,7 +705,7 @@ public:
                     bool invisible = false;
                     if (ver.create_ts == INVALID_TS) {
                         invisible = true;
-                    } else if (ver.create_ts > start_ts || active_at_begin.count(ver.created_by)) {
+                    } else if (ver.create_ts >= start_ts || active_at_begin.count(ver.created_by)) {
                         invisible = true;
                     }
                     if (invisible) writers.insert(ver.created_by);
@@ -714,7 +714,7 @@ public:
                     bool invisible = false;
                     if (ver.delete_ts == INVALID_TS) {
                         invisible = true;
-                    } else if (ver.delete_ts > start_ts || active_at_begin.count(ver.deleted_by)) {
+                    } else if (ver.delete_ts >= start_ts || active_at_begin.count(ver.deleted_by)) {
                         invisible = true;
                     }
                     if (invisible) writers.insert(ver.deleted_by);
