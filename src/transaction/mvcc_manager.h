@@ -161,6 +161,14 @@ public:
         std::lock_guard<std::mutex> lock(version_latch_);
         auto& versions = version_store_[tab_name][rid];
 
+        fprintf(stderr, "[MVCC] mark_delete: txn=%d tab=%s rid=(%d,%d) start_ts=%d versions_size=%zu\n",
+                txn_id, tab_name.c_str(), rid.page_no, rid.slot_no, (int)start_ts, versions.size());
+        for (size_t vi = 0; vi < versions.size(); vi++) {
+            auto& v = versions[vi];
+            fprintf(stderr, "  ver[%zu]: created_by=%d create_ts=%d deleted_by=%d delete_ts=%d\n",
+                    vi, v.created_by, (int)v.create_ts, v.deleted_by, (int)v.delete_ts);
+        }
+
         // 实时检查活跃性
         auto is_active_realtime = [&](txn_id_t tid) -> bool {
             std::lock_guard<std::mutex> al(latch_);
@@ -572,6 +580,11 @@ private:
                                txn_id_t txn_id, timestamp_t start_ts,
                                const std::set<txn_id_t>& active_at_begin,
                                std::unique_ptr<RmRecord>& out_record) {
+        fprintf(stderr, "[MVCC] compute_visible: txn=%d start_ts=%d versions=%zu active_at_begin={",
+                txn_id, (int)start_ts, versions.size());
+        for (auto a : active_at_begin) fprintf(stderr, "%d,", a);
+        fprintf(stderr, "}\n");
+
         // 从最新版本向旧版本遍历
         for (int i = (int)versions.size() - 1; i >= 0; i--) {
             const auto& ver = versions[i];

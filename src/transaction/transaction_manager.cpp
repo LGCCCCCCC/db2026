@@ -41,6 +41,11 @@ Transaction * TransactionManager::begin(Transaction* txn, LogManager* log_manage
     txn->set_active_at_begin(mvcc_manager_.get_active_txns_snapshot());
     mvcc_manager_.add_active_txn_with_ts(txn->get_transaction_id(), txn->get_start_ts());
     
+    fprintf(stderr, "[TXN] BEGIN txn=%d start_ts=%d active_at_begin={",
+            txn->get_transaction_id(), (int)txn->get_start_ts());
+    for (auto a : txn->get_active_at_begin()) fprintf(stderr, "%d,", a);
+    fprintf(stderr, "}\n");
+    
     // SSI: 注册事务开始时间戳，用于 on_write 中判断 rw 依赖的可见性
     ssi_manager_.register_txn_start(txn->get_transaction_id(), txn->get_start_ts());
     
@@ -76,6 +81,8 @@ void TransactionManager::commit(Transaction* txn, LogManager* log_manager) {
     
     // MVCC: 分配提交时间戳并提交所有版本
     timestamp_t commit_ts = mvcc_manager_.alloc_commit_ts();
+    fprintf(stderr, "[TXN] COMMIT txn=%d commit_ts=%d\n",
+            txn->get_transaction_id(), (int)commit_ts);
     // 先移除活跃事务记录，再 commit_versions（使得 commit_versions 中判断无并发时准确）
     mvcc_manager_.remove_active_txn(txn->get_transaction_id());
     mvcc_manager_.commit_versions(txn->get_transaction_id(), commit_ts);
@@ -131,6 +138,7 @@ void TransactionManager::abort(Transaction * txn, LogManager *log_manager) {
     // MVCC: 立即标记事务为 aborting，使并发事务在写写冲突检测中不再视其为活跃冲突方。
     // 这防止"死锁"：若 T1 已因冲突即将 abort，T2 不应再因 T1 的标记而冲突。
     mvcc_manager_.mark_aborting(txn->get_transaction_id());
+    fprintf(stderr, "[TXN] ABORT txn=%d\n", txn->get_transaction_id());
     
     // WAL: 写ABORT日志
     if (log_manager != nullptr) {
