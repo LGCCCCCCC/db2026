@@ -16,7 +16,7 @@
  * 时间戳规则：
  *   - begin 时：start_ts = get_current_ts()（不递增，仅读取当前值）
  *   - commit 时：commit_ts = alloc_commit_ts()（递增分配）
- *   因此 "commit_ts <= start_ts" 表示"在本事务开始之前已提交"（可见）
+ *   因此 "commit_ts < start_ts" 表示"在本事务开始之前已提交"（可见）
  */
 
 #pragma once
