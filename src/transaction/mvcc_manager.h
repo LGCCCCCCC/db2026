@@ -153,6 +153,7 @@ public:
     // DELETE / UPDATE 前：标记旧版本被当前事务删除
     // old_data 用于在版本链为空时保存旧数据快照
     // 返回 false = 写写冲突（调用方需要 abort 当前事务）
+    // 当返回 false 时，已将当前事务从活跃集合移除，以便其他线程不再视其为冲突方
     bool mark_delete(const std::string& tab_name, const Rid& rid,
                     txn_id_t txn_id, timestamp_t start_ts,
                     const std::set<txn_id_t>& active_at_begin,
@@ -160,17 +161,10 @@ public:
         std::lock_guard<std::mutex> lock(version_latch_);
         auto& versions = version_store_[tab_name][rid];
 
-        // 实时检查活跃性（不包含已被标记为 aborting 的事务）
+        // 实时检查活跃性
         auto is_active_realtime = [&](txn_id_t tid) -> bool {
             std::lock_guard<std::mutex> al(latch_);
-            return active_txns_.count(tid) > 0 && aborting_txns_.count(tid) == 0;
-        };
-
-        // 冲突时：标记自己为 aborting 并返回 false
-        auto conflict_abort = [&]() -> bool {
-            std::lock_guard<std::mutex> al(latch_);
-            aborting_txns_.insert(txn_id);
-            return false;
+            return active_txns_.count(tid) > 0;
         };
 
         if (versions.empty()) {
@@ -195,7 +189,11 @@ public:
             if (ver.deleted_by != INVALID_TXN_ID && ver.deleted_by != txn_id) {
                 if (is_active_realtime(ver.deleted_by)) {
                     // 其他活跃事务正在删除 → 写写冲突
-                    return conflict_abort();
+                    {
+                        std::lock_guard<std::mutex> al(latch_);
+                        active_txns_.erase(txn_id);
+                    }
+                    return false;
                 }
                 // 删除者已不活跃或正在 aborting：检查是否真的提交了
                 if (ver.delete_ts == INVALID_TS) {
@@ -205,11 +203,19 @@ public:
                 } else {
                     // 其他事务已提交删除：检查删除是否在本事务开始之后发生
                     if (ver.delete_ts > start_ts) {
-                        return conflict_abort();
+                        {
+                            std::lock_guard<std::mutex> al(latch_);
+                            active_txns_.erase(txn_id);
+                        }
+                        return false;
                     }
                     // 检查该删除事务是否在本事务开始时还活跃（后来提交了）
                     if (active_at_begin.count(ver.deleted_by)) {
-                        return conflict_abort();
+                        {
+                            std::lock_guard<std::mutex> al(latch_);
+                            active_txns_.erase(txn_id);
+                        }
+                        return false;
                     }
                     continue;  // 已提交且在本事务快照之前的删除，跳过
                 }
@@ -225,7 +231,11 @@ public:
             // 其他事务创建的版本：检查活跃性（实时）
             if (ver.created_by != INVALID_TXN_ID && is_active_realtime(ver.created_by)) {
                 // 另一个活跃事务未提交的写入 → 写写冲突
-                return conflict_abort();
+                {
+                    std::lock_guard<std::mutex> al(latch_);
+                    active_txns_.erase(txn_id);
+                }
+                return false;
             }
 
             // 如果版本未提交（create_ts==INVALID）且创建者已不活跃，说明创建者已 abort
@@ -237,7 +247,11 @@ public:
 
             // 已提交版本：检查是否在本事务开始之后提交
             if (ver.create_ts != INVALID_TS && ver.create_ts != 0 && ver.create_ts > start_ts) {
-                return conflict_abort();
+                {
+                    std::lock_guard<std::mutex> al(latch_);
+                    active_txns_.erase(txn_id);
+                }
+                return false;
             }
 
             // active_at_begin：开始时活跃、之后提交（create_ts 必须有效才是真的提交）
@@ -245,7 +259,11 @@ public:
                 ver.create_ts != INVALID_TS &&
                 active_at_begin.count(ver.created_by) &&
                 !is_active_realtime(ver.created_by)) {
-                return conflict_abort();
+                {
+                    std::lock_guard<std::mutex> al(latch_);
+                    active_txns_.erase(txn_id);
+                }
+                return false;
             }
 
             // 无冲突，标记删除
@@ -281,18 +299,18 @@ public:
         for (int i = (int)versions.size() - 1; i >= 0; i--) {
             auto& ver = versions[i];
             if (ver.deleted_by != INVALID_TXN_ID && ver.deleted_by != txn_id) {
-                // 检查删除者是否仍活跃（排除正在 aborting 的事务）
+                // 检查删除者是否仍活跃
                 std::lock_guard<std::mutex> al(latch_);
-                if (active_txns_.count(ver.deleted_by) && aborting_txns_.count(ver.deleted_by) == 0) {
+                if (active_txns_.count(ver.deleted_by)) {
                     return false;  // 其他活跃事务正在删除此位置 → 冲突
                 }
             }
             // 检查是否有其他活跃事务的未提交创建
             if (ver.created_by != INVALID_TXN_ID && ver.created_by != txn_id) {
                 if (ver.create_ts == INVALID_TS) {
-                    // 未提交的创建 → 检查是否活跃（排除 aborting）
+                    // 未提交的创建 → 检查是否活跃
                     std::lock_guard<std::mutex> al(latch_);
-                    if (active_txns_.count(ver.created_by) && aborting_txns_.count(ver.created_by) == 0) {
+                    if (active_txns_.count(ver.created_by)) {
                         return false;  // 其他活跃事务在此位置有未提交写入 → 冲突
                     }
                 }
