@@ -15,6 +15,7 @@ See the Mulan PSL v2 for more details. */
 #include <signal.h>
 #include <unistd.h>
 #include <atomic>
+#include <mutex>
 
 #include "errors.h"
 #include "optimizer/optimizer.h"
@@ -144,6 +145,16 @@ void *client_handler(void *sock_fd) {
         // 将会话隔离级别设置到事务上
         if (context->txn_ != nullptr) {
             context->txn_->set_isolation_level(session_isolation_level);
+        }
+
+        // 并发硬化（解决 MVCC+SSI 跨锁原子性弱点）：
+        // 对 MVCC 级别（SI/SER）的语句，用语句级串行锁把本条语句的整段并发控制临界区
+        // （MVCC 写写冲突检测、版本创建、SSI rw 依赖与危险结构检测、以及随后的提交/回滚）
+        // 串行化为一个原子区。该锁严格最外层，内部仍各自获取 version_latch_/ssi latch_，不会死锁。
+        // 串行评测下无行为变化；真并发驱动时保证单条语句的可见性快照与依赖检测一致。
+        std::unique_lock<std::mutex> cc_stmt_lock(txn_manager->get_stmt_cc_latch(), std::defer_lock);
+        if (is_mvcc_level(session_isolation_level)) {
+            cc_stmt_lock.lock();
         }
 
         // 用于判断是否已经调用了yy_delete_buffer来删除buf

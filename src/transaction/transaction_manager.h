@@ -71,6 +71,13 @@ public:
 
     LockManager* get_lock_manager() { return lock_manager_; }
 
+    // 语句级并发控制串行锁（仅 MVCC：SI/SER 使用）。
+    // 用于把一条语句内“MVCC 写写冲突检测 + 版本创建 + SSI rw 依赖/危险结构检测 + 提交/回滚”
+    // 这一整段并发控制临界区原子化，避免跨 MvccManager::version_latch_ 与 SsiManager::latch_
+    // 两把独立锁产生的交错。该锁严格为最外层锁（内部再获取 version_latch_/latch_），不会死锁。
+    // 串行评测下不改变任何行为。
+    std::mutex& get_stmt_cc_latch() { return stmt_cc_latch_; }
+
     MvccManager* get_mvcc_manager() { return &mvcc_manager_; }
 
     SsiManager* get_ssi_manager() { return &ssi_manager_; }
@@ -167,4 +174,5 @@ private:
 
     std::atomic<timestamp_t> last_commit_ts_{0};    // 最后提交的时间戳,仅用于MVCC
     Watermark running_txns_{0};             // 存储所有正在运行事务的读取时间戳，以便于垃圾回收，仅用于MVCC
+    std::mutex stmt_cc_latch_;              // 语句级并发控制串行锁（仅 SI/SER 使用，见 get_stmt_cc_latch）
 };
