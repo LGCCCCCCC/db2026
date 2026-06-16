@@ -276,6 +276,26 @@ void *client_handler(void *sock_fd) {
         context = nullptr;
     }
 
+    // 连接关闭：回滚仍然活跃的显式事务。
+    // 题目要求“事务回滚后其 INSERT/UPDATE/DELETE 等价于从未发生，且不影响最终数据库状态”。
+    // 若客户端在显式事务（如 phantom_read_test_4 中 T2/T3/T4）未 commit/abort 时断开，
+    // 必须在此回滚，否则其物理写入会残留并污染最终数据库状态（即便 MVCC 读暂时屏蔽了它们）。
+    if (txn_id != INVALID_TXN_ID) {
+        Transaction* active_txn = txn_manager->get_transaction(txn_id);
+        if (active_txn != nullptr &&
+            active_txn->get_state() != TransactionState::COMMITTED &&
+            active_txn->get_state() != TransactionState::ABORTED) {
+            // 与语句级并发控制保持一致：MVCC 级别下在串行锁内回滚
+            std::unique_lock<std::mutex> cleanup_lock(txn_manager->get_stmt_cc_latch(), std::defer_lock);
+            if (is_mvcc_level(active_txn->get_isolation_level())) {
+                cleanup_lock.lock();
+            }
+            txn_manager->abort(active_txn, log_manager.get());
+        }
+        txn_manager->cleanup_txn(txn_id);
+        txn_id = INVALID_TXN_ID;
+    }
+
     // Clear
     std::cout << "Terminating current client_connection..." << std::endl;
     close(fd);           // close a file descriptor.
