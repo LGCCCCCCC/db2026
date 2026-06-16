@@ -48,6 +48,17 @@ class IndexScanExecutor : public AbstractExecutor {
     Iid upper_;
     bool already_begin_{false};
     bool is_end_{false};
+
+    // MVCC 补充扫描：物理/索引上已不存在（被并发事务删除并从索引摘除）、
+    // 但对当前事务快照仍可见的记录。索引扫描只遍历 B+ 树，无法看到这些记录，
+    // 需要像顺序扫描一样从 MvccManager 补回，否则会违反快照隔离（漏读）。
+    // extra_recs_ 按索引键升序排好，与索引流做归并，保证输出仍是索引升序。
+    std::vector<std::pair<Rid, RmRecord>> extra_recs_;
+    size_t extra_idx_{0};
+    // 索引流的前瞻缓冲（当前未消费的索引命中记录），用于与 extra_recs_ 归并
+    std::unique_ptr<RmRecord> pend_idx_rec_;
+    Rid pend_idx_rid_;
+    bool pend_idx_valid_{false};
     
     constexpr static int int_min_ = INT32_MIN;
     constexpr static int int_max_ = INT32_MAX;
@@ -164,6 +175,92 @@ class IndexScanExecutor : public AbstractExecutor {
 
     // ========== MVCC 和 SSI 辅助函数 ==========
 
+    // 比较两条记录的索引键（按索引列顺序，升序）。<0: a<b, 0: 相等, >0: a>b
+    int cmp_index_key(const char* a, const char* b) {
+        for (const auto& icol : index_meta_.cols) {
+            const ColMeta* tc = nullptr;
+            for (const auto& c : cols_) { if (c.name == icol.name) { tc = &c; break; } }
+            if (tc == nullptr) continue;
+            int cmp = ix_compare(a + tc->offset, b + tc->offset, tc->type, tc->len);
+            if (cmp != 0) return cmp;
+        }
+        return 0;
+    }
+
+    // 构建补充记录集合：物理上已不存在但对当前快照仍可见的记录（仅 MVCC 级别）。
+    // 修复"未提交删除把索引项摘除后，索引扫描漏读快照可见记录"的问题。
+    // 这里预先按谓词过滤并按索引键升序排序，便于与索引流归并。
+    void build_extra_records() {
+        extra_recs_.clear();
+        extra_idx_ = 0;
+        if (context_ == nullptr || context_->mvcc_mgr_ == nullptr || context_->txn_ == nullptr) return;
+        if (!is_mvcc_level(context_->txn_->get_isolation_level())) return;
+        auto recs = context_->mvcc_mgr_->get_visible_absent_records(
+            tab_name_,
+            context_->txn_->get_transaction_id(),
+            context_->txn_->get_start_ts(),
+            context_->txn_->get_active_at_begin(),
+            [this](const Rid& r) { return fh_->is_record(r); });
+        for (auto& pr : recs) {
+            if (conds_.empty() || cmp_conds(&pr.second, conds_)) {
+                extra_recs_.push_back(std::move(pr));
+            }
+        }
+        std::sort(extra_recs_.begin(), extra_recs_.end(),
+                  [this](const std::pair<Rid, RmRecord>& x, const std::pair<Rid, RmRecord>& y) {
+                      return cmp_index_key(x.second.data, y.second.data) < 0;
+                  });
+    }
+
+    // 把索引流推进到下一条满足谓词且可见的记录，缓存到 pend_idx_*。
+    void load_pending_index() {
+        pend_idx_valid_ = false;
+        while (scan_ != nullptr && !scan_->is_end()) {
+            Rid r = scan_->rid();
+            scan_->next();
+            if (r.page_no < 1) continue;  // 跳过无效Rid
+            auto rec = get_mvcc_record(r);
+            if (rec == nullptr) continue;
+            if (!conds_.empty() && !cmp_conds(rec.get(), conds_)) continue;
+            pend_idx_rid_ = r;
+            pend_idx_rec_ = std::move(rec);
+            pend_idx_valid_ = true;
+            return;
+        }
+    }
+
+    // 归并发射：在“索引流前瞻”与“补充记录”两路升序流中取较小键的一条，
+    // 设置 rm_record_/rid_ 并记录 SSI 点读；两路都耗尽则置 is_end_。
+    void produce_merged() {
+        bool have_extra = (extra_idx_ < extra_recs_.size());
+        if (!pend_idx_valid_ && !have_extra) {
+            rm_record_ = nullptr;
+            is_end_ = true;
+            return;
+        }
+        bool take_extra;
+        if (!pend_idx_valid_) {
+            take_extra = true;
+        } else if (!have_extra) {
+            take_extra = false;
+        } else {
+            // 补充记录键 <= 索引键时，先发补充记录，保证整体升序
+            take_extra = (cmp_index_key(extra_recs_[extra_idx_].second.data,
+                                        pend_idx_rec_->data) <= 0);
+        }
+        if (take_extra) {
+            rid_ = extra_recs_[extra_idx_].first;
+            rm_record_ = std::make_unique<RmRecord>(extra_recs_[extra_idx_].second);
+            ++extra_idx_;
+        } else {
+            rid_ = pend_idx_rid_;
+            rm_record_ = std::move(pend_idx_rec_);
+            pend_idx_valid_ = false;
+            load_pending_index();  // 补充索引流前瞻
+        }
+        ssi_do_point_read(rid_);
+    }
+
     /** Bug 8 修复：获取 rid 的 MVCC 可见版本，nullptr 表示不可见 */
     std::unique_ptr<RmRecord> get_mvcc_record(const Rid& rid) {
         if (context_ == nullptr || context_->mvcc_mgr_ == nullptr || context_->txn_ == nullptr) {
@@ -235,22 +332,14 @@ class IndexScanExecutor : public AbstractExecutor {
 
         if (already_begin_) {
             is_end_ = false;
+            build_extra_records();
             scan_ = std::make_unique<IxScan>(ih_, lower_, upper_, sm_manager_->get_bpm());
-            // 找到第一个符合条件的记录
-            while (!scan_->is_end()) {
-                rid_ = scan_->rid();
-                if (rid_.page_no < 1) { scan_->next(); continue; }  // 跳过无效Rid
-                rm_record_ = get_mvcc_record(rid_);
-                if (rm_record_ == nullptr) { scan_->next(); continue; }
-                if (conds_.empty() || cmp_conds(rm_record_.get(), conds_)) {
-                    ssi_do_point_read(rid_);
-                    return;
-                }
-                scan_->next();
-            }
-            is_end_ = true;
+            // 归并索引流与补充记录（升序），发射第一条
+            load_pending_index();
+            produce_merged();
             return;
         }
+        build_extra_records();
         
         // 用两个独立 buffer 分别保存下界键和上界键
         char* lower_key = new char[index_meta_.col_tot_len];
@@ -384,40 +473,16 @@ class IndexScanExecutor : public AbstractExecutor {
         // 创建扫描器
         scan_ = std::make_unique<IxScan>(ih_, lower_, upper_, sm_manager_->get_bpm());
         already_begin_ = true;
-        
-        // 找到第一个符合条件的记录
-        while (!scan_->is_end()) {
-            rid_ = scan_->rid();
-            if (rid_.page_no < 1) { scan_->next(); continue; }  // 跳过无效Rid
-            rm_record_ = get_mvcc_record(rid_);
-            if (rm_record_ == nullptr) { scan_->next(); continue; }
-            if (conds_.empty() || cmp_conds(rm_record_.get(), conds_)) {
-                ssi_do_point_read(rid_);
-                return;
-            }
-            scan_->next();
-        }
-        is_end_ = true;
+
+        // 归并索引流与补充记录（升序），发射第一条
+        load_pending_index();
+        produce_merged();
     }
 
 
     void nextTuple() override {
-        if (scan_->is_end()) {
-            is_end_ = true;
-            return;
-        }
-        
-        for (scan_->next(); !scan_->is_end(); scan_->next()) {
-            rid_ = scan_->rid();
-            if (rid_.page_no < 1) continue;  // 跳过无效Rid
-            rm_record_ = get_mvcc_record(rid_);
-            if (rm_record_ == nullptr) continue;
-            if (conds_.empty() || cmp_conds(rm_record_.get(), conds_)) {
-                ssi_do_point_read(rid_);
-                return;
-            }
-        }
-        is_end_ = true;
+        // 归并：继续从索引流前瞻与补充记录中取下一条
+        produce_merged();
     }
 
     std::unique_ptr<RmRecord> Next() override { 
