@@ -134,13 +134,14 @@ public:
             for (txn_id_t reader_id : readers_copy) {
                 if (reader_id == writer_txn_id) continue;
                 if (aborted_txns_.count(reader_id)) continue;
-                // Conservative SSI: if another active SER txn has read this record,
-                // the writer must abort immediately (no need for full dangerous structure).
-                return true;
+                add_rw_dep_nolock(reader_id, writer_txn_id);
+                if (check_dangerous_structure_nolock(writer_txn_id)) {
+                    return true;
+                }
             }
         }
 
-        // Check predicate reads: if this write matches another txn's predicate
+        // 检查2：其他事务的谓词读（仅当本次写入的记录确实满足该谓词时才建立依赖）
         for (auto& [reader_id, preds] : predicate_reads_) {
             if (reader_id == writer_txn_id) continue;
             if (aborted_txns_.count(reader_id)) continue;
@@ -148,18 +149,20 @@ public:
             bool matched = false;
             for (auto& pr : preds) {
                 if (pr.tab_name != tab_name) continue;
-                // Empty conditions = full table scan predicate, always matches
+                // 空条件 = 全表扫描谓词，恒匹配
                 if (pr.conditions.empty()) {
                     matched = true;
                     break;
                 }
-                if (pred_matcher && !pred_matcher(pr.conditions)) continue;
+                if (pred_matcher && !pred_matcher(pr.conditions)) continue;  // 记录不满足谓词，跳过
                 matched = true;
                 break;
             }
             if (matched) {
-                // Conservative SSI: predicate conflict -> abort writer
-                return true;
+                add_rw_dep_nolock(reader_id, writer_txn_id);
+                if (check_dangerous_structure_nolock(writer_txn_id)) {
+                    return true;
+                }
             }
         }
 
