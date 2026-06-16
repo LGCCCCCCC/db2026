@@ -55,27 +55,7 @@ class InsertExecutor : public AbstractExecutor {
             memcpy(rec.data + col.offset, val.raw->data, col.len);
         }
         // Insert into record file
-        // MVCC：避免复用被其他活跃事务“未提交删除”释放的物理 slot。否则会出现两类问题：
-        //   (1) 对本次新插入（不同逻辑记录）误报写写冲突而错误 abort；
-        //   (2) 该删除事务回滚时，原记录无法恢复到这个已被占用的 slot，导致数据丢失。
-        // 做法：若分配到的 slot 仍被未提交删除占用，则临时占住它（保持 bitmap 置位，
-        // 使下一次分配跳过），换下一个空闲 slot；最后再把这些临时占用的 slot 释放回空闲。
         rid_ = fh_->insert_record(rec.data, context_);
-        if (context_->mvcc_mgr_ != nullptr && context_->txn_ != nullptr &&
-            is_mvcc_level(context_->txn_->get_isolation_level())) {
-            std::vector<Rid> mvcc_blocked_slots;
-            while (!context_->mvcc_mgr_->check_insert_conflict(
-                       tab_name_, rid_,
-                       context_->txn_->get_transaction_id(),
-                       context_->txn_->get_start_ts(),
-                       context_->txn_->get_active_at_begin())) {
-                mvcc_blocked_slots.push_back(rid_);
-                rid_ = fh_->insert_record(rec.data, context_);
-            }
-            for (auto& blocked : mvcc_blocked_slots) {
-                fh_->delete_record(blocked, context_);  // 释放临时占用的 slot
-            }
-        }
         
         // Insert into index
         for(size_t i = 0; i < tab_.indexes.size(); ++i) {
@@ -110,9 +90,34 @@ class InsertExecutor : public AbstractExecutor {
             }
         }
         
+        // MVCC: 写写冲突检测 — 检查分配到的 rid 是否与其他活跃事务的 DELETE/INSERT 冲突
+        if (context_->mvcc_mgr_ != nullptr && context_->txn_ != nullptr &&
+            is_mvcc_level(context_->txn_->get_isolation_level())) {
+            bool ok = context_->mvcc_mgr_->check_insert_conflict(
+                tab_name_, rid_,
+                context_->txn_->get_transaction_id(),
+                context_->txn_->get_start_ts(),
+                context_->txn_->get_active_at_begin());
+            if (!ok) {
+                // 冲突：回滚物理插入和索引
+                for (auto &index : tab_.indexes) {
+                    auto ih = sm_manager_->ihs_.at(sm_manager_->get_ix_manager()->get_index_name(tab_name_, index.cols)).get();
+                    char* key = new char[index.col_tot_len];
+                    int offset = 0;
+                    for (size_t j = 0; j < (size_t)index.col_num; ++j) {
+                        memcpy(key + offset, rec.data + index.cols[j].offset, index.cols[j].len);
+                        offset += index.cols[j].len;
+                    }
+                    ih->delete_entry(key, context_->txn_);
+                    delete[] key;
+                }
+                fh_->delete_record(rid_, context_);
+                throw TransactionAbortException(context_->txn_->get_transaction_id(),
+                                                AbortReason::WRITE_WRITE_CONFLICT);
+            }
+        }
+        
         // MVCC: 创建新版本（在记录写操作之前，保证 abort 时版本链也会被清理）
-        // 注：上面分配 slot 时已通过 check_insert_conflict 的重试循环保证本 rid 不与
-        //     其他活跃事务的未提交删除/创建冲突，这里无需再做写写冲突判断。
         if (context_->mvcc_mgr_ != nullptr && context_->txn_ != nullptr &&
             is_mvcc_level(context_->txn_->get_isolation_level())) {
             context_->mvcc_mgr_->create_version(tab_name_, rid_, rec,

@@ -303,7 +303,8 @@ public:
                 // 检查删除者是否仍活跃（排除正�?aborting 的事务）
                 std::lock_guard<std::mutex> al(latch_);
                 if (active_txns_.count(ver.deleted_by) && aborting_txns_.count(ver.deleted_by) == 0) {
-                    return false;  // 其他活跃事务正在删除此位置 → slot 不可复用
+                    aborting_txns_.insert(txn_id);  // 立即标记自己 aborting，避免交叉冲突双 abort
+                    return false;  // 其他活跃事务正在删除此位置 → 冲突
                 }
             }
             // 检查是否有其他活跃事务的未提交创建
@@ -312,7 +313,8 @@ public:
                     // 未提交的创建 �?检查是否活跃（排除正在 aborting 的事务）
                     std::lock_guard<std::mutex> al(latch_);
                     if (active_txns_.count(ver.created_by) && aborting_txns_.count(ver.created_by) == 0) {
-                        return false;  // 其他活跃事务在此位置有未提交写入 → slot 不可复用
+                        aborting_txns_.insert(txn_id);  // 立即标记自己 aborting，避免交叉冲突双 abort
+                        return false;  // 其他活跃事务在此位置有未提交写入 → 冲突
                     }
                 }
             }
