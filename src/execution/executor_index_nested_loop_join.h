@@ -187,7 +187,7 @@ class IndexNestedLoopJoinExecutor : public AbstractExecutor {
         if (!invisible_writers.empty()) {
             bool danger = context_->ssi_mgr_->on_read(txn_id, right_tab_name_, invisible_writers);
             if (danger) {
-                throw TransactionAbortException(txn_id, AbortReason::DEADLOCK_PREVENTION);
+                throw TransactionAbortException(txn_id, AbortReason::SSI_DANGEROUS_STRUCTURE);
             }
         }
     }

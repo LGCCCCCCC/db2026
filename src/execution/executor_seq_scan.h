@@ -59,7 +59,7 @@ class SeqScanExecutor : public AbstractExecutor {
         if (ssi_track_predicate_read()) {
             if (context_ && context_->txn_) {
                 throw TransactionAbortException(context_->txn_->get_transaction_id(),
-                                                AbortReason::DEADLOCK_PREVENTION);
+                                                AbortReason::SSI_DANGEROUS_STRUCTURE);
             }
         }
 
@@ -97,7 +97,7 @@ class SeqScanExecutor : public AbstractExecutor {
             mvcc_current_rec_ = std::move(rec);
             if (ssi_track_read(rid_)) {
                 throw TransactionAbortException(context_->txn_->get_transaction_id(),
-                                                AbortReason::DEADLOCK_PREVENTION);
+                                                AbortReason::SSI_DANGEROUS_STRUCTURE);
             }
             return;
         }
@@ -111,7 +111,7 @@ class SeqScanExecutor : public AbstractExecutor {
             mvcc_current_rec_ = std::make_unique<RmRecord>(er_rec);
             if (ssi_track_read(rid_)) {
                 throw TransactionAbortException(context_->txn_->get_transaction_id(),
-                                                AbortReason::DEADLOCK_PREVENTION);
+                                                AbortReason::SSI_DANGEROUS_STRUCTURE);
             }
             return;
         }

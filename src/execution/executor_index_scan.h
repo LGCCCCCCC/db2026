@@ -202,7 +202,7 @@ class IndexScanExecutor : public AbstractExecutor {
         if (!invisible_writers.empty()) {
             bool danger = context_->ssi_mgr_->on_read(txn_id, tab_name_, invisible_writers);
             if (danger) {
-                throw TransactionAbortException(txn_id, AbortReason::DEADLOCK_PREVENTION);
+                throw TransactionAbortException(txn_id, AbortReason::SSI_DANGEROUS_STRUCTURE);
             }
         }
     }
@@ -228,7 +228,7 @@ class IndexScanExecutor : public AbstractExecutor {
                     context_->txn_->get_transaction_id(), tab_name_, invisible_writers);
                 if (danger) {
                     throw TransactionAbortException(context_->txn_->get_transaction_id(),
-                                                    AbortReason::DEADLOCK_PREVENTION);
+                                                    AbortReason::SSI_DANGEROUS_STRUCTURE);
                 }
             }
         }

@@ -113,7 +113,7 @@ class InsertExecutor : public AbstractExecutor {
                 }
                 fh_->delete_record(rid_, context_);
                 throw TransactionAbortException(context_->txn_->get_transaction_id(),
-                                                AbortReason::DEADLOCK_PREVENTION);
+                                                AbortReason::WRITE_WRITE_CONFLICT);
             }
         }
         
@@ -145,7 +145,7 @@ class InsertExecutor : public AbstractExecutor {
                 });
             if (danger) {
                 throw TransactionAbortException(context_->txn_->get_transaction_id(),
-                                                AbortReason::DEADLOCK_PREVENTION);
+                                                AbortReason::SSI_DANGEROUS_STRUCTURE);
             }
         }
         

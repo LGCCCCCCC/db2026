@@ -126,7 +126,13 @@ struct std::hash<LockDataId> {
 };
 
 /* 事务回滚原因 */
-enum class AbortReason { LOCK_ON_SHIRINKING = 0, UPGRADE_CONFLICT, DEADLOCK_PREVENTION };
+enum class AbortReason {
+    LOCK_ON_SHIRINKING = 0,
+    UPGRADE_CONFLICT,
+    DEADLOCK_PREVENTION,
+    WRITE_WRITE_CONFLICT,      // MVCC 同一记录上的写写冲突（SI/SER 通用）
+    SSI_DANGEROUS_STRUCTURE    // SER 下新增 rw 反依赖形成 SSI 危险结构
+};
 
 /* 事务回滚异常，在rmdb.cpp中进行处理 */
 class TransactionAbortException : public std::exception {
@@ -153,6 +159,16 @@ class TransactionAbortException : public std::exception {
 
             case AbortReason::DEADLOCK_PREVENTION: {
                 return "Transaction " + std::to_string(txn_id_) + " aborted for deadlock prevention\n";
+            } break;
+
+            case AbortReason::WRITE_WRITE_CONFLICT: {
+                return "Transaction " + std::to_string(txn_id_) +
+                       " aborted due to write-write conflict\n";
+            } break;
+
+            case AbortReason::SSI_DANGEROUS_STRUCTURE: {
+                return "Transaction " + std::to_string(txn_id_) +
+                       " aborted due to SSI dangerous structure\n";
             } break;
 
             default: {
