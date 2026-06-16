@@ -150,6 +150,22 @@ public:
         txn_versions_[txn_id].emplace_back(tab_name, rid);
     }
 
+    // 检测到写写冲突时调用：在仍持有 version_latch_ 的临界区内立即把当前事务
+    // 标记为 aborting，并返回 false。
+    //
+    // 作用：mark_delete / check_insert_conflict 全程持有同一把全局 version_latch_，
+    // 因此所有写写冲突检测是串行执行的。交叉更新场景下（T1 改 A、T2 改 B，再各自
+    // 交叉去改对方记录），若不在此处立即标记 aborting，先检测到冲突的事务在释放
+    // version_latch_ 后、真正进入 abort() 之前，另一个事务可能把它仍当作活跃冲突方，
+    // 导致两个事务同时回滚。这里在持锁期间标记 aborting，可保证后一次（被 latch 串行化的）
+    // 冲突检测看到本事务即将回滚，从而只回滚“执行该冲突写语句的当前事务”，另一个事务成功。
+    // 注意：调用点未持有 latch_（is_active_realtime lambda 已释放），可在此安全加锁。
+    bool ww_conflict_abort(txn_id_t txn_id) {
+        std::lock_guard<std::mutex> al(latch_);
+        aborting_txns_.insert(txn_id);
+        return false;
+    }
+
     // DELETE / UPDATE 前：标记旧版本被当前事务删除
     // old_data 用于在版本链为空时保存旧数据快照
     // 返回 false = 写写冲突（调用方需 abort 当前事务）
@@ -201,7 +217,7 @@ public:
                 if (is_active_realtime(ver.deleted_by)) {
                     // 其他活跃事务正在删除该记录 → 写写冲突
                     // 采用 No-Wait 死锁预防策略：写请求被拒绝则立即中止当前事务
-                    return false;
+                    return ww_conflict_abort(txn_id);
                 }
                 // 删除者已不活跃或正在 aborting：检查是否真的提交了
                 if (ver.delete_ts == INVALID_TS) {
@@ -212,11 +228,11 @@ public:
                 } else {
                     // 其他事务已提交删除：检查删除是否在本事务开始之后发生
                     if (ver.delete_ts >= start_ts) {
-                        return false;
+                        return ww_conflict_abort(txn_id);
                     }
                     // 检查该删除事务是否在本事务开始时还活跃（后来提交了）
                     if (active_at_begin.count(ver.deleted_by)) {
-                        return false;
+                        return ww_conflict_abort(txn_id);
                     }
                     continue;  // 已提交且在本事务快照之前的删除，跳过
                 }
@@ -226,7 +242,7 @@ public:
             if (ver.created_by != INVALID_TXN_ID && ver.created_by != txn_id &&
                 is_active_realtime(ver.created_by)) {
                 // 另一个活跃事务未提交的写入 → 写写冲突
-                return false;
+                return ww_conflict_abort(txn_id);
             }
 
             // 如果版本未提交（create_ts==INVALID）且创建者已不活跃，说明创建者已 abort
@@ -238,7 +254,7 @@ public:
 
             // 已提交版本：检查是否在本事务开始之后提交（或同时提交）
             if (ver.create_ts != INVALID_TS && ver.create_ts != 0 && ver.create_ts >= start_ts) {
-                return false;
+                return ww_conflict_abort(txn_id);
             }
 
             // active_at_begin：开始时活跃、之后提交（create_ts 必须有效才是真的提交）
@@ -246,7 +262,7 @@ public:
                 ver.create_ts != INVALID_TS &&
                 active_at_begin.count(ver.created_by) &&
                 !is_active_realtime(ver.created_by)) {
-                return false;
+                return ww_conflict_abort(txn_id);
             }
 
             // 无冲突，标记删除
@@ -287,7 +303,8 @@ public:
                 // 检查删除者是否仍活跃（排除正�?aborting 的事务）
                 std::lock_guard<std::mutex> al(latch_);
                 if (active_txns_.count(ver.deleted_by) && aborting_txns_.count(ver.deleted_by) == 0) {
-                    return false;  // 其他活跃事务正在删除此位�?�?冲突
+                    aborting_txns_.insert(txn_id);  // 立即标记自己 aborting，避免交叉冲突双 abort
+                    return false;  // 其他活跃事务正在删除此位置 → 冲突
                 }
             }
             // 检查是否有其他活跃事务的未提交创建
@@ -296,7 +313,8 @@ public:
                     // 未提交的创建 �?检查是否活跃（排除正在 aborting 的事务）
                     std::lock_guard<std::mutex> al(latch_);
                     if (active_txns_.count(ver.created_by) && aborting_txns_.count(ver.created_by) == 0) {
-                        return false;  // 其他活跃事务在此位置有未提交写入 �?冲突
+                        aborting_txns_.insert(txn_id);  // 立即标记自己 aborting，避免交叉冲突双 abort
+                        return false;  // 其他活跃事务在此位置有未提交写入 → 冲突
                     }
                 }
             }
