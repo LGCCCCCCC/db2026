@@ -75,10 +75,13 @@ void TransactionManager::commit(Transaction* txn, LogManager* log_manager) {
     }
     
     // MVCC: 分配提交时间戳并提交所有版本
+    // 重要：必须先 commit_versions（设置 create_ts/delete_ts）再 remove_active_txn。
+    // 否则有竞态：在 remove 后、commit 前，并发事务的 mark_delete 会看到
+    // "create_ts == INVALID_TS 且 created_by 不活跃"的版本，误判为已 abort 版本而跳过，
+    // 导致写写冲突漏检（Lost Update）。
     timestamp_t commit_ts = mvcc_manager_.alloc_commit_ts();
-    // 先移除活跃事务记录，再 commit_versions（使得 commit_versions 中判断无并发时准确）
-    mvcc_manager_.remove_active_txn(txn->get_transaction_id());
     mvcc_manager_.commit_versions(txn->get_transaction_id(), commit_ts);
+    mvcc_manager_.remove_active_txn(txn->get_transaction_id());
 
     // MVCC GC: 每隔一定数量的提交才触发一次
     {

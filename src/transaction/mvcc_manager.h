@@ -330,7 +330,11 @@ public:
         bool no_concurrent_txns;
         {
             std::lock_guard<std::mutex> al(latch_);
-            no_concurrent_txns = active_txns_.empty();
+            // 检查是否只剩提交者自己（或无人）在活跃事务列表中
+            // 因为 commit_versions 现在在 remove_active_txn 之前调用，
+            // 所以提交者自己仍在 active_txns_ 中，需要排除自己
+            no_concurrent_txns = (active_txns_.size() <= 1 &&
+                                  (active_txns_.empty() || active_txns_.count(txn_id) > 0));
         }
 
         // 通过反向索引快速定位该事务操作过的 (tab_name, rid)
@@ -535,9 +539,9 @@ public:
     }
 
     /**
-     * 收集本表�?物理上已不存在但对当前事务快照仍可见"的记录�?
+     * 收集本表"物理上已不存在但对当前事务快照仍可见"的记录。
      * 用于补充 SeqScan：当其他事务删除并提交了某记录，物理 slot 已释放，
-     * 但当前事务（旧快照）�?MVCC 规则仍应看到该记录�?
+     * 但当前事务（旧快照）按 MVCC 规则仍应看到该记录。
      *
      * @param is_present 回调：判断某 rid 是否物理存在（物理存在的由普通扫描负责）
      */
@@ -548,7 +552,7 @@ public:
         std::lock_guard<std::mutex> lock(version_latch_);
         std::vector<std::pair<Rid, RmRecord>> result;
         auto di = deleted_rids_.find(tab_name);
-        if (di == deleted_rids_.end()) return result;  // 本表无任何删除，快速返�?
+        if (di == deleted_rids_.end()) return result;  // 本表无任何删除，快速返回
         auto it = version_store_.find(tab_name);
         if (it == version_store_.end()) return result;
         for (const Rid& rid : di->second) {
@@ -561,6 +565,50 @@ public:
             int vis = compute_visible_nolock(versions, txn_id, start_ts, active_at_begin, rec);
             if (vis == 1 && rec != nullptr) {
                 result.emplace_back(rid, *rec);
+            }
+        }
+        return result;
+    }
+
+    /**
+     * 收集本表中"物理存在但 MVCC 可见版本与物理数据不同"的记录（索引键被并发 UPDATE 修改）。
+     * 用于补充 IndexScan：当并发事务 UPDATE 修改了索引键字段但未提交时，
+     * 旧索引条目已被移除（新索引条目已插入），索引扫描无法通过旧键定位到该记录。
+     * 此函数返回的是 MVCC 可见的旧版本数据，调用方需过滤谓词并归并到结果集中。
+     *
+     * @param is_present 回调：判断某 rid 是否物理存在
+     * @param get_physical 回调：获取某 rid 的物理记录数据（用于比较是否与 MVCC 版本不同）
+     */
+    std::vector<std::pair<Rid, RmRecord>> get_visible_updated_records(
+            const std::string& tab_name, txn_id_t txn_id,
+            timestamp_t start_ts, const std::set<txn_id_t>& active_at_begin,
+            const std::function<bool(const Rid&)>& is_present,
+            const std::function<std::unique_ptr<RmRecord>(const Rid&)>& get_physical) {
+        std::lock_guard<std::mutex> lock(version_latch_);
+        std::vector<std::pair<Rid, RmRecord>> result;
+        auto it = version_store_.find(tab_name);
+        if (it == version_store_.end()) return result;
+
+        // 遍历该表所有有版本链的 rid
+        for (auto& [rid, versions] : it->second) {
+            if (versions.empty()) continue;
+            // 只关心物理存在的记录（物理不存在的由 get_visible_absent_records 处理）
+            if (!is_present(rid)) continue;
+
+            // 计算 MVCC 可见版本
+            std::unique_ptr<RmRecord> mvcc_rec;
+            int vis = compute_visible_nolock(versions, txn_id, start_ts, active_at_begin, mvcc_rec);
+            if (vis != 1 || mvcc_rec == nullptr) continue;
+
+            // 获取物理记录进行比较
+            auto phys_rec = get_physical(rid);
+            if (phys_rec == nullptr) continue;
+
+            // 如果 MVCC 可见版本与物理记录数据不同，说明有并发 UPDATE 修改了该记录
+            // 将 MVCC 旧版本加入结果，供索引扫描补充
+            if (mvcc_rec->size != phys_rec->size ||
+                memcmp(mvcc_rec->data, phys_rec->data, mvcc_rec->size) != 0) {
+                result.emplace_back(rid, *mvcc_rec);
             }
         }
         return result;

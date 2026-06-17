@@ -17,6 +17,7 @@ See the Mulan PSL v2 for more details. */
 #include "transaction/mvcc_manager.h"
 #include "transaction/ssi_manager.h"
 #include "transaction/txn_defs.h"
+#include <iostream>
 
 class UpdateExecutor : public AbstractExecutor {
    private:

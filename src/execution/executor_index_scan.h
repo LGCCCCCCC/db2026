@@ -189,23 +189,46 @@ class IndexScanExecutor : public AbstractExecutor {
 
     // 构建补充记录集合：物理上已不存在但对当前快照仍可见的记录（仅 MVCC 级别）。
     // 修复"未提交删除把索引项摘除后，索引扫描漏读快照可见记录"的问题。
+    // 同时收集"物理存在但索引键被并发 UPDATE 修改"的记录（旧键被移除、新键插入，
+    // 导致按旧键范围扫描时无法命中），将 MVCC 旧版本补充到结果集中。
     // 这里预先按谓词过滤并按索引键升序排序，便于与索引流归并。
     void build_extra_records() {
         extra_recs_.clear();
         extra_idx_ = 0;
         if (context_ == nullptr || context_->mvcc_mgr_ == nullptr || context_->txn_ == nullptr) return;
         if (!is_mvcc_level(context_->txn_->get_isolation_level())) return;
-        auto recs = context_->mvcc_mgr_->get_visible_absent_records(
+
+        // 1. 物理不存在但快照可见的记录（被并发 DELETE 的）
+        auto absent_recs = context_->mvcc_mgr_->get_visible_absent_records(
             tab_name_,
             context_->txn_->get_transaction_id(),
             context_->txn_->get_start_ts(),
             context_->txn_->get_active_at_begin(),
             [this](const Rid& r) { return fh_->is_record(r); });
-        for (auto& pr : recs) {
+        for (auto& pr : absent_recs) {
             if (conds_.empty() || cmp_conds(&pr.second, conds_)) {
                 extra_recs_.push_back(std::move(pr));
             }
         }
+
+        // 2. 物理存在但索引键被并发 UPDATE 修改的记录（MVCC 旧版本与物理数据不同）
+        auto updated_recs = context_->mvcc_mgr_->get_visible_updated_records(
+            tab_name_,
+            context_->txn_->get_transaction_id(),
+            context_->txn_->get_start_ts(),
+            context_->txn_->get_active_at_begin(),
+            [this](const Rid& r) { return fh_->is_record(r); },
+            [this](const Rid& r) -> std::unique_ptr<RmRecord> {
+                try { return fh_->get_record(r, nullptr); } catch (...) { return nullptr; }
+            });
+        for (auto& pr : updated_recs) {
+            if (conds_.empty() || cmp_conds(&pr.second, conds_)) {
+                // 去重：如果该 rid 已经在索引流中被 get_mvcc_record 正确还原，
+                // 则不需要重复添加（通过标记在 produce_merged 中去重）
+                extra_recs_.push_back(std::move(pr));
+            }
+        }
+
         std::sort(extra_recs_.begin(), extra_recs_.end(),
                   [this](const std::pair<Rid, RmRecord>& x, const std::pair<Rid, RmRecord>& y) {
                       return cmp_index_key(x.second.data, y.second.data) < 0;
@@ -232,33 +255,41 @@ class IndexScanExecutor : public AbstractExecutor {
     // 归并发射：在“索引流前瞻”与“补充记录”两路升序流中取较小键的一条，
     // 设置 rm_record_/rid_ 并记录 SSI 点读；两路都耗尽则置 is_end_。
     void produce_merged() {
-        bool have_extra = (extra_idx_ < extra_recs_.size());
-        if (!pend_idx_valid_ && !have_extra) {
-            rm_record_ = nullptr;
-            is_end_ = true;
+        while (true) {
+            bool have_extra = (extra_idx_ < extra_recs_.size());
+            if (!pend_idx_valid_ && !have_extra) {
+                rm_record_ = nullptr;
+                is_end_ = true;
+                return;
+            }
+            bool take_extra;
+            if (!pend_idx_valid_) {
+                take_extra = true;
+            } else if (!have_extra) {
+                take_extra = false;
+            } else {
+                // 同一 rid 去重：如果索引流和补充记录指向同一 rid，跳过补充记录
+                if (pend_idx_rid_ == extra_recs_[extra_idx_].first) {
+                    ++extra_idx_;
+                    continue;  // 重新循环，用索引流的版本
+                }
+                // 补充记录键 <= 索引键时，先发补充记录，保证整体升序
+                take_extra = (cmp_index_key(extra_recs_[extra_idx_].second.data,
+                                            pend_idx_rec_->data) <= 0);
+            }
+            if (take_extra) {
+                rid_ = extra_recs_[extra_idx_].first;
+                rm_record_ = std::make_unique<RmRecord>(extra_recs_[extra_idx_].second);
+                ++extra_idx_;
+            } else {
+                rid_ = pend_idx_rid_;
+                rm_record_ = std::move(pend_idx_rec_);
+                pend_idx_valid_ = false;
+                load_pending_index();  // 补充索引流前瞻
+            }
+            ssi_do_point_read(rid_);
             return;
         }
-        bool take_extra;
-        if (!pend_idx_valid_) {
-            take_extra = true;
-        } else if (!have_extra) {
-            take_extra = false;
-        } else {
-            // 补充记录键 <= 索引键时，先发补充记录，保证整体升序
-            take_extra = (cmp_index_key(extra_recs_[extra_idx_].second.data,
-                                        pend_idx_rec_->data) <= 0);
-        }
-        if (take_extra) {
-            rid_ = extra_recs_[extra_idx_].first;
-            rm_record_ = std::make_unique<RmRecord>(extra_recs_[extra_idx_].second);
-            ++extra_idx_;
-        } else {
-            rid_ = pend_idx_rid_;
-            rm_record_ = std::move(pend_idx_rec_);
-            pend_idx_valid_ = false;
-            load_pending_index();  // 补充索引流前瞻
-        }
-        ssi_do_point_read(rid_);
     }
 
     /** Bug 8 修复：获取 rid 的 MVCC 可见版本，nullptr 表示不可见 */
