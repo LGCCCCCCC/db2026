@@ -176,7 +176,6 @@ void RecoveryManager::redo() {
                     // （索引 insert_entry 在 key 重复时幂等安全，处理数据已持久化但索引丢失的情况）
                     insert_into_indexes(sm_manager_, tab_name,
                                         log_rec.rid_, log_rec.insert_value_.data);
-                    std::cerr << "[Recovery] redo INSERT txn=" << entry.txn_id << std::endl;
                     break;
                 }
                 case LogType::DELETE: {
@@ -192,7 +191,6 @@ void RecoveryManager::redo() {
                         // slot 仍有记录，说明物理删除未持久化，执行删除
                         fh->delete_record(log_rec.rid_, nullptr);
                     }
-                    std::cerr << "[Recovery] redo DELETE txn=" << entry.txn_id << std::endl;
                     break;
                 }
                 case LogType::UPDATE: {
@@ -215,7 +213,6 @@ void RecoveryManager::redo() {
                         insert_into_indexes(sm_manager_, tab_name,
                                             log_rec.rid_, log_rec.new_value_.data);
                     }
-                    std::cerr << "[Recovery] redo UPDATE txn=" << entry.txn_id << std::endl;
                     break;
                 }
                 default:
@@ -257,7 +254,6 @@ void RecoveryManager::undo() {
                     if (is_record_safe(buffer_pool_manager_, fh, log_rec.rid_)) {
                         fh->delete_record(log_rec.rid_, nullptr);
                     }
-                    std::cerr << "[Recovery] undo INSERT txn=" << entry.txn_id << std::endl;
                     break;
                 }
                 case LogType::DELETE: {
@@ -274,7 +270,6 @@ void RecoveryManager::undo() {
                         insert_into_indexes(sm_manager_, tab_name,
                                             log_rec.rid_, log_rec.delete_value_.data);
                     }
-                    std::cerr << "[Recovery] undo DELETE txn=" << entry.txn_id << std::endl;
                     break;
                 }
                 case LogType::UPDATE: {
@@ -291,7 +286,6 @@ void RecoveryManager::undo() {
                         insert_into_indexes(sm_manager_, tab_name,
                                             log_rec.rid_, log_rec.old_value_.data);
                     }
-                    std::cerr << "[Recovery] undo UPDATE txn=" << entry.txn_id << std::endl;
                     break;
                 }
                 default:
