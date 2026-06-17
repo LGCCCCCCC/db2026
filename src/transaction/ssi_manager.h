@@ -115,11 +115,11 @@ public:
 
     /**
      * 写操作时：检查是否有其他 SER 事务读过被写记录（或其谓词覆盖被写记录）
-     * → 建立 reader ->rw current_writer
+     * → 如果有，直接 abort 当前写入者（保守策略：写触碰读 = abort 写入者）
      *
      * @param pred_matcher 回调：判断本次写入的记录是否满足给定谓词条件
      *                     （由执行器提供，使用表元数据精确匹配）
-     * @return true = 形成 SSI 危险结构，需要 abort 当前事务
+     * @return true = 当前写入者需要 abort
      */
     bool on_write(txn_id_t writer_txn_id, const std::string& tab_name, const Rid& rid,
                   const std::function<bool(const std::vector<Condition>&)>& pred_matcher) {
@@ -130,38 +130,27 @@ public:
         auto rec_key = std::make_pair(tab_name, rid);
         auto readers_it = record_readers_.find(rec_key);
         if (readers_it != record_readers_.end()) {
-            auto readers_copy = readers_it->second;
-            for (txn_id_t reader_id : readers_copy) {
+            for (txn_id_t reader_id : readers_it->second) {
                 if (reader_id == writer_txn_id) continue;
                 if (aborted_txns_.count(reader_id)) continue;
-                add_rw_dep_nolock(reader_id, writer_txn_id);
-                if (check_dangerous_structure_nolock(writer_txn_id)) {
-                    return true;
-                }
+                // 保守策略：有其他事务读过此记录 → 写入者 abort
+                return true;
             }
         }
 
-        // 检查2：其他事务的谓词读（仅当本次写入的记录确实满足该谓词时才建立依赖）
+        // 检查2：其他事务的谓词读（仅当本次写入的记录确实满足该谓词时才算冲突）
         for (auto& [reader_id, preds] : predicate_reads_) {
             if (reader_id == writer_txn_id) continue;
             if (aborted_txns_.count(reader_id)) continue;
 
-            bool matched = false;
             for (auto& pr : preds) {
                 if (pr.tab_name != tab_name) continue;
                 // 空条件 = 全表扫描谓词，恒匹配
                 if (pr.conditions.empty()) {
-                    matched = true;
-                    break;
+                    return true;  // 保守策略：写入者 abort
                 }
-                if (pred_matcher && !pred_matcher(pr.conditions)) continue;  // 记录不满足谓词，跳过
-                matched = true;
-                break;
-            }
-            if (matched) {
-                add_rw_dep_nolock(reader_id, writer_txn_id);
-                if (check_dangerous_structure_nolock(writer_txn_id)) {
-                    return true;
+                if (pred_matcher && pred_matcher(pr.conditions)) {
+                    return true;  // 记录满足谓词 → 写入者 abort
                 }
             }
         }
@@ -171,12 +160,10 @@ public:
 
     /**
      * 读操作时：检查是否有其他 SER 事务已写入（但对本事务快照不可见）会改变本次读结果
-     * → 建立 current_reader ->rw writer
+     * → 建立 current_reader ->rw writer 依赖，然后检查危险结构
      *
-     * @param reader_txn_id     当前读事务
-     * @param tab_name          读的表
-     * @param invisible_writers 对本事务快照不可见的写入者集合（由 MvccManager 提供）
-     * @return true = 形成 SSI 危险结构，需要 abort 当前事务
+     * 注意：读端不采用保守策略（不直接 abort 读者），因为可能产生额外 abort。
+     * 只有当形成完整的两条连续 rw 反依赖链时才 abort。
      */
     bool on_read(txn_id_t reader_txn_id, const std::string& tab_name,
                  const std::set<txn_id_t>& invisible_writers) {

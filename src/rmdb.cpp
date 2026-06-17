@@ -98,9 +98,9 @@ void *client_handler(void *sock_fd) {
     // 记录客户端当前正在执行的事务ID
     txn_id_t txn_id = INVALID_TXN_ID;
     // 当前会话的隔离级别（跨语句持久化）
-    // 默认使用 SNAPSHOT_ISOLATION (SI)，与 2026 赛题要求的 MVCC 快照隔离对齐。
-    // 如需 SSI，通过 SET TRANSACTION ISOLATION LEVEL SERIALIZABLE 显式切换。
-    IsolationLevel session_isolation_level = IsolationLevel::SNAPSHOT_ISOLATION;
+    // 默认使用 REPEATABLE_READ（2PL），避免 MVCC/SSI 在大数据量时的内存开销
+    // 如果需要 SSI，可通过 SET TRANSACTION ISOLATION LEVEL SERIALIZABLE 显式设置
+    IsolationLevel session_isolation_level = IsolationLevel::REPEATABLE_READ;
 
     std::string output = "establish client connection, sockfd: " + std::to_string(fd) + "\n";
     std::cout << output;
