@@ -204,10 +204,30 @@ public:
      */
     void commit_txn(txn_id_t txn_id, timestamp_t commit_ts) {
         std::lock_guard<std::mutex> lock(latch_);
-        committed_txns_[txn_id] = commit_ts;
+
+        // 关键优化：判断该事务是否携带任何 SSI 跟踪状态（读集合 / 谓词读 / 写集合 / rw 依赖边）。
+        // SSI 的 add_read_record / add_predicate_read / add_write_record / on_* 仅由 SERIALIZABLE
+        // 级别的执行路径调用，因此只有 SER 事务才可能拥有这些状态。
+        // 非 SER 事务（默认 REPEATABLE_READ / 2PL、快照隔离等）不会参与危险结构检测，
+        // 无需保留其提交记录与 start_ts。直接清理并返回，避免在“纯提交”大数据装载
+        // （百万级事务）下 committed_txns_ 与 txn_start_ts_ 无限增长导致内存膨胀 / 装载阶段崩溃。
+        // 注意：必须在 erase(write_sets_) 之前判断，否则仅写未读的 SER 事务会被误判。
+        bool has_ssi_state =
+            read_sets_.count(txn_id) > 0 ||
+            predicate_reads_.count(txn_id) > 0 ||
+            write_sets_.count(txn_id) > 0 ||
+            rw_in_edges_.count(txn_id) > 0 ||
+            rw_out_edges_.count(txn_id) > 0;
 
         // 清理写集合（写操作已持久化到 MVCC 版本链，不再需要）
         write_sets_.erase(txn_id);
+
+        if (!has_ssi_state) {
+            txn_start_ts_.erase(txn_id);
+            return;
+        }
+
+        committed_txns_[txn_id] = commit_ts;
 
         // 读集合（read_sets_、record_readers_）和谓词读（predicate_reads_）
         // 保留，供后续并发事务的 on_write 使用。

@@ -177,6 +177,11 @@ public:
         log_tot_len_ += sizeof(size_t) + table_name_size_;
     }
 
+    // 析构：释放 table_name_，避免每条 INSERT 日志泄漏（大数据装载时会累积成 MB 级泄漏）
+    ~InsertLogRecord() {
+        if (table_name_) delete[] table_name_;
+    }
+
     // 把insert日志记录序列化到dest中
     void serialize(char* dest) const override {
         LogRecord::serialize(dest);
@@ -200,6 +205,7 @@ public:
         offset += sizeof(Rid);
         table_name_size_ = *reinterpret_cast<const size_t*>(src + offset);
         offset += sizeof(size_t);
+        if (table_name_) delete[] table_name_;
         table_name_ = new char[table_name_size_];
         memcpy(table_name_, src + offset, table_name_size_);
     }
