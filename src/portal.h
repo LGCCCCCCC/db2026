@@ -139,20 +139,16 @@ class Portal
                 {
                     std::unique_ptr<AbstractExecutor> scan= convert_plan_executor(x->subplan_, context);
                     std::vector<Rid> rids;
-                    // SSI (SERIALIZABLE): UPDATE 的 scan 必须记录读集合（谓词读+点读），
-                    // 因为 WHERE 子句的隐式读是写偏序检测的依据。
-                    // SI (SNAPSHOT_ISOLATION): 不需要记录读，只检测写写冲突。
-                    bool is_ser = (context->txn_ != nullptr &&
-                                   context->txn_->get_isolation_level() == IsolationLevel::SERIALIZABLE);
-                    if (!is_ser) {
-                        context->ssi_no_read_track_ = true;
-                    }
+                    // 按题目语义：只有 SELECT 保存读信息并做读端依赖检查。
+                    // UPDATE 的 WHERE 扫描不计入读集合、不做读端检查，UPDATE 只做写端检查
+                    // （on_write: reader -> rw current_writer，比较更新前/后记录与他人保存的读）。
+                    // 因此收集 rid 的扫描期间一律禁用 SSI 读跟踪（SI/SER 均如此）。
+                    bool prev_no_track = context->ssi_no_read_track_;
+                    context->ssi_no_read_track_ = true;
                     for (scan->beginTuple(); !scan->is_end(); scan->nextTuple()) {
                         rids.push_back(scan->rid());
                     }
-                    if (!is_ser) {
-                        context->ssi_no_read_track_ = false;
-                    }
+                    context->ssi_no_read_track_ = prev_no_track;
                     std::unique_ptr<AbstractExecutor> root =std::make_unique<UpdateExecutor>(sm_manager_, 
                                                             x->tab_name_, x->set_clauses_, x->conds_, rids, context);
                     return std::make_shared<PortalStmt>(PORTAL_DML_WITHOUT_SELECT, std::vector<TabCol>(), std::move(root), plan);
@@ -161,18 +157,14 @@ class Portal
                 {
                     std::unique_ptr<AbstractExecutor> scan= convert_plan_executor(x->subplan_, context);
                     std::vector<Rid> rids;
-                    // SSI: DELETE 的 scan 也必须记录读集合
-                    bool is_ser = (context->txn_ != nullptr &&
-                                   context->txn_->get_isolation_level() == IsolationLevel::SERIALIZABLE);
-                    if (!is_ser) {
-                        context->ssi_no_read_track_ = true;
-                    }
+                    // 按题目语义：DELETE 的 WHERE 扫描同样不保存读、不做读端检查，
+                    // DELETE 只做写端检查（on_write，比较被删除前的旧记录与他人保存的读）。
+                    bool prev_no_track = context->ssi_no_read_track_;
+                    context->ssi_no_read_track_ = true;
                     for (scan->beginTuple(); !scan->is_end(); scan->nextTuple()) {
                         rids.push_back(scan->rid());
                     }
-                    if (!is_ser) {
-                        context->ssi_no_read_track_ = false;
-                    }
+                    context->ssi_no_read_track_ = prev_no_track;
 
                     std::unique_ptr<AbstractExecutor> root =
                         std::make_unique<DeleteExecutor>(sm_manager_, x->tab_name_, x->conds_, rids, context);
