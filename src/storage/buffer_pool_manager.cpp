@@ -271,7 +271,11 @@ void BufferPoolManager::flush_all_pages(int fd) {
     
     for (size_t i = 0; i < pool_size_; i++) {
         Page* page = &pages_[i];
-        if (page->get_page_id().fd == fd && page->get_page_id().page_no != INVALID_PAGE_ID) {
+        if (page->get_page_id().fd == fd && page->get_page_id().page_no != INVALID_PAGE_ID
+            && page->is_dirty()) {
+            // 只刷脏页：干净页与磁盘内容一致，无需重写。
+            // 静态检查点每次都重写全部页会造成几百 MB 的冗余 I/O（每次 ~十几秒停顿），
+            // 只刷脏页可把单次检查点开销降一个数量级。
             disk_manager_->write_page(page->get_page_id().fd, page->get_page_id().page_no, 
                                      page->get_data(), PAGE_SIZE);
             page->is_dirty_ = false;
