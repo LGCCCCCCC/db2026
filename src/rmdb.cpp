@@ -281,11 +281,6 @@ void *client_handler(void *sock_fd) {
         if (active_txn != nullptr &&
             active_txn->get_state() != TransactionState::COMMITTED &&
             active_txn->get_state() != TransactionState::ABORTED) {
-            // 与语句级并发控制保持一致：MVCC 级别下在串行锁内回滚
-            std::unique_lock<std::mutex> cleanup_lock(txn_manager->get_stmt_cc_latch(), std::defer_lock);
-            if (is_mvcc_level(active_txn->get_isolation_level())) {
-                cleanup_lock.lock();
-            }
             txn_manager->abort(active_txn, log_manager.get());
         }
         txn_manager->cleanup_txn(txn_id);

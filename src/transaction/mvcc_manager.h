@@ -28,6 +28,7 @@
 #include <atomic>
 #include <memory>
 #include <string>
+#include <cstring>
 #include <algorithm>
 #include <unordered_map>
 #include <limits>
@@ -584,31 +585,34 @@ public:
             timestamp_t start_ts, const std::set<txn_id_t>& active_at_begin,
             const std::function<bool(const Rid&)>& is_present,
             const std::function<std::unique_ptr<RmRecord>(const Rid&)>& get_physical) {
-        std::lock_guard<std::mutex> lock(version_latch_);
+        // 第一阶段：在持有 version_latch_ 时，收集所有候选 rid 及其 MVCC 可见版本
+        // 不在锁内做 I/O，避免持锁时间过长
+        std::vector<std::pair<Rid, RmRecord>> candidates;
+        {
+            std::lock_guard<std::mutex> lock(version_latch_);
+            auto it = version_store_.find(tab_name);
+            if (it == version_store_.end()) return {};
+
+            for (auto& [rid, versions] : it->second) {
+                if (versions.empty()) continue;
+                if (!is_present(rid)) continue;
+
+                std::unique_ptr<RmRecord> mvcc_rec;
+                int vis = compute_visible_nolock(versions, txn_id, start_ts, active_at_begin, mvcc_rec);
+                if (vis != 1 || mvcc_rec == nullptr) continue;
+
+                candidates.emplace_back(rid, *mvcc_rec);
+            }
+        }
+
+        // 第二阶段：在释放 version_latch_ 后，比较物理数据（可能涉及 I/O）
         std::vector<std::pair<Rid, RmRecord>> result;
-        auto it = version_store_.find(tab_name);
-        if (it == version_store_.end()) return result;
-
-        // 遍历该表所有有版本链的 rid
-        for (auto& [rid, versions] : it->second) {
-            if (versions.empty()) continue;
-            // 只关心物理存在的记录（物理不存在的由 get_visible_absent_records 处理）
-            if (!is_present(rid)) continue;
-
-            // 计算 MVCC 可见版本
-            std::unique_ptr<RmRecord> mvcc_rec;
-            int vis = compute_visible_nolock(versions, txn_id, start_ts, active_at_begin, mvcc_rec);
-            if (vis != 1 || mvcc_rec == nullptr) continue;
-
-            // 获取物理记录进行比较
+        for (auto& [rid, mvcc_rec] : candidates) {
             auto phys_rec = get_physical(rid);
             if (phys_rec == nullptr) continue;
-
-            // 如果 MVCC 可见版本与物理记录数据不同，说明有并发 UPDATE 修改了该记录
-            // 将 MVCC 旧版本加入结果，供索引扫描补充
-            if (mvcc_rec->size != phys_rec->size ||
-                memcmp(mvcc_rec->data, phys_rec->data, mvcc_rec->size) != 0) {
-                result.emplace_back(rid, *mvcc_rec);
+            if (mvcc_rec.size != phys_rec->size ||
+                memcmp(mvcc_rec.data, phys_rec->data, mvcc_rec.size) != 0) {
+                result.emplace_back(rid, std::move(mvcc_rec));
             }
         }
         return result;
