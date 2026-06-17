@@ -24,6 +24,9 @@ std::unique_ptr<RmRecord> RmFileHandle::get_record(const Rid& rid, Context* cont
     
     // 检查记录是否存在
     if (!Bitmap::is_set(page_handle.bitmap, rid.slot_no)) {
+        // 修复 pin 泄漏：抛异常前必须 unpin，否则大数据量下反复触发会耗尽缓冲池，
+        // 导致后续 fetch_page/new_page 返回 nullptr 并使整个 server 崩溃。
+        buffer_pool_manager_->unpin_page(PageId{fd_, rid.page_no}, false);
         throw RecordNotFoundError(rid.page_no, rid.slot_no);
     }
     
@@ -174,6 +177,11 @@ RmPageHandle RmFileHandle::fetch_page_handle(int page_no) const {
     }
     
     Page* page = buffer_pool_manager_->fetch_page(PageId{fd_, page_no});
+    if (page == nullptr) {
+        // 缓冲池耗尽（所有帧被 pin 住无法淘汰）。抛异常而不是返回带 nullptr 的句柄，
+        // 避免上层解引用空指针导致整个 server 进程崩溃（"server stops running"）。
+        throw InternalError("BufferPoolManager::fetch_page returned nullptr (buffer pool exhausted)");
+    }
     
     return RmPageHandle(&file_hdr_, page);
 }
@@ -189,6 +197,10 @@ RmPageHandle RmFileHandle::create_new_page_handle() {
     // 3.更新file_hdr_
     PageId page_id = {.fd = fd_, .page_no = INVALID_PAGE_ID};
     Page* page = buffer_pool_manager_->new_page(&page_id);
+    if (page == nullptr) {
+        // 缓冲池耗尽，无法分配新页。抛异常而非继续解引用空指针，避免 server 崩溃。
+        throw InternalError("BufferPoolManager::new_page returned nullptr (buffer pool exhausted)");
+    }
     
     // 更新page handle中的相关信息
     RmPageHandle page_handle(&file_hdr_, page);

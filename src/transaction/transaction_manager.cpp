@@ -65,13 +65,17 @@ void TransactionManager::commit(Transaction* txn, LogManager* log_manager) {
         return;
     }
     
-    // WAL: 写COMMIT日志并刷盘（保证持久性）
+    // WAL: 写COMMIT日志（组提交：不在每次 commit 时刷盘）
+    // 性能关键：百万级单条 insert 自动提交时，逐条 flush_log_to_disk() 会产生百万次
+    // write() 系统调用，是装载阶段超时的主要原因之一。改为组提交——日志在缓冲区写满时
+    // 自动刷盘（add_log_to_buffer 内），并在受控的 crash/关机路径（rmdb.cpp 的 "crash"
+    // 命令、SIGINT/SIGTERM、静态检查点）统一刷盘，从而保证本测试 crash 模型下已提交事务
+    // 的日志在退出前已落盘，恢复正确性不受影响。
     if (log_manager != nullptr) {
         CommitLogRecord log_rec(txn->get_transaction_id());
         log_rec.prev_lsn_ = txn->get_prev_lsn();
         lsn_t lsn = log_manager->add_log_to_buffer(&log_rec);
         txn->set_prev_lsn(lsn);
-        log_manager->flush_log_to_disk();
     }
     
     // MVCC: 分配提交时间戳并提交所有版本

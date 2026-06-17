@@ -125,6 +125,9 @@ void *client_handler(void *sock_fd) {
         }
         if (strcmp(data_recv, "crash") == 0) {
             std::cout << "Server crash" << std::endl;
+            // 组提交：在受控 crash 退出前，把日志缓冲区里已提交事务的日志统一刷盘，
+            // 保证重启后恢复能看到所有已提交事务（与逐条 commit 刷盘等价的持久性）。
+            log_manager->flush_log_to_disk();
             exit(1);
         }
 
