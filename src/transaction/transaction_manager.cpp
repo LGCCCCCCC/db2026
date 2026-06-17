@@ -108,10 +108,34 @@ void TransactionManager::commit(Transaction* txn, LogManager* log_manager) {
     
     // 清空锁集和写集
     lock_set->clear();
-    // delete 所有 WriteRecord，防止内存泄漏（abort 路径已在回滚循环中 delete）
+    // 处理写集：
+    //   MVCC 模式下 DELETE 是延迟的（执行时未物理删除），提交时才真正从索引和数据文件移除。
+    //   delete 所有 WriteRecord，防止内存泄漏（abort 路径已在回滚循环中 delete）。
     {
+        bool mvcc = is_mvcc_level(txn->get_isolation_level());
         auto write_set = txn->get_write_set();
         for (auto* wr : *write_set) {
+            if (mvcc && wr != nullptr && wr->GetWriteType() == WType::DELETE_TUPLE) {
+                // 延迟物理删除：提交时真正从索引和数据文件中移除被删除的记录
+                std::string tab_name = wr->GetTableName();
+                RmFileHandle* fh = sm_manager_->fhs_[tab_name].get();
+                TabMeta& tab = sm_manager_->db_.get_table(tab_name);
+                RmRecord& old_rec = wr->GetRecord();
+                Rid rid = wr->GetRid();
+                for (auto& index : tab.indexes) {
+                    auto ih = sm_manager_->ihs_.at(
+                        sm_manager_->get_ix_manager()->get_index_name(tab_name, index.cols)).get();
+                    char* key = new char[index.col_tot_len];
+                    int offset = 0;
+                    for (size_t i = 0; i < (size_t)index.col_num; ++i) {
+                        memcpy(key + offset, old_rec.data + index.cols[i].offset, index.cols[i].len);
+                        offset += index.cols[i].len;
+                    }
+                    ih->delete_entry(key, nullptr);
+                    delete[] key;
+                }
+                try { fh->delete_record(rid, nullptr); } catch (...) {}
+            }
             delete wr;
         }
         write_set->clear();
@@ -180,7 +204,13 @@ void TransactionManager::abort(Transaction * txn, LogManager *log_manager) {
                 break;
             }
             case WType::DELETE_TUPLE: {
-                // 回滚删除：重新插入记录和索引
+                // MVCC 模式下 DELETE 是延迟的（执行时并未物理删除，记录仍在原位、索引项仍在），
+                // 因此回滚时无需重新插入——记录本就没被删除。可见性由 abort_versions 清除
+                // 版本链上的 deleted_by 标记后自动恢复。
+                if (is_mvcc_level(txn->get_isolation_level())) {
+                    break;
+                }
+                // 非 MVCC：回滚删除，重新插入记录和索引
                 Rid rid = write_rec->GetRid();
                 RmRecord &old_rec = write_rec->GetRecord();
                 
