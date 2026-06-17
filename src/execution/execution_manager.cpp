@@ -27,6 +27,7 @@ See the Mulan PSL v2 for more details. */
 #include <sstream>
 #include <set>
 #include <algorithm>
+#include <iomanip>
 
 const char *help_info = "Supported SQL syntax:\n"
                    "  command ;\n"
@@ -244,11 +245,27 @@ void QlManager::select_from(std::unique_ptr<AbstractExecutor> executorTreeRoot, 
     // TransactionAbortException。如果在扫描前就写表头到 output.txt，abort 时
     // output.txt 会残留表头行，导致与标准答案（只有 "abort"）不匹配。
     std::stringstream file_buffer;
-    file_buffer << "|";
-    for(int i = 0; i < (int)captions.size(); ++i) {
-        file_buffer << " " << captions[i] << " |";
-    }
-    file_buffer << "\n";
+    // output.txt 使用与客户端相同的完整表格格式（含分隔线）
+    static constexpr size_t FILE_COL_WIDTH = 16;
+    auto file_separator = [&]() {
+        for (size_t i = 0; i < captions.size(); i++) {
+            file_buffer << "+" << std::string(FILE_COL_WIDTH + 2, '-');
+        }
+        file_buffer << "+\n";
+    };
+    auto file_print_record = [&](const std::vector<std::string>& cols_str) {
+        for (const auto& col : cols_str) {
+            std::string display = col;
+            if (display.size() > FILE_COL_WIDTH) {
+                display = display.substr(0, FILE_COL_WIDTH - 3) + "...";
+            }
+            file_buffer << "| " << std::setw(FILE_COL_WIDTH) << display << " ";
+        }
+        file_buffer << "|\n";
+    };
+    file_separator();
+    file_print_record(captions);
+    file_separator();
 
     // Print records
     size_t num_rec = 0;
@@ -282,16 +299,15 @@ void QlManager::select_from(std::unique_ptr<AbstractExecutor> executorTreeRoot, 
         }
         // print record into buffer (客户端输出)
         rec_printer.print_record(columns, context);
-        // 缓存数据行到内存
-        file_buffer << "|";
-        for(int i = 0; i < (int)columns.size(); ++i) {
-            file_buffer << " " << columns[i] << " |";
-        }
-        file_buffer << "\n";
+        // 缓存数据行到内存（使用与客户端相同的格式）
+        file_print_record(columns);
         num_rec++;
     }
 
     // 扫描成功完成（未抛出 abort），此时才写入 output.txt
+    // 添加尾部分隔线和行数统计
+    file_separator();
+    file_buffer << "Total record(s): " << num_rec << "\n";
     std::fstream outfile;
     outfile.open("output.txt", std::ios::out | std::ios::app);
     outfile << file_buffer.str();
