@@ -102,36 +102,27 @@ class DeleteExecutor : public AbstractExecutor {
                 }
             }
 
-            // 记录写操作到事务（用于回滚 / MVCC 下提交时延迟物理删除）
+            // 记录写操作到事务（用于回滚，需要保存原始记录）
             if (context_->txn_ != nullptr) {
                 WriteRecord *wr = new WriteRecord(WType::DELETE_TUPLE, tab_name_, rid, *rec);
                 context_->txn_->append_write_record(wr);
             }
-
-            bool mvcc_mode = (context_ != nullptr && context_->mvcc_mgr_ != nullptr && context_->txn_ != nullptr &&
-                              is_mvcc_level(context_->txn_->get_isolation_level()));
-
-            // MVCC 模式：不立即物理删除（保留 slot 占用与索引项），可见性由版本链
-            //   (mark_delete 已标记 deleted_by) 保证；提交时再真正物理删除，回滚则等价于从未删除。
-            //   这样可避免并发 INSERT 复用刚被删除的物理 slot 而误判写写冲突。
-            // 非 MVCC 模式（2PL）：维持原行为，立即物理删除索引和记录。
-            if (!mvcc_mode) {
-                // Delete from index first
-                for (auto &index : tab_.indexes) {
-                    auto ih = sm_manager_->ihs_.at(sm_manager_->get_ix_manager()->get_index_name(tab_name_, index.cols)).get();
-                    char* key = new char[index.col_tot_len];
-                    int offset = 0;
-                    for (size_t i = 0; i < index.col_num; ++i) {
-                        memcpy(key + offset, rec->data + index.cols[i].offset, index.cols[i].len);
-                        offset += index.cols[i].len;
-                    }
-                    ih->delete_entry(key, context_->txn_);
-                    delete[] key;
+            
+            // Delete from index first
+            for (auto &index : tab_.indexes) {
+                auto ih = sm_manager_->ihs_.at(sm_manager_->get_ix_manager()->get_index_name(tab_name_, index.cols)).get();
+                char* key = new char[index.col_tot_len];
+                int offset = 0;
+                for (size_t i = 0; i < index.col_num; ++i) {
+                    memcpy(key + offset, rec->data + index.cols[i].offset, index.cols[i].len);
+                    offset += index.cols[i].len;
                 }
-
-                // Delete from record file
-                fh_->delete_record(rid, context_);
+                ih->delete_entry(key, context_->txn_);
+                delete[] key;
             }
+            
+            // Delete from record file
+            fh_->delete_record(rid, context_);
             
             // WAL: 写DELETE日志（commit时统一刷盘）
             if (context_->log_mgr_ != nullptr && context_->txn_ != nullptr) {
