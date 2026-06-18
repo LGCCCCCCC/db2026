@@ -112,37 +112,80 @@ class UpdateExecutor : public AbstractExecutor {
             for (auto &set_clause : set_clauses_) {
                 auto col = tab_.get_col(set_clause.lhs.col_name);
                 
-                // 检查类型兼容性：允许数值类型之间的转换（INT 和 FLOAT）
-                bool types_compatible = false;
-                if (col->type == set_clause.rhs.type) {
-                    types_compatible = true;
-                } else if ((col->type == TYPE_INT || col->type == TYPE_FLOAT) && 
-                           (set_clause.rhs.type == TYPE_INT || set_clause.rhs.type == TYPE_FLOAT)) {
-                    // INT 和 FLOAT 之间可以转换
-                    types_compatible = true;
-                }
-                
-                if (!types_compatible) {
-                    throw IncompatibleTypeError(coltype2str(col->type), coltype2str(set_clause.rhs.type));
-                }
-                
-                // 只在 raw 为空时才初始化（避免重复初始化）
-                if (set_clause.rhs.raw == nullptr) {
-                    set_clause.rhs.init_raw(col->len);
-                }
-                
-                // 处理类型转换
-                if (col->type == TYPE_FLOAT && set_clause.rhs.type == TYPE_INT) {
-                    // INT 转 FLOAT
-                    float float_val = static_cast<float>(set_clause.rhs.int_val);
-                    memcpy(new_rec.data + col->offset, &float_val, sizeof(float));
-                } else if (col->type == TYPE_INT && set_clause.rhs.type == TYPE_FLOAT) {
-                    // FLOAT 转 INT（截断）
-                    int int_val = static_cast<int>(set_clause.rhs.float_val);
-                    memcpy(new_rec.data + col->offset, &int_val, sizeof(int));
+                if (set_clause.is_self_ref) {
+                    // 自引用表达式: lhs = ref_col arith_op rhs
+                    auto ref_col_meta = tab_.get_col(set_clause.ref_col.col_name);
+                    
+                    // 从旧记录中读取引用列的值
+                    if (ref_col_meta->type == TYPE_INT) {
+                        int old_val;
+                        memcpy(&old_val, rec->data + ref_col_meta->offset, sizeof(int));
+                        int operand = set_clause.rhs.int_val;
+                        if (set_clause.rhs.type == TYPE_FLOAT) {
+                            operand = static_cast<int>(set_clause.rhs.float_val);
+                        }
+                        int new_val;
+                        switch (set_clause.arith_op) {
+                            case ARITH_ADD: new_val = old_val + operand; break;
+                            case ARITH_SUB: new_val = old_val - operand; break;
+                            case ARITH_MUL: new_val = old_val * operand; break;
+                            default: new_val = old_val; break;
+                        }
+                        if (col->type == TYPE_INT) {
+                            memcpy(new_rec.data + col->offset, &new_val, sizeof(int));
+                        } else if (col->type == TYPE_FLOAT) {
+                            float fval = static_cast<float>(new_val);
+                            memcpy(new_rec.data + col->offset, &fval, sizeof(float));
+                        }
+                    } else if (ref_col_meta->type == TYPE_FLOAT) {
+                        float old_val;
+                        memcpy(&old_val, rec->data + ref_col_meta->offset, sizeof(float));
+                        float operand = set_clause.rhs.float_val;
+                        if (set_clause.rhs.type == TYPE_INT) {
+                            operand = static_cast<float>(set_clause.rhs.int_val);
+                        }
+                        float new_val;
+                        switch (set_clause.arith_op) {
+                            case ARITH_ADD: new_val = old_val + operand; break;
+                            case ARITH_SUB: new_val = old_val - operand; break;
+                            case ARITH_MUL: new_val = old_val * operand; break;
+                            default: new_val = old_val; break;
+                        }
+                        if (col->type == TYPE_FLOAT) {
+                            memcpy(new_rec.data + col->offset, &new_val, sizeof(float));
+                        } else if (col->type == TYPE_INT) {
+                            int ival = static_cast<int>(new_val);
+                            memcpy(new_rec.data + col->offset, &ival, sizeof(int));
+                        }
+                    }
                 } else {
-                    // 相同类型，直接复制
-                    memcpy(new_rec.data + col->offset, set_clause.rhs.raw->data, col->len);
+                    // 直接赋值
+                    // 检查类型兼容性：允许数值类型之间的转换（INT 和 FLOAT）
+                    bool types_compatible = false;
+                    if (col->type == set_clause.rhs.type) {
+                        types_compatible = true;
+                    } else if ((col->type == TYPE_INT || col->type == TYPE_FLOAT) && 
+                               (set_clause.rhs.type == TYPE_INT || set_clause.rhs.type == TYPE_FLOAT)) {
+                        types_compatible = true;
+                    }
+                    
+                    if (!types_compatible) {
+                        throw IncompatibleTypeError(coltype2str(col->type), coltype2str(set_clause.rhs.type));
+                    }
+                    
+                    if (set_clause.rhs.raw == nullptr) {
+                        set_clause.rhs.init_raw(col->len);
+                    }
+                    
+                    if (col->type == TYPE_FLOAT && set_clause.rhs.type == TYPE_INT) {
+                        float float_val = static_cast<float>(set_clause.rhs.int_val);
+                        memcpy(new_rec.data + col->offset, &float_val, sizeof(float));
+                    } else if (col->type == TYPE_INT && set_clause.rhs.type == TYPE_FLOAT) {
+                        int int_val = static_cast<int>(set_clause.rhs.float_val);
+                        memcpy(new_rec.data + col->offset, &int_val, sizeof(int));
+                    } else {
+                        memcpy(new_rec.data + col->offset, set_clause.rhs.raw->data, col->len);
+                    }
                 }
             }
             

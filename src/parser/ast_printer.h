@@ -125,7 +125,11 @@ private:
         } else if (auto x = std::dynamic_pointer_cast<SetClause>(node)) {
             std::cout << "SET_CLAUSE\n";
             print_val(x->col_name, offset);
-            print_node(x->val, offset);
+            if (x->val) {
+                print_node(x->val, offset);
+            } else if (x->ref_col) {
+                print_node(x->ref_col, offset);
+            }
         } else if (auto x = std::dynamic_pointer_cast<BinaryExpr>(node)) {
             std::cout << "BINARY_EXPR\n";
             print_node(x->lhs, offset);

@@ -391,9 +391,17 @@ value:
     {
         $$ = std::make_shared<IntLit>($1);
     }
+    |   '-' VALUE_INT
+    {
+        $$ = std::make_shared<IntLit>(-$2);
+    }
     |   VALUE_FLOAT
     {
         $$ = std::make_shared<FloatLit>($1);
+    }
+    |   '-' VALUE_FLOAT
+    {
+        $$ = std::make_shared<FloatLit>(-$2);
     }
     |   VALUE_STRING
     {
@@ -506,6 +514,18 @@ setClause:
         colName '=' value
     {
         $$ = std::make_shared<SetClause>($1, $3);
+    }
+    |   colName '=' col '+' value
+    {
+        $$ = std::make_shared<SetClause>($1, $3, SV_ARITH_ADD, $5);
+    }
+    |   colName '=' col '-' value
+    {
+        $$ = std::make_shared<SetClause>($1, $3, SV_ARITH_SUB, $5);
+    }
+    |   colName '=' col '*' value
+    {
+        $$ = std::make_shared<SetClause>($1, $3, SV_ARITH_MUL, $5);
     }
     ;
 

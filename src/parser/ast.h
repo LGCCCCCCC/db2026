@@ -175,12 +175,32 @@ struct Col : public Expr {
             tab_name(std::move(tab_name_)), col_name(std::move(col_name_)) {}
 };
 
+// 算术操作符（用于 SET 子句中的表达式）
+enum SvArithOp {
+    SV_ARITH_NONE,   // 无算术运算，直接赋值
+    SV_ARITH_ADD,    // +
+    SV_ARITH_SUB,    // -
+    SV_ARITH_MUL,    // *
+};
+
 struct SetClause : public TreeNode {
     std::string col_name;
-    std::shared_ptr<Value> val;
+    std::shared_ptr<Value> val;          // 直接赋值时使用
+    // 自引用表达式: col_name = ref_col op arith_val
+    std::shared_ptr<Col> ref_col;        // 引用的列（如 col_score）
+    SvArithOp arith_op;                  // 算术操作符
+    std::shared_ptr<Value> arith_val;    // 算术操作数
 
+    // 直接赋值构造
     SetClause(std::string col_name_, std::shared_ptr<Value> val_) :
-            col_name(std::move(col_name_)), val(std::move(val_)) {}
+            col_name(std::move(col_name_)), val(std::move(val_)),
+            arith_op(SV_ARITH_NONE) {}
+
+    // 自引用表达式构造: col_name = ref_col arith_op arith_val
+    SetClause(std::string col_name_, std::shared_ptr<Col> ref_col_,
+              SvArithOp arith_op_, std::shared_ptr<Value> arith_val_) :
+            col_name(std::move(col_name_)), arith_op(arith_op_),
+            ref_col(std::move(ref_col_)), arith_val(std::move(arith_val_)) {}
 };
 
 struct BinaryExpr : public TreeNode {

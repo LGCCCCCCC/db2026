@@ -152,6 +152,9 @@ struct Value {
 
 enum CompOp { OP_EQ, OP_NE, OP_LT, OP_GT, OP_LE, OP_GE };
 
+// 算术操作符（用于 UPDATE SET 子句中的自引用表达式）
+enum ArithOp { ARITH_NONE, ARITH_ADD, ARITH_SUB, ARITH_MUL };
+
 struct Condition {
     AggType agg_type;    // 聚合类型
     TabCol lhs_col;      // left-hand side column
@@ -164,4 +167,8 @@ struct Condition {
 struct SetClause {
     TabCol lhs;
     Value rhs;
+    // 自引用表达式支持: lhs = ref_col arith_op rhs
+    bool is_self_ref = false;   // 是否为自引用表达式
+    TabCol ref_col;             // 引用的列
+    ArithOp arith_op = ARITH_NONE;  // 算术操作符
 };
