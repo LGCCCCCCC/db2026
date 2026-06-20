@@ -40,6 +40,8 @@ value_int {digit}+
 value_float {digit}+\.({digit}+)?
 value_string '[^']*'
 single_op ";"|"("|")"|","|"*"|"="|">"|"<"|"."|"+"|"-"
+path_seg {alpha}({alpha}|{digit}|_|\.|-)*
+file_path ({path_seg}|"."|"..")("/"({path_seg}|"."|".."))+
 
 %x STATE_COMMENT
 
@@ -106,6 +108,9 @@ single_op ";"|"("|")"|","|"*"|"="|">"|"<"|"."|"+"|"-"
 "SNAPSHOT" { return SNAPSHOT; }
 "SERIALIZABLE" { return SERIALIZABLE; }
 "STATIC_CHECKPOINT" { return STATIC_CHECKPOINT; }
+"LOAD" { return LOAD; }
+"OUTPUT_FILE" { return OUTPUT_FILE; }
+"OFF" { return OFF; }
 "TRUE" { 
     yylval->sv_bool = true;
     return VALUE_BOOL; 
@@ -118,6 +123,11 @@ single_op ";"|"("|")"|","|"*"|"="|">"|"<"|"."|"+"|"-"
 ">=" { return GEQ; }
 "<=" { return LEQ; }
 "<>" { return NEQ; }
+    /* file path (for LOAD statement): must precede single_op and identifier to win */
+{file_path} {
+    yylval->sv_str = yytext;
+    return FILE_PATH;
+}
 {single_op} { return yytext[0]; }
     /* id */
 {identifier} {

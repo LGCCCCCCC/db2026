@@ -101,6 +101,9 @@ void *client_handler(void *sock_fd) {
     // 默认使用 REPEATABLE_READ（2PL），避免 MVCC/SSI 在大数据量时的内存开销
     // 如果需要 SSI，可通过 SET TRANSACTION ISOLATION LEVEL SERIALIZABLE 显式设置
     IsolationLevel session_isolation_level = IsolationLevel::REPEATABLE_READ;
+    // 当前会话是否向 output.txt 写入结果（跨语句持久化）
+    // 受 "set output_file off" 命令控制，默认开启
+    bool session_output_file_on = true;
 
     std::string output = "establish client connection, sockfd: " + std::to_string(fd) + "\n";
     std::cout << output;
@@ -131,6 +134,39 @@ void *client_handler(void *sock_fd) {
             exit(1);
         }
 
+        // 拦截 "set output_file off" / "set output_file on"（会话级控制命令）
+        // 兼容带分号和不带分号两种形式。关闭向 output.txt 写入结果的功能，减少压测时的 I/O 开销。
+        {
+            std::string recv_str(data_recv);
+            // 去除末尾可能的分号与空白，便于统一比较
+            while (!recv_str.empty() && (recv_str.back() == ';' || recv_str.back() == ' ' ||
+                   recv_str.back() == '\t' || recv_str.back() == '\r' || recv_str.back() == '\n')) {
+                recv_str.pop_back();
+            }
+            if (recv_str == "set output_file off") {
+                session_output_file_on = false;
+                std::string ok = "OK\n";
+                memcpy(data_send, ok.c_str(), ok.length());
+                data_send[ok.length()] = '\0';
+                offset = ok.length();
+                if (write(fd, data_send, offset + 1) == -1) {
+                    break;
+                }
+                continue;
+            }
+            if (recv_str == "set output_file on") {
+                session_output_file_on = true;
+                std::string ok = "OK\n";
+                memcpy(data_send, ok.c_str(), ok.length());
+                data_send[ok.length()] = '\0';
+                offset = ok.length();
+                if (write(fd, data_send, offset + 1) == -1) {
+                    break;
+                }
+                continue;
+            }
+        }
+
         // 注意：不要在此热路径中按请求打印日志。大数据装载（百万级 insert）下，
         // 每条请求的 std::cout/printf（尤其 std::endl 会强制 flush）会成为线性放大的
         // 巨大开销，导致装载阶段超时（"server stops running at normal running phase"）。
@@ -143,6 +179,7 @@ void *client_handler(void *sock_fd) {
         context->mvcc_mgr_ = txn_manager->get_mvcc_manager();
         context->ssi_mgr_ = txn_manager->get_ssi_manager();
         context->session_isolation_level_ = session_isolation_level;
+        context->output_file_on_ = session_output_file_on;
         SetTransaction(&txn_id, context);
         // 将会话隔离级别设置到事务上
         if (context->txn_ != nullptr) {
@@ -196,10 +233,12 @@ void *client_handler(void *sock_fd) {
                     session_isolation_level = context->session_isolation_level_;
                     std::cout << e.GetInfo() << std::endl;
 
-                    std::fstream outfile;
-                    outfile.open("output.txt", std::ios::out | std::ios::app);
-                    outfile << str;
-                    outfile.close();
+                    if (context->output_file_on_) {
+                        std::fstream outfile;
+                        outfile.open("output.txt", std::ios::out | std::ios::app);
+                        outfile << str;
+                        outfile.close();
+                    }
                 } catch (RMDBError &e) {
                     // 遇到异常，需要打印failure到output.txt文件中，并发异常信息返回给客户端
                     std::cerr << e.what() << std::endl;
@@ -210,10 +249,12 @@ void *client_handler(void *sock_fd) {
                     offset = e.get_msg_len() + 1;
 
                     // 将报错信息写入output.txt
-                    std::fstream outfile;
-                    outfile.open("output.txt",std::ios::out | std::ios::app);
-                    outfile << "failure\n";
-                    outfile.close();
+                    if (context->output_file_on_) {
+                        std::fstream outfile;
+                        outfile.open("output.txt",std::ios::out | std::ios::app);
+                        outfile << "failure\n";
+                        outfile.close();
+                    }
                 }
             }
         } else {
@@ -240,10 +281,12 @@ void *client_handler(void *sock_fd) {
                 
                 if (!is_comment_only) {
                     // 真正的语法错误才写 failure
-                    std::fstream outfile;
-                    outfile.open("output.txt", std::ios::out | std::ios::app);
-                    outfile << "failure\n";
-                    outfile.close();
+                    if (context->output_file_on_) {
+                        std::fstream outfile;
+                        outfile.open("output.txt", std::ios::out | std::ios::app);
+                        outfile << "failure\n";
+                        outfile.close();
+                    }
                 }
             }
         }

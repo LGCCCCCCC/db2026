@@ -43,4 +43,5 @@ public:
     MvccManager *mvcc_mgr_;                  // MVCC 版本管理器指针
     SsiManager *ssi_mgr_;                    // SSI 依赖管理器指针
     bool ssi_no_read_track_ = false;         // 为 true 时扫描不记录 SSI 读集合（用于 UPDATE/DELETE 的 rid 收集扫描）
+    bool output_file_on_ = true;             // 是否向 output.txt 写入结果（受 "set output_file off" 控制）
 };
