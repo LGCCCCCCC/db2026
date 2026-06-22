@@ -248,7 +248,15 @@ class UpdateExecutor : public AbstractExecutor {
                         r_ih->insert_entry(old_key, rid, context_->txn_);
                         delete[] old_key;
                     }
-                    throw InternalError("Duplicate key violates unique index constraint");
+                    // 必须抛出 TransactionAbortException 而非 InternalError，
+                    // 否则 rmdb.cpp 的 catch(RMDBError) 不会调用 txn_manager->abort()，
+                    // 导致事务未回滚、部分写入被提交，破坏 TPCC 一致性。
+                    if (context_->txn_ != nullptr) {
+                        throw TransactionAbortException(context_->txn_->get_transaction_id(),
+                                                        AbortReason::WRITE_WRITE_CONFLICT);
+                    } else {
+                        throw InternalError("Duplicate key violates unique index constraint");
+                    }
                 }
             }
             
