@@ -219,6 +219,11 @@ IxIndexHandle::IxIndexHandle(DiskManager *disk_manager, BufferPoolManager *buffe
  */
 std::pair<IxNodeHandle *, bool> IxIndexHandle::find_leaf_page(const char *key, Operation operation,
                                                             Transaction *transaction, bool find_first) {
+    // 并发控制：对 B+ 树加锁保护并发读写。
+    // 写操作（INSERT/DELETE）获取排他锁后持有到操作完成（由 insert_entry/delete_entry 解锁）。
+    // 读操作（FIND）也需要获取锁以避免读到分裂/合并中间态，但这里简化为统一加锁。
+    root_latch_.lock();
+    
     // 获取根节点
     IxNodeHandle *node = fetch_node(file_hdr_->root_page_);
     
@@ -235,10 +240,11 @@ std::pair<IxNodeHandle *, bool> IxIndexHandle::find_leaf_page(const char *key, O
         
         IxNodeHandle *child = fetch_node(child_page_no);
         buffer_pool_manager_->unpin_page(node->get_page_id(), false);
+        delete node;
         node = child;
     }
     
-    return std::make_pair(node, false);
+    return std::make_pair(node, true);
 }
 
 /**
@@ -258,10 +264,14 @@ bool IxIndexHandle::get_value(const char *key, std::vector<Rid> *result, Transac
     if (leaf_node->leaf_lookup(key, &rid)) {
         result->emplace_back(*rid);
         buffer_pool_manager_->unpin_page(leaf_node->get_page_id(), false);
+        delete leaf_node;
+        if (is_root_locked) root_latch_.unlock();
         return true;
     }
     
     buffer_pool_manager_->unpin_page(leaf_node->get_page_id(), false);
+    delete leaf_node;
+    if (is_root_locked) root_latch_.unlock();
     return false;
 }
 
@@ -388,6 +398,8 @@ page_id_t IxIndexHandle::insert_entry(const char *key, const Rid &value, Transac
     // 如果size没变，说明key重复
     if (new_size == old_size) {
         buffer_pool_manager_->unpin_page(leaf_node->get_page_id(), false);
+        delete leaf_node;
+        if (is_root_locked) root_latch_.unlock();
         return IX_NO_PAGE;  // 返回失败标志
     }
     
@@ -411,9 +423,12 @@ page_id_t IxIndexHandle::insert_entry(const char *key, const Rid &value, Transac
         }
         
         buffer_pool_manager_->unpin_page(new_node->get_page_id(), true);
+        delete new_node;
     }
     
     buffer_pool_manager_->unpin_page(leaf_node->get_page_id(), true);
+    delete leaf_node;
+    if (is_root_locked) root_latch_.unlock();
     return return_page_id;
 }
 
@@ -433,6 +448,8 @@ bool IxIndexHandle::delete_entry(const char *key, Transaction *transaction) {
     // 如果size没变，说明key不存在
     if (new_size == old_size) {
         buffer_pool_manager_->unpin_page(leaf_node->get_page_id(), false);
+        delete leaf_node;
+        if (is_root_locked) root_latch_.unlock();
         return false;
     }
     
@@ -440,6 +457,8 @@ bool IxIndexHandle::delete_entry(const char *key, Transaction *transaction) {
     bool is_delete = coalesce_or_redistribute(leaf_node, transaction, &is_root_locked);
     
     buffer_pool_manager_->unpin_page(leaf_node->get_page_id(), true);
+    delete leaf_node;
+    if (is_root_locked) root_latch_.unlock();
     return true;
 }
 
@@ -631,10 +650,14 @@ bool IxIndexHandle::coalesce(IxNodeHandle **neighbor_node, IxNodeHandle **node, 
 Rid IxIndexHandle::get_rid(const Iid &iid) const {
     IxNodeHandle *node = fetch_node(iid.page_no);
     if (iid.slot_no >= node->get_size()) {
+        buffer_pool_manager_->unpin_page(node->get_page_id(), false);
+        delete node;
         throw IndexEntryNotFoundError();
     }
+    Rid result = *node->get_rid(iid.slot_no);
     buffer_pool_manager_->unpin_page(node->get_page_id(), false);  // unpin it!
-    return *node->get_rid(iid.slot_no);
+    delete node;
+    return result;
 }
 
 /**
@@ -662,6 +685,8 @@ Iid IxIndexHandle::lower_bound(const char *key) {
     }
     
     buffer_pool_manager_->unpin_page(leaf_node->get_page_id(), false);
+    delete leaf_node;
+    if (is_root_locked) root_latch_.unlock();
     return iid;
 }
 
@@ -702,6 +727,8 @@ Iid IxIndexHandle::upper_bound(const char *key) {
     }
     
     buffer_pool_manager_->unpin_page(leaf_node->get_page_id(), false);
+    delete leaf_node;
+    if (is_root_locked) root_latch_.unlock();
     return iid;
 }
 
@@ -712,9 +739,11 @@ Iid IxIndexHandle::upper_bound(const char *key) {
  * @return Iid
  */
 Iid IxIndexHandle::leaf_end() const {
+    std::lock_guard<std::recursive_mutex> guard(root_latch_);
     IxNodeHandle *node = fetch_node(file_hdr_->last_leaf_);
     Iid iid = {.page_no = file_hdr_->last_leaf_, .slot_no = node->get_size()};
     buffer_pool_manager_->unpin_page(node->get_page_id(), false);  // unpin it!
+    delete node;
     return iid;
 }
 
