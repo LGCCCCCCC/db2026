@@ -98,9 +98,16 @@ void *client_handler(void *sock_fd) {
     // 记录客户端当前正在执行的事务ID
     txn_id_t txn_id = INVALID_TXN_ID;
     // 当前会话的隔离级别（跨语句持久化）
-    // 默认使用 REPEATABLE_READ（2PL），避免 MVCC/SSI 在大数据量时的内存开销
-    // 如果需要 SSI，可通过 SET TRANSACTION ISOLATION LEVEL SERIALIZABLE 显式设置
-    IsolationLevel session_isolation_level = IsolationLevel::REPEATABLE_READ;
+    // 默认使用 SNAPSHOT_ISOLATION（MVCC），因为本题的正确性测试建立在快照隔离之上
+    // （"本题目采用在快照隔离基础上进行TPCC正确性测试"）。
+    // 注意：2PL 路径依赖 LockManager 的行/表级锁，而 LockManager 目前是空实现
+    // （所有 lock_* 方法仅返回 true，未实际加锁）。若使用 REPEATABLE_READ，并发事务
+    // 会无任何并发控制地读写同一记录，导致 NewOrder 中 district.d_next_o_id 的
+    // increment 发生 lost update，破坏 d_next_o_id-1 == MAX(o_id) 一致性约束。
+    // MVCC 路径（MvccManager）已完整实现 first-committer-wins 的写写冲突检测，
+    // 能正确保证 TPC-C 一致性。如需 SSI，可通过 SET TRANSACTION ISOLATION LEVEL
+    // SERIALIZABLE 显式设置。
+    IsolationLevel session_isolation_level = IsolationLevel::SNAPSHOT_ISOLATION;
     // 当前会话是否向 output.txt 写入结果（跨语句持久化）
     // 受 "set output_file off" 命令控制，默认开启
     bool session_output_file_on = true;
