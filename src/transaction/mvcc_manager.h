@@ -65,7 +65,7 @@ struct RidCompare {
 
 class MvccManager {
 public:
-    MvccManager() : next_ts_(1) {}
+    MvccManager() : next_ts_(1), total_version_count_(0) {}
 
     // ========== 时间戳管�?==========
 
@@ -135,7 +135,17 @@ public:
     // 清除指定表的所有版本信息（用于 DROP TABLE�?
     void clear_table_versions(const std::string& tab_name) {
         std::lock_guard<std::mutex> lock(version_latch_);
-        version_store_.erase(tab_name);
+        auto it = version_store_.find(tab_name);
+        if (it != version_store_.end()) {
+            size_t removed = 0;
+            for (auto& [rid, versions] : it->second) {
+                removed += versions.size();
+            }
+            version_store_.erase(it);
+            if (removed > 0) {
+                total_version_count_.fetch_sub(removed, std::memory_order_relaxed);
+            }
+        }
         deleted_rids_.erase(tab_name);
     }
 
@@ -147,8 +157,9 @@ public:
         std::lock_guard<std::mutex> lock(version_latch_);
         RecordVersion ver(data, txn_id);
         version_store_[tab_name][rid].push_back(ver);
-        // 维护反向索引：txn_id �?[(tab_name, rid)]
+        // 维护反向索引：txn_id → [(tab_name, rid)]
         txn_versions_[txn_id].emplace_back(tab_name, rid);
+        total_version_count_.fetch_add(1, std::memory_order_relaxed);
     }
 
     // 检测到写写冲突时调用：在仍持有 version_latch_ 的临界区内立即把当前事务
@@ -193,6 +204,7 @@ public:
                 // 维护反向索引
                 txn_versions_[txn_id].emplace_back(tab_name, rid);
                 deleted_rids_[tab_name].insert(rid);
+                total_version_count_.fetch_add(1, std::memory_order_relaxed);
             }
             return true;
         }
@@ -289,11 +301,15 @@ public:
     bool check_insert_conflict(const std::string& tab_name, const Rid& rid,
                                txn_id_t txn_id, timestamp_t start_ts,
                                const std::set<txn_id_t>& active_at_begin) {
+        // 快速路径：若全局无任何版本信息，不可能有冲突
+        if (total_version_count_.load(std::memory_order_relaxed) == 0) {
+            return true;
+        }
         std::lock_guard<std::mutex> lock(version_latch_);
         auto tab_it = version_store_.find(tab_name);
         if (tab_it == version_store_.end()) return true;  // 没有版本信息，无冲突
         auto rid_it = tab_it->second.find(rid);
-        if (rid_it == tab_it->second.end()) return true;  // �?rid 没有版本链，无冲�?
+        if (rid_it == tab_it->second.end()) return true;  // 该 rid 没有版本链，无冲突
         auto& versions = rid_it->second;
         if (versions.empty()) return true;
 
@@ -364,7 +380,9 @@ public:
                         const auto& latest = versions.back();
                         if (latest.delete_ts != INVALID_TS) {
                             // 最新版本已提交删除，整条从 map 移除
+                            size_t removed = versions.size();
                             tab_it->second.erase(rid_it);
+                            total_version_count_.fetch_sub(removed, std::memory_order_relaxed);
                             // 同步清理删除索引
                             auto di = deleted_rids_.find(tab_name);
                             if (di != deleted_rids_.end()) {
@@ -372,10 +390,12 @@ public:
                                 if (di->second.empty()) deleted_rids_.erase(di);
                             }
                         } else if (versions.size() > 1) {
-                            // 只保留最新版�?
+                            // 只保留最新版本
+                            size_t removed = versions.size() - 1;
                             RecordVersion latest_copy = versions.back();
                             versions.clear();
                             versions.push_back(std::move(latest_copy));
+                            total_version_count_.fetch_sub(removed, std::memory_order_relaxed);
                         }
                     }
                 }
@@ -398,16 +418,17 @@ public:
         }
     }
 
-    // GC: 清理对所有当前活跃事务都不可见的旧版�?
-    // 在每次事�?commit 后调用，传入当前最小活跃事务的 start_ts
+    // GC: 清理对所有当前活跃事务都不可见的旧版本
+    // 在每次事务 commit 后调用，传入当前最小活跃事务的 start_ts
     void gc_versions(timestamp_t min_active_start_ts) {
         std::lock_guard<std::mutex> lock(version_latch_);
+        size_t total_removed = 0;
         for (auto& [tab_name, rid_map] : version_store_) {
             for (auto& [rid, versions] : rid_map) {
                 if (versions.empty()) continue;
 
-                // 找到最新的、对所有活跃事务都可见的已提交版本的索�?
-                // 该版本之前的所有旧版本都可以安全删�?
+                // 找到最新的、对所有活跃事务都可见的已提交版本的索引
+                // 该版本之前的所有旧版本都可以安全删除
                 int keep_from = -1;  // -1 表示还没找到
                 for (int i = (int)versions.size() - 1; i >= 0; --i) {
                     const auto& ver = versions[i];
@@ -420,20 +441,21 @@ public:
 
                 if (keep_from > 0) {
                     // 删除 keep_from 之前的所有旧版本
+                    total_removed += keep_from;
                     versions.erase(versions.begin(), versions.begin() + keep_from);
                 } else if (keep_from == 0) {
-                    // �?条就是最旧的可见版本，之前没有更旧的，什么都不删
+                    // 第一条就是最旧的可见版本，之前没有更旧的，什么都不删
                 } else {
                     // keep_from == -1：所有版本都是未提交，或所有版本的 create_ts >= min_ts
                     // 什么都不删
                 }
 
-                // 额外清理：如果版本链只有已提交删除的版本，且对所有活跃事务不可见�?
+                // 额外清理：如果版本链只有已提交删除的版本，且对所有活跃事务不可见
                 // 可以将整个版本链清空（记录已物理删除且不再需要历史版本）
                 if (!versions.empty()) {
                     bool all_deleted_and_invisible = true;
                     for (auto& ver : versions) {
-                        // 有未提交版本，不能清�?
+                        // 有未提交版本，不能清理
                         if (ver.create_ts == INVALID_TS) { all_deleted_and_invisible = false; break; }
                         // 有对活跃事务可见的版本，不能清空
                         if (ver.create_ts >= min_active_start_ts) { all_deleted_and_invisible = false; break; }
@@ -443,6 +465,7 @@ public:
                         if (ver.delete_ts >= min_active_start_ts) { all_deleted_and_invisible = false; break; }
                     }
                     if (all_deleted_and_invisible) {
+                        total_removed += versions.size();
                         versions.clear();
                     }
                 }
@@ -456,9 +479,12 @@ public:
                 }
             }
         }
+        if (total_removed > 0) {
+            total_version_count_.fetch_sub(total_removed, std::memory_order_relaxed);
+        }
     }
 
-    // ABORT: 撤销事务的所有版本修改，使用反向索引快速定�?
+    // ABORT: 撤销事务的所有版本修改，使用反向索引快速定位
     void abort_versions(txn_id_t txn_id) {
         std::lock_guard<std::mutex> lock(version_latch_);
 
@@ -471,10 +497,15 @@ public:
                 if (rid_it == tab_it->second.end()) continue;
                 auto& versions = rid_it->second;
                 // 移除该事务创建的版本
+                size_t old_size = versions.size();
                 versions.erase(
                     std::remove_if(versions.begin(), versions.end(),
                         [txn_id](const RecordVersion& v) { return v.created_by == txn_id; }),
                     versions.end());
+                size_t removed = old_size - versions.size();
+                if (removed > 0) {
+                    total_version_count_.fetch_sub(removed, std::memory_order_relaxed);
+                }
                 // 清除该事务的删除标记
                 bool still_has_delete = false;
                 for (auto& ver : versions) {
@@ -486,7 +517,7 @@ public:
                         still_has_delete = true;
                     }
                 }
-                // 如果�?rid 的版本链中不再有任何删除标记，从 deleted_rids_ 中移�?
+                // 如果该 rid 的版本链中不再有任何删除标记，从 deleted_rids_ 中移除
                 if (!still_has_delete) {
                     auto di = deleted_rids_.find(tab_name);
                     if (di != deleted_rids_.end()) {
@@ -525,6 +556,10 @@ public:
                            txn_id_t txn_id, timestamp_t start_ts,
                            const std::set<txn_id_t>& active_at_begin,
                            std::unique_ptr<RmRecord>& out_record) {
+        // 快速路径：若全局无任何版本信息，直接返回"无版本链"
+        if (total_version_count_.load(std::memory_order_relaxed) == 0) {
+            return 0;
+        }
         std::lock_guard<std::mutex> lock(version_latch_);
         auto it = version_store_.find(tab_name);
         if (it == version_store_.end()) {
@@ -550,6 +585,10 @@ public:
             const std::string& tab_name, txn_id_t txn_id,
             timestamp_t start_ts, const std::set<txn_id_t>& active_at_begin,
             const std::function<bool(const Rid&)>& is_present) {
+        // 快速路径：若全局无任何版本信息，无需扫描
+        if (total_version_count_.load(std::memory_order_relaxed) == 0) {
+            return {};
+        }
         std::lock_guard<std::mutex> lock(version_latch_);
         std::vector<std::pair<Rid, RmRecord>> result;
         auto di = deleted_rids_.find(tab_name);
@@ -585,6 +624,10 @@ public:
             timestamp_t start_ts, const std::set<txn_id_t>& active_at_begin,
             const std::function<bool(const Rid&)>& is_present,
             const std::function<std::unique_ptr<RmRecord>(const Rid&)>& get_physical) {
+        // 快速路径：若全局无任何版本信息，无需扫描
+        if (total_version_count_.load(std::memory_order_relaxed) == 0) {
+            return {};
+        }
         // 第一阶段：在持有 version_latch_ 时，收集所有候选 rid 及其 MVCC 可见版本
         // 不在锁内做 I/O，避免持锁时间过长
         std::vector<std::pair<Rid, RmRecord>> candidates;
@@ -790,6 +833,7 @@ private:
 
     mutable std::mutex latch_;
     std::atomic<timestamp_t> next_ts_;
+    std::atomic<size_t> total_version_count_;  // 版本链总条目数，用于快速跳过无版本记录
     std::set<txn_id_t> active_txns_;
     std::set<txn_id_t> aborting_txns_;  // 正在 aborting 的事务（冲突检测时视为不活跃）
     std::unordered_map<txn_id_t, timestamp_t> txn_start_ts_;  // 活跃事务 start_ts 映射
