@@ -98,16 +98,10 @@ void *client_handler(void *sock_fd) {
     // 记录客户端当前正在执行的事务ID
     txn_id_t txn_id = INVALID_TXN_ID;
     // 当前会话的隔离级别（跨语句持久化）
-    // 默认使用 SNAPSHOT_ISOLATION（MVCC），因为本题的正确性测试建立在快照隔离之上
-    // （"本题目采用在快照隔离基础上进行TPCC正确性测试"）。
-    // 注意：2PL 路径依赖 LockManager 的行/表级锁，而 LockManager 目前是空实现
-    // （所有 lock_* 方法仅返回 true，未实际加锁）。若使用 REPEATABLE_READ，并发事务
-    // 会无任何并发控制地读写同一记录，导致 NewOrder 中 district.d_next_o_id 的
-    // increment 发生 lost update，破坏 d_next_o_id-1 == MAX(o_id) 一致性约束。
-    // MVCC 路径（MvccManager）已完整实现 first-committer-wins 的写写冲突检测，
-    // 能正确保证 TPC-C 一致性。如需 SSI，可通过 SET TRANSACTION ISOLATION LEVEL
-    // SERIALIZABLE 显式设置。
-    IsolationLevel session_isolation_level = IsolationLevel::SNAPSHOT_ISOLATION;
+    // 默认使用 REPEATABLE_READ，实际隔离级别由客户端通过
+    // "SET TRANSACTION ISOLATION LEVEL SNAPSHOT/SERIALIZABLE/..." 显式设置。
+    // 每个会话只在开启后设置一次，不会在事务中切换。
+    IsolationLevel session_isolation_level = IsolationLevel::REPEATABLE_READ;
     // 当前会话是否向 output.txt 写入结果（跨语句持久化）
     // 受 "set output_file off" 命令控制，默认开启
     bool session_output_file_on = true;
@@ -254,6 +248,24 @@ void *client_handler(void *sock_fd) {
                     data_send[e.get_msg_len()] = '\n';
                     data_send[e.get_msg_len() + 1] = '\0';
                     offset = e.get_msg_len() + 1;
+
+                    // 关键修复：RMDBError 也需要回滚事务！
+                    // 原代码只处理了 TransactionAbortException 的回滚，但缺少对 RMDBError
+                    // 的回滚。当 TPC-C 事务中间步骤抛出 RMDBError（如 InternalError、
+                    // DuplicateKey 等）时，已做的物理写入（如 update district、insert order）
+                    // 不会被回滚，而隐式事务自动提交逻辑看到事务状态仍为 DEFAULT，就会
+                    // 把脏数据错误提交——这正是"aborted transactions leave partial writes"
+                    // 一致性失败的根因。
+                    if (context->txn_ != nullptr &&
+                        context->txn_->get_state() != TransactionState::COMMITTED &&
+                        context->txn_->get_state() != TransactionState::ABORTED) {
+                        Transaction* failed_txn = context->txn_;
+                        txn_id_t failed_id = failed_txn->get_transaction_id();
+                        txn_manager->abort(failed_txn, log_manager.get());
+                        txn_manager->cleanup_txn(failed_id);
+                        context->txn_ = nullptr;
+                        txn_id = INVALID_TXN_ID;
+                    }
 
                     // 将报错信息写入output.txt
                     if (context->output_file_on_) {

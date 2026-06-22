@@ -43,6 +43,13 @@ class UpdateExecutor : public AbstractExecutor {
     }
     std::unique_ptr<RmRecord> Next() override {
         for (auto &rid : rids_) {
+            // 2PL: 对要更新的记录加排他锁（非 MVCC 模式下的并发控制）
+            if (context_ != nullptr && context_->txn_ != nullptr && context_->lock_mgr_ != nullptr &&
+                !is_mvcc_level(context_->txn_->get_isolation_level())) {
+                int tab_fd = fh_->GetFd();
+                context_->lock_mgr_->lock_exclusive_on_record(context_->txn_, rid, tab_fd);
+            }
+
             // MVCC 可见性检查：先确认该记录对当前事务可见
             // 对于 MVCC 级别，通过版本链获取可见的旧记录
             std::unique_ptr<RmRecord> rec;
