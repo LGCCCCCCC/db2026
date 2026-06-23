@@ -151,19 +151,24 @@ public:
         txn_versions_[txn_id].emplace_back(tab_name, rid);
     }
 
-    // 检测到写写冲突时调用：在仍持有 version_latch_ 的临界区内立即把当前事务
-    // 标记为 aborting，并返回 false。
+    // 检测到写写冲突时调用：返回 false 通知调用方（执行该写语句的当前事务）需要中止。
     //
-    // 作用：mark_delete / check_insert_conflict 全程持有同一把全局 version_latch_，
-    // 因此所有写写冲突检测是串行执行的。交叉更新场景下（T1 改 A、T2 改 B，再各自
-    // 交叉去改对方记录），若不在此处立即标记 aborting，先检测到冲突的事务在释放
-    // version_latch_ 后、真正进入 abort() 之前，另一个事务可能把它仍当作活跃冲突方，
-    // 导致两个事务同时回滚。这里在持锁期间标记 aborting，可保证后一次（被 latch 串行化的）
-    // 冲突检测看到本事务即将回滚，从而只回滚“执行该冲突写语句的当前事务”，另一个事务成功。
-    // 注意：调用点未持有 latch_（is_active_realtime lambda 已释放），可在此安全加锁。
+    // 重要：不在此处立即标记 aborting。
+    // 早期版本曾在此处 aborting_txns_.insert(txn_id)，本意是避免交叉更新场景下双方
+    // 同时回滚。但这会导致严重的数据不一致：本事务被标记 aborting 后，并发事务通过
+    // is_active_realtime 认为本事务已不活跃，从而绕过写写冲突检测直接修改本事务正在
+    // 持有未提交写入的记录；而本事务真正的物理回滚发生在稍后的 abort() 中，回滚时会
+    // 读取当前物理记录并恢复旧值——若该记录已被并发事务覆盖，本事务的回滚就会删除
+    // 对方的索引项并覆盖其物理数据，破坏 TPCC 一致性
+    //（表现为 "aborted transactions leave partial writes"）。
+    //
+    // 正确做法：仅返回 false。各执行器在收到 false 后会就地回滚本语句产生的部分物理
+    // 写入（见 InsertExecutor/UpdateExecutor/DeleteExecutor），随后抛出中止异常进入
+    // abort()。abort() 先完成全部物理回滚，再调用 mark_aborting 标记本事务不活跃。
+    // 在物理回滚完成前本事务始终处于 active_txns_ 中，任何试图修改其记录的并发事务
+    // 都会检测到本事务的未提交版本而自行中止（No-Wait），从而保护本事务的回滚不被干扰。
+    // 双方同时回滚（double-abort）在正确性上是安全的，工作负载会自动重试。
     bool ww_conflict_abort(txn_id_t txn_id) {
-        std::lock_guard<std::mutex> al(latch_);
-        aborting_txns_.insert(txn_id);
         return false;
     }
 
@@ -304,8 +309,7 @@ public:
                 // 检查删除者是否仍活跃（排除正�?aborting 的事务）
                 std::lock_guard<std::mutex> al(latch_);
                 if (active_txns_.count(ver.deleted_by) && aborting_txns_.count(ver.deleted_by) == 0) {
-                    aborting_txns_.insert(txn_id);  // 立即标记自己 aborting，避免交叉冲突双 abort
-                    return false;  // 其他活跃事务正在删除此位置 → 冲突
+                    return false;  // 其他活跃事务正在删除此位置 → 冲突（不在此处标记 aborting，见 ww_conflict_abort 说明）
                 }
             }
             // 检查是否有其他活跃事务的未提交创建
@@ -314,8 +318,7 @@ public:
                     // 未提交的创建 �?检查是否活跃（排除正在 aborting 的事务）
                     std::lock_guard<std::mutex> al(latch_);
                     if (active_txns_.count(ver.created_by) && aborting_txns_.count(ver.created_by) == 0) {
-                        aborting_txns_.insert(txn_id);  // 立即标记自己 aborting，避免交叉冲突双 abort
-                        return false;  // 其他活跃事务在此位置有未提交写入 → 冲突
+                        return false;  // 其他活跃事务在此位置有未提交写入 → 冲突（不在此处标记 aborting）
                     }
                 }
             }
