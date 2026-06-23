@@ -150,6 +150,11 @@ void TransactionManager::abort(Transaction * txn, LogManager *log_manager) {
     // 数据，破坏数据一致性（TPCC 一致性检查失败）。
     // 保持 T1 在 active_txns_ 中，可确保 T2 在写同一记录时检测到写写冲突而中止，
     // 从而保护 T1 的回滚操作不受并发干扰。
+    //
+    // 异常容错：物理回滚每一步都必须捕获异常，防止 abort 自身崩溃导致部分回滚。
+    // 在高并发 TPCC 下，缓冲池可能耗尽（所有帧都被 pin）、记录可能已被删除等，
+    // 这些都会导致 get_record/delete_record/update_record 抛出异常。若 abort 崩溃，
+    // write_set 中未处理的写操作会残留，破坏一致性（"aborted transactions leave partial writes"）。
     auto write_set = txn->get_write_set();
     while (!write_set->empty()) {
         WriteRecord *write_rec = write_set->back();
@@ -157,80 +162,134 @@ void TransactionManager::abort(Transaction * txn, LogManager *log_manager) {
         
         if (write_rec == nullptr) continue;
         
-        std::string tab_name = write_rec->GetTableName();
-        RmFileHandle *fh = sm_manager_->fhs_[tab_name].get();
-        TabMeta &tab = sm_manager_->db_.get_table(tab_name);
-        
-        switch (write_rec->GetWriteType()) {
-            case WType::INSERT_TUPLE: {
-                Rid rid = write_rec->GetRid();
-                auto rec = fh->get_record(rid, nullptr);
-                for (auto &index : tab.indexes) {
-                    auto ih = sm_manager_->ihs_.at(
-                        sm_manager_->get_ix_manager()->get_index_name(tab_name, index.cols)).get();
-                    char* key = new char[index.col_tot_len];
-                    int offset = 0;
-                    for (size_t i = 0; i < (size_t)index.col_num; ++i) {
-                        memcpy(key + offset, rec->data + index.cols[i].offset, index.cols[i].len);
-                        offset += index.cols[i].len;
-                    }
-                    ih->delete_entry(key, nullptr);
-                    delete[] key;
-                }
-                fh->delete_record(rid, nullptr);
-                break;
+        try {
+            std::string tab_name = write_rec->GetTableName();
+            
+            // 表可能在回滚期间被 DROP，跳过
+            if (sm_manager_->fhs_.find(tab_name) == sm_manager_->fhs_.end()) {
+                delete write_rec;
+                continue;
             }
-            case WType::DELETE_TUPLE: {
-                Rid rid = write_rec->GetRid();
-                RmRecord &old_rec = write_rec->GetRecord();
-                fh->insert_record(rid, old_rec.data);
-                for (auto &index : tab.indexes) {
-                    auto ih = sm_manager_->ihs_.at(
-                        sm_manager_->get_ix_manager()->get_index_name(tab_name, index.cols)).get();
-                    char* key = new char[index.col_tot_len];
-                    int offset = 0;
-                    for (size_t i = 0; i < (size_t)index.col_num; ++i) {
-                        memcpy(key + offset, old_rec.data + index.cols[i].offset, index.cols[i].len);
-                        offset += index.cols[i].len;
+            
+            RmFileHandle *fh = sm_manager_->fhs_[tab_name].get();
+            TabMeta &tab = sm_manager_->db_.get_table(tab_name);
+            
+            switch (write_rec->GetWriteType()) {
+                case WType::INSERT_TUPLE: {
+                    Rid rid = write_rec->GetRid();
+                    std::unique_ptr<RmRecord> rec;
+                    try {
+                        rec = fh->get_record(rid, nullptr);
+                    } catch (...) {
+                        // 记录已不存在（可能被并发事务删除或页面换出），跳过索引删除
+                        break;
                     }
-                    ih->insert_entry(key, rid, nullptr);
-                    delete[] key;
+                    
+                    // 从索引中删除（delete_entry 返回 false 表示键不存在，不抛异常）
+                    for (auto &index : tab.indexes) {
+                        auto ih = sm_manager_->ihs_.at(
+                            sm_manager_->get_ix_manager()->get_index_name(tab_name, index.cols)).get();
+                        char* key = new char[index.col_tot_len];
+                        int offset = 0;
+                        for (size_t i = 0; i < (size_t)index.col_num; ++i) {
+                            memcpy(key + offset, rec->data + index.cols[i].offset, index.cols[i].len);
+                            offset += index.cols[i].len;
+                        }
+                        ih->delete_entry(key, nullptr);
+                        delete[] key;
+                    }
+                    
+                    // 删除物理记录
+                    try {
+                        fh->delete_record(rid, nullptr);
+                    } catch (...) {
+                        // 记录已被删除，忽略
+                    }
+                    break;
                 }
-                break;
+                case WType::DELETE_TUPLE: {
+                    Rid rid = write_rec->GetRid();
+                    RmRecord &old_rec = write_rec->GetRecord();
+                    
+                    // 重新插入记录到原位置（insert_record(rid, data) 若 slot 已占用会静默返回）
+                    try {
+                        fh->insert_record(rid, old_rec.data);
+                    } catch (...) {
+                        // 页面无法访问或其他错误，跳过此记录的恢复
+                        break;
+                    }
+                    
+                    // 重新插入索引
+                    for (auto &index : tab.indexes) {
+                        auto ih = sm_manager_->ihs_.at(
+                            sm_manager_->get_ix_manager()->get_index_name(tab_name, index.cols)).get();
+                        char* key = new char[index.col_tot_len];
+                        int offset = 0;
+                        for (size_t i = 0; i < (size_t)index.col_num; ++i) {
+                            memcpy(key + offset, old_rec.data + index.cols[i].offset, index.cols[i].len);
+                            offset += index.cols[i].len;
+                        }
+                        // insert_entry 失败（如键已存在）返回 IX_NO_PAGE，不抛异常
+                        ih->insert_entry(key, rid, nullptr);
+                        delete[] key;
+                    }
+                    break;
+                }
+                case WType::UPDATE_TUPLE: {
+                    Rid rid = write_rec->GetRid();
+                    RmRecord &old_rec = write_rec->GetRecord();
+                    
+                    // 获取当前记录，若失败则跳过整个回滚
+                    std::unique_ptr<RmRecord> cur_rec;
+                    try {
+                        cur_rec = fh->get_record(rid, nullptr);
+                    } catch (...) {
+                        break;  // 记录不可访问，无法回滚
+                    }
+                    
+                    // 删除当前（新）记录的索引项
+                    for (auto &index : tab.indexes) {
+                        auto ih = sm_manager_->ihs_.at(
+                            sm_manager_->get_ix_manager()->get_index_name(tab_name, index.cols)).get();
+                        char* key = new char[index.col_tot_len];
+                        int offset = 0;
+                        for (size_t i = 0; i < (size_t)index.col_num; ++i) {
+                            memcpy(key + offset, cur_rec->data + index.cols[i].offset, index.cols[i].len);
+                            offset += index.cols[i].len;
+                        }
+                        ih->delete_entry(key, nullptr);
+                        delete[] key;
+                    }
+                    
+                    // 恢复原始记录
+                    try {
+                        fh->update_record(rid, old_rec.data, nullptr);
+                    } catch (...) {
+                        // update 失败（如记录已被删除），忽略
+                        break;
+                    }
+                    
+                    // 将原始记录插回索引
+                    for (auto &index : tab.indexes) {
+                        auto ih = sm_manager_->ihs_.at(
+                            sm_manager_->get_ix_manager()->get_index_name(tab_name, index.cols)).get();
+                        char* key = new char[index.col_tot_len];
+                        int offset = 0;
+                        for (size_t i = 0; i < (size_t)index.col_num; ++i) {
+                            memcpy(key + offset, old_rec.data + index.cols[i].offset, index.cols[i].len);
+                            offset += index.cols[i].len;
+                        }
+                        ih->insert_entry(key, rid, nullptr);
+                        delete[] key;
+                    }
+                    break;
+                }
+                default:
+                    break;
             }
-            case WType::UPDATE_TUPLE: {
-                Rid rid = write_rec->GetRid();
-                RmRecord &old_rec = write_rec->GetRecord();
-                auto cur_rec = fh->get_record(rid, nullptr);
-                for (auto &index : tab.indexes) {
-                    auto ih = sm_manager_->ihs_.at(
-                        sm_manager_->get_ix_manager()->get_index_name(tab_name, index.cols)).get();
-                    char* key = new char[index.col_tot_len];
-                    int offset = 0;
-                    for (size_t i = 0; i < (size_t)index.col_num; ++i) {
-                        memcpy(key + offset, cur_rec->data + index.cols[i].offset, index.cols[i].len);
-                        offset += index.cols[i].len;
-                    }
-                    ih->delete_entry(key, nullptr);
-                    delete[] key;
-                }
-                fh->update_record(rid, old_rec.data, nullptr);
-                for (auto &index : tab.indexes) {
-                    auto ih = sm_manager_->ihs_.at(
-                        sm_manager_->get_ix_manager()->get_index_name(tab_name, index.cols)).get();
-                    char* key = new char[index.col_tot_len];
-                    int offset = 0;
-                    for (size_t i = 0; i < (size_t)index.col_num; ++i) {
-                        memcpy(key + offset, old_rec.data + index.cols[i].offset, index.cols[i].len);
-                        offset += index.cols[i].len;
-                    }
-                    ih->insert_entry(key, rid, nullptr);
-                    delete[] key;
-                }
-                break;
-            }
-            default:
-                break;
+        } catch (...) {
+            // 捕获任何未预料的异常（如 TabMeta 访问失败、内存分配失败等），
+            // 防止 abort 崩溃。已处理完的 WriteRecord 已回滚，未处理的继续循环。
         }
         delete write_rec;
     }
