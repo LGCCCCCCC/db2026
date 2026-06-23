@@ -20,7 +20,7 @@ std::unique_ptr<RmRecord> RmFileHandle::get_record(const Rid& rid, Context* cont
     // Todo:
     // 1. 获取指定记录所在的page handle
     // 2. 初始化一个指向RmRecord的指针（赋值其内部的data和size）
-    std::shared_lock<std::shared_mutex> guard(latch_);
+    std::lock_guard<std::mutex> guard(latch_);
     
     RmPageHandle page_handle = fetch_page_handle(rid.page_no);
     
@@ -53,7 +53,7 @@ Rid RmFileHandle::insert_record(char* buf, Context* context) {
     // 3. 将buf复制到空闲slot位置
     // 4. 更新page_handle.page_hdr中的数据结构
     // 注意考虑插入一条记录后页面已满的情况，需要更新file_hdr_.first_free_page_no
-    std::unique_lock<std::shared_mutex> guard(latch_);
+    std::lock_guard<std::mutex> guard(latch_);
     
     RmPageHandle page_handle = create_page_handle();
     
@@ -85,7 +85,7 @@ Rid RmFileHandle::insert_record(char* buf, Context* context) {
  * @param {char*} buf 要插入记录的数据
  */
 void RmFileHandle::insert_record(const Rid& rid, char* buf) {
-    std::unique_lock<std::shared_mutex> guard(latch_);
+    std::lock_guard<std::mutex> guard(latch_);
     
     RmPageHandle page_handle = fetch_page_handle(rid.page_no);
     
@@ -116,7 +116,7 @@ void RmFileHandle::delete_record(const Rid& rid, Context* context) {
     // 1. 获取指定记录所在的page handle
     // 2. 更新page_handle.page_hdr中的数据结构
     // 注意考虑删除一条记录后页面未满的情况，需要调用release_page_handle()
-    std::unique_lock<std::shared_mutex> guard(latch_);
+    std::lock_guard<std::mutex> guard(latch_);
     
     RmPageHandle page_handle = fetch_page_handle(rid.page_no);
     
@@ -153,10 +153,7 @@ void RmFileHandle::update_record(const Rid& rid, char* buf, Context* context) {
     // Todo:
     // 1. 获取指定记录所在的page handle
     // 2. 更新记录
-    // update_record 不修改 file_hdr_ 或 bitmap，仅覆写已有 slot 数据。
-    // 在 MVCC 下同一 rid 不会有两个事务同时写（写写冲突检测保证），
-    // 因此使用共享锁即可，允许与其他 get_record/update_record 并行。
-    std::shared_lock<std::shared_mutex> guard(latch_);
+    std::lock_guard<std::mutex> guard(latch_);
     
     RmPageHandle page_handle = fetch_page_handle(rid.page_no);
     
