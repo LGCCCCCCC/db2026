@@ -87,11 +87,11 @@ void TransactionManager::commit(Transaction* txn, LogManager* log_manager) {
     mvcc_manager_.commit_versions(txn->get_transaction_id(), commit_ts);
     mvcc_manager_.remove_active_txn(txn->get_transaction_id());
 
-    // MVCC GC: 每隔一定数量的提交触发一次，频率根据版本量自适应
+    // MVCC GC: 每隔一定数量的提交才触发一次
     {
         static std::atomic<int> gc_commit_counter{0};
         int cnt = ++gc_commit_counter;
-        if (cnt % 2000 == 0) {
+        if (cnt % 5000 == 0) {
             timestamp_t min_ts = mvcc_manager_.get_min_active_start_ts();
             if (min_ts == INVALID_TS) {
                 mvcc_manager_.gc_versions(commit_ts + 1);

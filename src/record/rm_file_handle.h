@@ -13,8 +13,6 @@ See the Mulan PSL v2 for more details. */
 #include <assert.h>
 
 #include <memory>
-#include <mutex>
-#include <shared_mutex>
 
 #include "bitmap.h"
 #include "common/context.h"
@@ -38,7 +36,7 @@ struct RmPageHandle {
 
     // 返回指定slot_no的slot存储收地址
     char* get_slot(int slot_no) const {
-        return slots + slot_no * file_hdr->record_size;  // slots的首地址 + slot个数 * 每个slot的大小(每个record的大小)
+        return slots + slot_no * file_hdr->record_size;
     }
 };
 
@@ -52,30 +50,22 @@ class RmFileHandle {
     BufferPoolManager *buffer_pool_manager_;
     int fd_;        // 打开文件后产生的文件句柄
     RmFileHdr file_hdr_;    // 文件头，维护当前表文件的元数据
-    mutable std::shared_mutex latch_;   // 保护并发访问：insert/delete 用排他锁，get/update 用共享锁
 
    public:
     RmFileHandle(DiskManager *disk_manager, BufferPoolManager *buffer_pool_manager, int fd)
         : disk_manager_(disk_manager), buffer_pool_manager_(buffer_pool_manager), fd_(fd) {
-        // 注意：这里从磁盘中读出文件描述符为fd的文件的file_hdr，读到内存中
-        // 这里实际就是初始化file_hdr，只不过是从磁盘中读出进行初始化
-        // init file_hdr_
         disk_manager_->read_page(fd, RM_FILE_HDR_PAGE, (char *)&file_hdr_, sizeof(file_hdr_));
-        // disk_manager管理的fd对应的文件中，设置从file_hdr_.num_pages开始分配page_no
         disk_manager_->set_fd2pageno(fd, file_hdr_.num_pages);
     }
 
     RmFileHdr get_file_hdr() { return file_hdr_; }
     int GetFd() { return fd_; }
     
-    // 将文件头刷写到磁盘
     void flush_file_hdr() {
         disk_manager_->write_page(fd_, RM_FILE_HDR_PAGE, (char*)&file_hdr_, sizeof(file_hdr_));
     }
 
-    /* 判断指定位置上是否已经存在一条记录，通过Bitmap来判断 */
     bool is_record(const Rid &rid) const {
-        std::shared_lock<std::shared_mutex> guard(latch_);
         RmPageHandle page_handle = fetch_page_handle(rid.page_no);
         bool result = Bitmap::is_set(page_handle.bitmap, rid.slot_no);
         buffer_pool_manager_->unpin_page(PageId{fd_, rid.page_no}, false);
