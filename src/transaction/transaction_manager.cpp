@@ -134,11 +134,7 @@ void TransactionManager::abort(Transaction * txn, LogManager *log_manager) {
     if (txn == nullptr) {
         return;
     }
-    
-    // MVCC: 立即标记事务为 aborting，使并发事务在写写冲突检测中不再视其为活跃冲突方。
-    // 这防止"死锁"：若 T1 已因冲突即将 abort，T2 不应再因 T1 的标记而冲突。
-    mvcc_manager_.mark_aborting(txn->get_transaction_id());
-    
+
     // WAL: 写ABORT日志
     if (log_manager != nullptr) {
         AbortLogRecord log_rec(txn->get_transaction_id());
@@ -147,7 +143,13 @@ void TransactionManager::abort(Transaction * txn, LogManager *log_manager) {
         txn->set_prev_lsn(lsn);
     }
     
-    // 1. 回滚所有写操作（从后往前）
+    // 1. 物理回滚（从后往前）
+    // 关键：物理回滚必须在 mark_aborting 之前执行。
+    // 若先 mark_aborting，并发事务 T2 会认为 T1 已不活跃，绕过写写冲突检测直接
+    // 修改 T1 正在回滚的记录，导致 T1 的 get_record/update_record 读到/覆盖 T2 的
+    // 数据，破坏数据一致性（TPCC 一致性检查失败）。
+    // 保持 T1 在 active_txns_ 中，可确保 T2 在写同一记录时检测到写写冲突而中止，
+    // 从而保护 T1 的回滚操作不受并发干扰。
     auto write_set = txn->get_write_set();
     while (!write_set->empty()) {
         WriteRecord *write_rec = write_set->back();
@@ -161,11 +163,8 @@ void TransactionManager::abort(Transaction * txn, LogManager *log_manager) {
         
         switch (write_rec->GetWriteType()) {
             case WType::INSERT_TUPLE: {
-                // 回滚插入：先从索引删除，再删除记录
                 Rid rid = write_rec->GetRid();
                 auto rec = fh->get_record(rid, nullptr);
-                
-                // 从索引中删除
                 for (auto &index : tab.indexes) {
                     auto ih = sm_manager_->ihs_.at(
                         sm_manager_->get_ix_manager()->get_index_name(tab_name, index.cols)).get();
@@ -178,20 +177,13 @@ void TransactionManager::abort(Transaction * txn, LogManager *log_manager) {
                     ih->delete_entry(key, nullptr);
                     delete[] key;
                 }
-                
-                // 删除记录
                 fh->delete_record(rid, nullptr);
                 break;
             }
             case WType::DELETE_TUPLE: {
-                // 回滚删除：重新插入记录和索引
                 Rid rid = write_rec->GetRid();
                 RmRecord &old_rec = write_rec->GetRecord();
-                
-                // 重新插入记录到原位置
                 fh->insert_record(rid, old_rec.data);
-                
-                // 重新插入索引
                 for (auto &index : tab.indexes) {
                     auto ih = sm_manager_->ihs_.at(
                         sm_manager_->get_ix_manager()->get_index_name(tab_name, index.cols)).get();
@@ -207,11 +199,8 @@ void TransactionManager::abort(Transaction * txn, LogManager *log_manager) {
                 break;
             }
             case WType::UPDATE_TUPLE: {
-                // 回滚更新：恢复原始记录
                 Rid rid = write_rec->GetRid();
                 RmRecord &old_rec = write_rec->GetRecord();
-                
-                // 获取当前记录（更新后的），从索引中删除
                 auto cur_rec = fh->get_record(rid, nullptr);
                 for (auto &index : tab.indexes) {
                     auto ih = sm_manager_->ihs_.at(
@@ -225,11 +214,7 @@ void TransactionManager::abort(Transaction * txn, LogManager *log_manager) {
                     ih->delete_entry(key, nullptr);
                     delete[] key;
                 }
-                
-                // 恢复原始记录
                 fh->update_record(rid, old_rec.data, nullptr);
-                
-                // 将原始记录插回索引
                 for (auto &index : tab.indexes) {
                     auto ih = sm_manager_->ihs_.at(
                         sm_manager_->get_ix_manager()->get_index_name(tab_name, index.cols)).get();
@@ -265,7 +250,8 @@ void TransactionManager::abort(Transaction * txn, LogManager *log_manager) {
         log_manager->flush_log_to_disk();
     }
     
-    // 5. MVCC: 撤销所有版本修改
+    // 5. MVCC: 物理回滚完成后再标记 aborting 并清理版本链
+    mvcc_manager_.mark_aborting(txn->get_transaction_id());
     mvcc_manager_.abort_versions(txn->get_transaction_id());
     mvcc_manager_.remove_active_txn(txn->get_transaction_id());
     

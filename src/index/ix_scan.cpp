@@ -17,7 +17,7 @@ See the Mulan PSL v2 for more details. */
  */
 void IxScan::next() {
     assert(!is_end());
-    std::lock_guard<std::recursive_mutex> guard(ih_->root_latch_);
+    std::shared_lock<std::shared_timed_mutex> guard(ih_->root_latch_);
     IxNodeHandle *node = ih_->fetch_node(iid_.page_no);
     assert(node->is_leaf_page());
     assert(iid_.slot_no < node->get_size());
@@ -33,6 +33,6 @@ void IxScan::next() {
 }
 
 Rid IxScan::rid() const {
-    std::lock_guard<std::recursive_mutex> guard(ih_->root_latch_);
+    std::shared_lock<std::shared_timed_mutex> guard(ih_->root_latch_);
     return ih_->get_rid(iid_);
 }

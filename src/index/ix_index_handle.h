@@ -11,6 +11,7 @@ See the Mulan PSL v2 for more details. */
 #pragma once
 
 #include <mutex>
+#include <shared_mutex>
 #include "ix_defs.h"
 #include "transaction/transaction.h"
 
@@ -168,7 +169,7 @@ class IxIndexHandle {
     BufferPoolManager *buffer_pool_manager_;
     int fd_;                                    // 存储B+树的文件
     IxFileHdr* file_hdr_;                       // 存了root_page，但其初始化为2（第0页存FILE_HDR_PAGE，第1页存LEAF_HEADER_PAGE）
-    mutable std::recursive_mutex root_latch_;   // 保护 B+ 树并发读写（mutable 允许 const 方法加锁）
+    mutable std::shared_timed_mutex root_latch_;   // 读写锁保护 B+ 树并发（读操作共享、写操作排他）
 
    public:
     IxIndexHandle(DiskManager *disk_manager, BufferPoolManager *buffer_pool_manager, int fd);
