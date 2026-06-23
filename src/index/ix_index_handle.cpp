@@ -219,15 +219,10 @@ IxIndexHandle::IxIndexHandle(DiskManager *disk_manager, BufferPoolManager *buffe
  */
 std::pair<IxNodeHandle *, bool> IxIndexHandle::find_leaf_page(const char *key, Operation operation,
                                                             Transaction *transaction, bool find_first) {
-    // 并发控制：读写锁分离
-    // 读操作（FIND）加共享锁，允许多个并发读，返回 is_root_locked = false
-    // 写操作（INSERT/DELETE）加排他锁，互斥写与其他读写，返回 is_root_locked = true
-    bool is_write = (operation != Operation::FIND);
-    if (is_write) {
-        root_latch_.lock();
-    } else {
-        root_latch_.lock_shared();
-    }
+    // 并发控制：对 B+ 树加锁保护并发读写。
+    // 写操作（INSERT/DELETE）获取排他锁后持有到操作完成（由 insert_entry/delete_entry 解锁）。
+    // 读操作（FIND）也需要获取锁以避免读到分裂/合并中间态，但这里简化为统一加锁。
+    root_latch_.lock();
     
     // 获取根节点
     IxNodeHandle *node = fetch_node(file_hdr_->root_page_);
@@ -249,7 +244,7 @@ std::pair<IxNodeHandle *, bool> IxIndexHandle::find_leaf_page(const char *key, O
         node = child;
     }
     
-    return std::make_pair(node, is_write);
+    return std::make_pair(node, true);
 }
 
 /**
@@ -271,14 +266,12 @@ bool IxIndexHandle::get_value(const char *key, std::vector<Rid> *result, Transac
         buffer_pool_manager_->unpin_page(leaf_node->get_page_id(), false);
         delete leaf_node;
         if (is_root_locked) root_latch_.unlock();
-        else root_latch_.unlock_shared();
         return true;
     }
     
     buffer_pool_manager_->unpin_page(leaf_node->get_page_id(), false);
     delete leaf_node;
     if (is_root_locked) root_latch_.unlock();
-    else root_latch_.unlock_shared();
     return false;
 }
 
@@ -682,22 +675,18 @@ Iid IxIndexHandle::lower_bound(const char *key) {
     Iid iid;
     if (pos == leaf_node->get_size()) {
         if (leaf_node->get_page_no() == file_hdr_->last_leaf_) {
-            iid.page_no = leaf_node->get_page_no();
-            iid.slot_no = pos;
+            iid = {leaf_node->get_page_no(), pos};
         } else {
             // 到下一个叶子的第一个位置
-            iid.page_no = leaf_node->get_next_leaf();
-            iid.slot_no = 0;
+            iid = {leaf_node->get_next_leaf(), 0};
         }
     } else {
-        iid.page_no = leaf_node->get_page_no();
-        iid.slot_no = pos;
+        iid = {leaf_node->get_page_no(), pos};
     }
     
     buffer_pool_manager_->unpin_page(leaf_node->get_page_id(), false);
     delete leaf_node;
     if (is_root_locked) root_latch_.unlock();
-    else root_latch_.unlock_shared();
     return iid;
 }
 
@@ -728,22 +717,18 @@ Iid IxIndexHandle::upper_bound(const char *key) {
     Iid iid;
     if (pos == leaf_node->get_size()) {
         if (leaf_node->get_page_no() == file_hdr_->last_leaf_) {
-            iid.page_no = leaf_node->get_page_no();
-            iid.slot_no = pos;
+            iid = {leaf_node->get_page_no(), pos};
         } else {
             // 到下一个叶子的第一个位置
-            iid.page_no = leaf_node->get_next_leaf();
-            iid.slot_no = 0;
+            iid = {leaf_node->get_next_leaf(), 0};
         }
     } else {
-        iid.page_no = leaf_node->get_page_no();
-        iid.slot_no = pos;
+        iid = {leaf_node->get_page_no(), pos};
     }
     
     buffer_pool_manager_->unpin_page(leaf_node->get_page_id(), false);
     delete leaf_node;
     if (is_root_locked) root_latch_.unlock();
-    else root_latch_.unlock_shared();
     return iid;
 }
 
@@ -754,11 +739,9 @@ Iid IxIndexHandle::upper_bound(const char *key) {
  * @return Iid
  */
 Iid IxIndexHandle::leaf_end() const {
-    std::shared_lock<std::shared_timed_mutex> guard(root_latch_);
+    std::lock_guard<std::recursive_mutex> guard(root_latch_);
     IxNodeHandle *node = fetch_node(file_hdr_->last_leaf_);
-    Iid iid;
-    iid.page_no = file_hdr_->last_leaf_;
-    iid.slot_no = node->get_size();
+    Iid iid = {.page_no = file_hdr_->last_leaf_, .slot_no = node->get_size()};
     buffer_pool_manager_->unpin_page(node->get_page_id(), false);  // unpin it!
     delete node;
     return iid;
@@ -771,9 +754,7 @@ Iid IxIndexHandle::leaf_end() const {
  * @return Iid
  */
 Iid IxIndexHandle::leaf_begin() const {
-    Iid iid;
-    iid.page_no = file_hdr_->first_leaf_;
-    iid.slot_no = 0;
+    Iid iid = {.page_no = file_hdr_->first_leaf_, .slot_no = 0};
     return iid;
 }
 
