@@ -244,21 +244,10 @@ void QlManager::run_load(std::shared_ptr<LoadPlan> plan, Context *context) {
 
     // 预构建索引句柄列表，避免每行重复查找
     std::vector<std::pair<IxIndexHandle*, const IndexMeta*>> index_handles;
-    index_handles.reserve(tab.indexes.size());
     for (const auto &index : tab.indexes) {
         std::string ix_name = sm_manager_->get_ix_manager()->get_index_name(tab_name, index.cols);
         index_handles.emplace_back(sm_manager_->ihs_.at(ix_name).get(), &index);
     }
-    
-    auto build_index_key = [&](const IndexMeta* index, const RmRecord& record) {
-        auto key = std::make_unique<char[]>(index->col_tot_len);
-        int offset = 0;
-        for (size_t j = 0; j < static_cast<size_t>(index->col_num); j++) {
-            memcpy(key.get() + offset, record.data + index->cols[j].offset, index->cols[j].len);
-            offset += index->cols[j].len;
-        }
-        return key;
-    };
 
     size_t line_no = 1;  // 数据行从 1 开始计数（表头已跳过）
     while (std::getline(ifs, line)) {
@@ -309,13 +298,14 @@ void QlManager::run_load(std::shared_ptr<LoadPlan> plan, Context *context) {
         for (const auto &ih_pair : index_handles) {
             IxIndexHandle *ih = ih_pair.first;
             const IndexMeta *index = ih_pair.second;
-            auto key = std::make_unique<char[]>(index->col_tot_len);
+            char *key = new char[index->col_tot_len];
             int offset = 0;
             for (size_t j = 0; j < (size_t)index->col_num; j++) {
-                memcpy(key.get() + offset, rec.data + index->cols[j].offset, index->cols[j].len);
+                memcpy(key + offset, rec.data + index->cols[j].offset, index->cols[j].len);
                 offset += index->cols[j].len;
             }
-            page_id_t insert_result = ih->insert_entry(key.get(), rid, context->txn_);
+            page_id_t insert_result = ih->insert_entry(key, rid, context->txn_);
+            delete[] key;
             if (insert_result == IX_NO_PAGE) {
                 // 唯一性冲突：回滚已插入的记录和前面已插入的索引
                 fh->delete_record(rid, context);
@@ -395,12 +385,14 @@ void QlManager::select_from(std::unique_ptr<AbstractExecutor> executorTreeRoot, 
                             Context *context) {
     std::vector<std::string> captions;
     captions.reserve(sel_cols.size());
-    for (const auto &sel_col : sel_cols) {
+    for (auto &sel_col : sel_cols) {
+        // 优先使用别名，如果没有别名则使用列名
         if (!sel_col.alias.empty()) {
             captions.push_back(sel_col.alias);
         } else if (!sel_col.col_name.empty()) {
             captions.push_back(sel_col.col_name);
         } else {
+            // 对于 COUNT(*) 等没有列名的情况，使用空字符串或默认名称
             captions.push_back("");
         }
     }
@@ -417,7 +409,7 @@ void QlManager::select_from(std::unique_ptr<AbstractExecutor> executorTreeRoot, 
     // output.txt 会残留表头行，导致与标准答案（只有 "abort"）不匹配。
     std::stringstream file_buffer;
     file_buffer << "|";
-    for (size_t i = 0; i < captions.size(); ++i) {
+    for(int i = 0; i < (int)captions.size(); ++i) {
         file_buffer << " " << captions[i] << " |";
     }
     file_buffer << "\n";
@@ -435,7 +427,6 @@ void QlManager::select_from(std::unique_ptr<AbstractExecutor> executorTreeRoot, 
         }
         
         std::vector<std::string> columns;
-        columns.reserve(executorTreeRoot->cols().size());
         for (size_t col_idx = 0; col_idx < executorTreeRoot->cols().size(); col_idx++) {
             const auto& col = executorTreeRoot->cols()[col_idx];
             std::string col_str;

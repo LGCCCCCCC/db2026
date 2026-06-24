@@ -58,7 +58,6 @@ class NestedLoopJoinExecutor : public AbstractExecutor {
      */
     void beginTuple() override {
         is_end_ = false;
-        right_rec_cache_.reset();
         left_->beginTuple();
         if (left_->is_end()) {
             is_end_ = true;
@@ -70,13 +69,18 @@ class NestedLoopJoinExecutor : public AbstractExecutor {
             return;
         }
         right_->beginTuple();
+        
+        // 找到第一条满足条件的记录
         find_next_match();
     }
 
     void nextTuple() override {
         if (is_end_) return;
         
+        // 移动内表指针
         right_->nextTuple();
+        
+        // 继续查找下一条匹配
         find_next_match();
     }
 
@@ -84,6 +88,7 @@ class NestedLoopJoinExecutor : public AbstractExecutor {
         if (is_end_) return nullptr;
         if (!left_rec_ || !right_rec_cache_) return nullptr;
         
+        // 拼接左右记录（使用缓存的右表记录）
         auto join_rec = std::make_unique<RmRecord>(len_);
         memcpy(join_rec->data, left_rec_->data, left_->tupleLen());
         memcpy(join_rec->data + left_->tupleLen(), right_rec_cache_->data, right_->tupleLen());
@@ -108,27 +113,28 @@ class NestedLoopJoinExecutor : public AbstractExecutor {
      */
     void find_next_match() {
         while (!is_end_) {
+            // 遍历右表
             while (!right_->is_end()) {
                 auto right_rec = right_->Next();
                 if (right_rec && eval_join_conds(left_rec_.get(), right_rec.get())) {
-                    right_rec_cache_ = std::move(right_rec);
-                    return;
+                    right_rec_cache_ = std::move(right_rec);  // 缓存匹配的右表记录
+                    return;  // 找到匹配
                 }
                 right_->nextTuple();
             }
             
+            // 右表遍历完，移动左表到下一行
             left_->nextTuple();
             if (left_->is_end()) {
                 is_end_ = true;
-                right_rec_cache_.reset();
                 return;
             }
             left_rec_ = left_->Next();
             if (!left_rec_) {
                 is_end_ = true;
-                right_rec_cache_.reset();
                 return;
             }
+            // 重置右表扫描
             right_->beginTuple();
         }
     }

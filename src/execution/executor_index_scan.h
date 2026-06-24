@@ -198,19 +198,21 @@ class IndexScanExecutor : public AbstractExecutor {
         if (context_ == nullptr || context_->mvcc_mgr_ == nullptr || context_->txn_ == nullptr) return;
         if (!is_mvcc_level(context_->txn_->get_isolation_level())) return;
 
-        auto visible_absent = context_->mvcc_mgr_->get_visible_absent_records(
+        // 1. 物理不存在但快照可见的记录（被并发 DELETE 的）
+        auto absent_recs = context_->mvcc_mgr_->get_visible_absent_records(
             tab_name_,
             context_->txn_->get_transaction_id(),
             context_->txn_->get_start_ts(),
             context_->txn_->get_active_at_begin(),
             [this](const Rid& r) { return fh_->is_record(r); });
-        for (auto& pr : visible_absent) {
+        for (auto& pr : absent_recs) {
             if (conds_.empty() || cmp_conds(&pr.second, conds_)) {
                 extra_recs_.push_back(std::move(pr));
             }
         }
 
-        auto visible_updated = context_->mvcc_mgr_->get_visible_updated_records(
+        // 2. 物理存在但索引键被并发 UPDATE 修改的记录（MVCC 旧版本与物理数据不同）
+        auto updated_recs = context_->mvcc_mgr_->get_visible_updated_records(
             tab_name_,
             context_->txn_->get_transaction_id(),
             context_->txn_->get_start_ts(),
@@ -219,8 +221,10 @@ class IndexScanExecutor : public AbstractExecutor {
             [this](const Rid& r) -> std::unique_ptr<RmRecord> {
                 try { return fh_->get_record(r, nullptr); } catch (...) { return nullptr; }
             });
-        for (auto& pr : visible_updated) {
+        for (auto& pr : updated_recs) {
             if (conds_.empty() || cmp_conds(&pr.second, conds_)) {
+                // 去重：如果该 rid 已经在索引流中被 get_mvcc_record 正确还原，
+                // 则不需要重复添加（通过标记在 produce_merged 中去重）
                 extra_recs_.push_back(std::move(pr));
             }
         }
@@ -237,7 +241,7 @@ class IndexScanExecutor : public AbstractExecutor {
         while (scan_ != nullptr && !scan_->is_end()) {
             Rid r = scan_->rid();
             scan_->next();
-            if (r.page_no < 1) continue;
+            if (r.page_no < 1) continue;  // 跳过无效Rid
             auto rec = get_mvcc_record(r);
             if (rec == nullptr) continue;
             if (!conds_.empty() && !cmp_conds(rec.get(), conds_)) continue;
@@ -264,10 +268,12 @@ class IndexScanExecutor : public AbstractExecutor {
             } else if (!have_extra) {
                 take_extra = false;
             } else {
+                // 同一 rid 去重：如果索引流和补充记录指向同一 rid，跳过补充记录
                 if (pend_idx_rid_ == extra_recs_[extra_idx_].first) {
                     ++extra_idx_;
-                    continue;
+                    continue;  // 重新循环，用索引流的版本
                 }
+                // 补充记录键 <= 索引键时，先发补充记录，保证整体升序
                 take_extra = (cmp_index_key(extra_recs_[extra_idx_].second.data,
                                             pend_idx_rec_->data) <= 0);
             }
@@ -279,7 +285,7 @@ class IndexScanExecutor : public AbstractExecutor {
                 rid_ = pend_idx_rid_;
                 rm_record_ = std::move(pend_idx_rec_);
                 pend_idx_valid_ = false;
-                load_pending_index();
+                load_pending_index();  // 补充索引流前瞻
             }
             ssi_do_point_read(rid_);
             return;
@@ -331,10 +337,12 @@ class IndexScanExecutor : public AbstractExecutor {
 
 
     void beginTuple() override {
+        // SSI: 记录谓词读并检测读端依赖
         if (context_ != nullptr && context_->ssi_mgr_ != nullptr && context_->txn_ != nullptr &&
             is_ssi_level(context_->txn_->get_isolation_level()) && !context_->ssi_no_read_track_) {
             context_->ssi_mgr_->add_predicate_read(
                 context_->txn_->get_transaction_id(), tab_name_, conds_);
+            // 检查表级不可见写入者（精确谓词匹配：只有落在查询范围内的写入才建立依赖）
             auto& cols_ref = cols_;
             auto& conds_ref = conds_;
             auto invisible_writers = context_->mvcc_mgr_->get_invisible_writers_for_table(
@@ -357,39 +365,47 @@ class IndexScanExecutor : public AbstractExecutor {
             is_end_ = false;
             build_extra_records();
             scan_ = std::make_unique<IxScan>(ih_, lower_, upper_, sm_manager_->get_bpm());
+            // 归并索引流与补充记录（升序），发射第一条
             load_pending_index();
             produce_merged();
             return;
         }
         build_extra_records();
         
+        // 用两个独立 buffer 分别保存下界键和上界键
         char* lower_key = new char[index_meta_.col_tot_len];
         char* upper_key = new char[index_meta_.col_tot_len];
         memset(lower_key, 0, index_meta_.col_tot_len);
         memset(upper_key, 0, index_meta_.col_tot_len);
         
-        CompOp lower_op = OP_GE;
-        CompOp upper_op = OP_LE;
+        // 按索引列顺序，逐列分析条件并填充键值
+        // lower_key：用于计算下界；upper_key：用于计算上界
+        // lower_op / upper_op：最终确定边界是开区间还是闭区间
+        CompOp lower_op = OP_GE;   // 默认下界闭区间
+        CompOp upper_op = OP_LE;   // 默认上界闭区间
         bool has_lower = false;
         bool has_upper = false;
-        int lower_key_len = 0;
-        int upper_key_len = 0;
-        bool lower_stopped = false;
+        int lower_key_len = 0;     // lower_key 中已填充的字节数
+        int upper_key_len = 0;     // upper_key 中已填充的字节数
+        bool lower_stopped = false; // 是否遇到范围条件，停止继续匹配后续列
         bool upper_stopped = false;
         
         for (size_t i = 0; i < index_meta_.col_num; ++i) {
             const auto& index_col = index_meta_.cols[i];
+            
+            // 在条件列表中查找与当前索引列对应的等值/范围条件
             const Condition* eq_cond  = nullptr;
-            const Condition* gt_cond  = nullptr;
-            const Condition* lt_cond  = nullptr;
+            const Condition* gt_cond  = nullptr;  // > 或 >=
+            const Condition* lt_cond  = nullptr;  // < 或 <=
             
             for (const auto& cond : conds_) {
                 if (cond.lhs_col.col_name != index_col.name || !cond.is_rhs_val) continue;
-                if (cond.op == OP_EQ) eq_cond = &cond;
-                else if (cond.op == OP_GT || cond.op == OP_GE) gt_cond = &cond;
-                else if (cond.op == OP_LT || cond.op == OP_LE) lt_cond = &cond;
+                if (cond.op == OP_EQ)                              eq_cond = &cond;
+                else if (cond.op == OP_GT || cond.op == OP_GE)    gt_cond = &cond;
+                else if (cond.op == OP_LT || cond.op == OP_LE)    lt_cond = &cond;
             }
             
+            // --- 填充 lower_key ---
             if (!lower_stopped) {
                 if (eq_cond) {
                     memcpy(lower_key + lower_key_len, eq_cond->rhs_val.raw->data, index_col.len);
@@ -397,14 +413,16 @@ class IndexScanExecutor : public AbstractExecutor {
                 } else if (gt_cond) {
                     memcpy(lower_key + lower_key_len, gt_cond->rhs_val.raw->data, index_col.len);
                     lower_key_len += index_col.len;
-                    lower_op = gt_cond->op;
+                    lower_op = gt_cond->op;   // OP_GT 或 OP_GE
                     has_lower = true;
-                    lower_stopped = true;
+                    lower_stopped = true;     // 范围条件后不再匹配后续列
                 } else {
+                    // 此列无下界条件，后续列也不能用索引
                     lower_stopped = true;
                 }
             }
             
+            // --- 填充 upper_key ---
             if (!upper_stopped) {
                 if (eq_cond) {
                     memcpy(upper_key + upper_key_len, eq_cond->rhs_val.raw->data, index_col.len);
@@ -412,7 +430,7 @@ class IndexScanExecutor : public AbstractExecutor {
                 } else if (lt_cond) {
                     memcpy(upper_key + upper_key_len, lt_cond->rhs_val.raw->data, index_col.len);
                     upper_key_len += index_col.len;
-                    upper_op = lt_cond->op;
+                    upper_op = lt_cond->op;   // OP_LT 或 OP_LE
                     has_upper = true;
                     upper_stopped = true;
                 } else {
@@ -420,9 +438,11 @@ class IndexScanExecutor : public AbstractExecutor {
                 }
             }
             
+            // 若两侧均已停止匹配，提前退出
             if (lower_stopped && upper_stopped) break;
         }
         
+        // 计算 lower_key 已匹配到第几列（用于填充剩余列的极小/极大值）
         auto calc_matched_cols = [&](int filled_len) -> int {
             int matched = 0;
             int acc = 0;
@@ -437,32 +457,43 @@ class IndexScanExecutor : public AbstractExecutor {
         int lower_matched = calc_matched_cols(lower_key_len);
         int upper_matched = calc_matched_cols(upper_key_len);
         
+        // --- 计算 lower_ ---
         if (lower_key_len == 0 && !has_lower) {
+            // 没有任何下界条件
             lower_ = ih_->leaf_begin();
         } else if (has_lower) {
+            // 有显式的 > 或 >= 条件
             set_remaining_all_max(lower_matched, lower_key);
             if (lower_op == OP_GT) {
-                lower_ = ih_->upper_bound(lower_key);
+                lower_ = ih_->upper_bound(lower_key);   // 严格大于：从 upper_bound 开始
             } else {
+                // OP_GE：填充后续列为最小值，从 lower_bound 开始
                 set_remaining_all_min(lower_matched, lower_key);
                 lower_ = ih_->lower_bound(lower_key);
             }
         } else {
+            // 全是等值列（lower_key 全填了具体值），填充后续列为最小值
             set_remaining_all_min(lower_matched, lower_key);
             lower_ = ih_->lower_bound(lower_key);
         }
         
+        // --- 计算 upper_ ---
         if (upper_key_len == 0 && !has_upper) {
+            // 没有任何上界条件
             upper_ = ih_->leaf_end();
         } else if (has_upper) {
+            // 有显式的 < 或 <= 条件
             if (upper_op == OP_LT) {
+                // 严格小于：填充后续列为最小值，从 lower_bound 开始（不含该值）
                 set_remaining_all_min(upper_matched, upper_key);
                 upper_ = ih_->lower_bound(upper_key);
             } else {
+                // OP_LE：填充后续列为最大值，从 upper_bound 开始（含该值）
                 set_remaining_all_max(upper_matched, upper_key);
                 upper_ = ih_->upper_bound(upper_key);
             }
         } else {
+            // 全是等值列，填充后续列为最大值
             set_remaining_all_max(upper_matched, upper_key);
             upper_ = ih_->upper_bound(upper_key);
         }
@@ -470,8 +501,11 @@ class IndexScanExecutor : public AbstractExecutor {
         delete[] lower_key;
         delete[] upper_key;
         
+        // 创建扫描器
         scan_ = std::make_unique<IxScan>(ih_, lower_, upper_, sm_manager_->get_bpm());
         already_begin_ = true;
+
+        // 归并索引流与补充记录（升序），发射第一条
         load_pending_index();
         produce_merged();
     }
