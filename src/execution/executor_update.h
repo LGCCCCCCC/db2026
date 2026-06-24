@@ -240,9 +240,9 @@ class UpdateExecutor : public AbstractExecutor {
                 page_id_t insert_result = ih->insert_entry(new_key, rid, context_->txn_);
                 delete[] new_key;
                 if (insert_result == IX_NO_PAGE) {
-                    // 唯一性约束冲突：就地回滚物理更新，恢复记录和索引到原值
+                    // 唯一性约束冲突：回滚记录到原值，并重新插入旧索引 key
                     fh_->update_record(rid, rec->data, context_);
-                    // 重新插入旧索引键
+                    // 重新插入旧 key
                     for (auto &rollback_index : tab_.indexes) {
                         auto r_ih = sm_manager_->ihs_.at(
                             sm_manager_->get_ix_manager()->get_index_name(tab_name_, rollback_index.cols)).get();
@@ -254,16 +254,6 @@ class UpdateExecutor : public AbstractExecutor {
                         }
                         r_ih->insert_entry(old_key, rid, context_->txn_);
                         delete[] old_key;
-                    }
-                    // 关键：从 write_set 中移除该 UPDATE 记录，防止 abort() 重复回滚
-                    // write_set 是 deque，该 UPDATE 是刚追加的最后一个元素
-                    if (context_->txn_ != nullptr) {
-                        auto ws = context_->txn_->get_write_set();
-                        if (!ws->empty()) {
-                            WriteRecord* wr = ws->back();
-                            ws->pop_back();
-                            delete wr;  // 释放 WriteRecord 内存
-                        }
                     }
                     throw InternalError("Duplicate key violates unique index constraint");
                 }
