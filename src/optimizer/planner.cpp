@@ -32,17 +32,14 @@ bool Planner::get_index_cols(std::string tab_name, std::vector<Condition> curr_c
     index_col_names.clear();
     
     TabMeta& tab = sm_manager_->db_.get_table(tab_name);
-    
-    // 如果表没有索引，直接返回false
     if (tab.indexes.empty()) {
         return false;
     }
     
-    // 提取所有针对当前表的条件
-    std::map<std::string, Condition> cond_map; // col_name -> condition
+    std::map<std::string, const Condition*> cond_map;
     for (const auto& cond : curr_conds) {
-        if (cond.lhs_col.tab_name == tab_name) {
-            cond_map[cond.lhs_col.col_name] = cond;
+        if (cond.lhs_col.tab_name == tab_name && cond.is_rhs_val) {
+            cond_map.emplace(cond.lhs_col.col_name, &cond);
         }
     }
     
@@ -50,57 +47,44 @@ bool Planner::get_index_cols(std::string tab_name, std::vector<Condition> curr_c
         return false;
     }
     
-    // 遍历表的所有索引，找到最佳匹配的索引
     int best_match_len = 0;
     const IndexMeta* best_index = nullptr;
     
     for (const auto& index_meta : tab.indexes) {
         int match_len = 0;
+        bool can_continue = true;
         
-        // 检查最左匹配原则
-        for (size_t i = 0; i < index_meta.cols.size(); ++i) {
-            const std::string& col_name = index_meta.cols[i].name;
-            
-            // 如果这一列有条件
-            if (cond_map.find(col_name) != cond_map.end()) {
-                const Condition& cond = cond_map[col_name];
-                
-                // 检查条件类型
-                if (cond.is_rhs_val) {
-                    // 对于单点查询（=），可以继续匹配下一列
-                    if (cond.op == OP_EQ) {
-                        match_len++;
-                    }
-                    // 对于范围查询（<, >, <=, >=），可以使用但不能继续匹配后续列
-                    else if (cond.op == OP_LT || cond.op == OP_GT || 
-                             cond.op == OP_LE || cond.op == OP_GE) {
-                        match_len++;
-                        break; // 范围查询后不能再匹配更多列
-                    }
-                    else {
-                        // 不等于(!=)不能使用索引
-                        break;
-                    }
-                } else {
-                    // 列与列之间的比较，暂不使用索引
-                    break;
-                }
-            } else {
-                // 最左匹配原则：如果某一列没有条件，则不能匹配后续的列
+        for (const auto& index_col : index_meta.cols) {
+            auto cond_it = cond_map.find(index_col.name);
+            if (cond_it == cond_map.end()) {
                 break;
             }
+            
+            const Condition& cond = *cond_it->second;
+            if (cond.op == OP_EQ) {
+                ++match_len;
+                continue;
+            }
+            if (cond.op == OP_LT || cond.op == OP_GT || cond.op == OP_LE || cond.op == OP_GE) {
+                ++match_len;
+            } else {
+                can_continue = false;
+            }
+            break;
         }
         
-        // 更新最佳匹配
         if (match_len > best_match_len) {
             best_match_len = match_len;
             best_index = &index_meta;
         }
+        
+        if (!can_continue) {
+            continue;
+        }
     }
     
-    // 如果找到了可用的索引，返回该索引的所有列名（不是只返回匹配的列）
     if (best_match_len > 0 && best_index != nullptr) {
-        index_col_names.clear();
+        index_col_names.reserve(best_index->cols.size());
         for (const auto& col : best_index->cols) {
             index_col_names.push_back(col.name);
         }
@@ -291,7 +275,6 @@ std::shared_ptr<Plan> Planner::make_one_rel(std::shared_ptr<Query> query)
     auto x = std::dynamic_pointer_cast<ast::SelectStmt>(query->parse);
     std::vector<std::string> tables = query->tables;
     
-    // Scan table , 生成表算子列表tab_nodes
     std::vector<std::shared_ptr<Plan>> table_scan_executors(tables.size());
     for (size_t i = 0; i < tables.size(); i++) {
         auto curr_conds = pop_conds(query->conds, tables[i]);
@@ -299,18 +282,15 @@ std::shared_ptr<Plan> Planner::make_one_rel(std::shared_ptr<Query> query)
         bool index_exist = get_index_cols(tables[i], curr_conds, index_col_names);
         
         std::shared_ptr<Plan> scan_plan;
-        if (index_exist == false) {  // 该表没有索引
+        if (!index_exist) {
             index_col_names.clear();
-            // 创建不带条件的扫描节点
             scan_plan = std::make_shared<ScanPlan>(T_SeqScan, sm_manager_, tables[i], 
                                                     std::vector<Condition>(), index_col_names);
-        } else {  // 存在索引
-            // 对于索引扫描，将条件放在扫描节点
+        } else {
             scan_plan = std::make_shared<ScanPlan>(T_IndexScan, sm_manager_, tables[i], 
                                                     curr_conds, index_col_names);
         }
         
-        // 对于顺序扫描，将条件下推为Filter节点
         if (!index_exist && !curr_conds.empty()) {
             scan_plan = std::make_shared<FilterPlan>(scan_plan, curr_conds);
         }
@@ -318,49 +298,31 @@ std::shared_ptr<Plan> Planner::make_one_rel(std::shared_ptr<Query> query)
         table_scan_executors[i] = scan_plan;
     }
     
-    // 只有一个表，不需要join。
-    if(tables.size() == 1)
-    {
+    if (tables.size() == 1) {
         return table_scan_executors[0];
     }
     
-    // 获取where条件
     auto conds = std::move(query->conds);
     std::shared_ptr<Plan> table_join_executors;
-    
     int scantbl[tables.size()];
-    for(size_t i = 0; i < tables.size(); i++)
-    {
+    for (size_t i = 0; i < tables.size(); i++) {
         scantbl[i] = -1;
     }
     
-    if(conds.size() >= 1)
-    {
-        // 有连接条件
-        // 根据连接条件，生成第一层join
+    if (!conds.empty()) {
         std::vector<std::string> joined_tables(tables.size());
         auto it = conds.begin();
         while (it != conds.end()) {
-            std::shared_ptr<Plan> left , right;
-            
-            // 按 FROM 子句顺序确定外表（左）和内表（右）
-            // 不依赖条件的 lhs/rhs 顺序，避免 ON t_b.col = t_a.col 导致顺序颠倒
+            std::shared_ptr<Plan> left, right;
             std::string lhs_tab = it->lhs_col.tab_name;
             std::string rhs_tab = it->rhs_col.tab_name;
-            
-            // 找 lhs_tab 和 rhs_tab 在 tables 中的位置
             int lhs_idx = -1, rhs_idx = -1;
             for (size_t i = 0; i < tables.size(); i++) {
-                if (tables[i] == lhs_tab) lhs_idx = (int)i;
-                if (tables[i] == rhs_tab) rhs_idx = (int)i;
+                if (tables[i] == lhs_tab) lhs_idx = static_cast<int>(i);
+                if (tables[i] == rhs_tab) rhs_idx = static_cast<int>(i);
             }
-            
-            // FROM 子句中位置靠前的作为外表（左），靠后的作为内表（右）
             bool need_swap = (lhs_idx >= 0 && rhs_idx >= 0 && lhs_idx > rhs_idx);
-            
             if (need_swap) {
-                // 条件 lhs 的表在 FROM 中靠后，交换左右子树顺序
-                // 但不交换条件方向，保持与原始 SQL 一致
                 left = pop_scan(scantbl, rhs_tab, joined_tables, table_scan_executors);
                 right = pop_scan(scantbl, lhs_tab, joined_tables, table_scan_executors);
             } else {
@@ -369,28 +331,18 @@ std::shared_ptr<Plan> Planner::make_one_rel(std::shared_ptr<Query> query)
             }
             
             std::vector<Condition> join_conds{*it};
-            
-            // 判断使用哪种join方式
-            if(enable_nestedloop_join && enable_sortmerge_join) {
-                table_join_executors = std::make_shared<JoinPlan>(T_NestLoop, std::move(left), std::move(right), join_conds);
-            } else if(enable_nestedloop_join) {
-                table_join_executors = std::make_shared<JoinPlan>(T_NestLoop, std::move(left), std::move(right), join_conds);
-            } else if(enable_sortmerge_join) {
+            if (enable_sortmerge_join && !enable_nestedloop_join) {
                 table_join_executors = std::make_shared<JoinPlan>(T_SortMerge, std::move(left), std::move(right), join_conds);
             } else {
-                throw RMDBError("No join executor selected!");
+                table_join_executors = std::make_shared<JoinPlan>(T_NestLoop, std::move(left), std::move(right), join_conds);
             }
-            
-            // 检查是否可以使用 INLJ
             if (auto jp = std::dynamic_pointer_cast<JoinPlan>(table_join_executors)) {
                 check_index_join(jp);
             }
-
             it = conds.erase(it);
             break;
         }
         
-        // 根据连接条件，生成第2-n层join
         it = conds.begin();
         while (it != conds.end()) {
             std::shared_ptr<Plan> left_need_to_join_executors = nullptr;
@@ -403,35 +355,31 @@ std::shared_ptr<Plan> Planner::make_one_rel(std::shared_ptr<Query> query)
             if (std::find(joined_tables.begin(), joined_tables.end(), it->rhs_col.tab_name) == joined_tables.end()) {
                 right_need_to_join_executors = pop_scan(scantbl, it->rhs_col.tab_name, joined_tables, table_scan_executors);
                 isneedreverse = true;
-            } 
+            }
 
-            if(left_need_to_join_executors != nullptr && right_need_to_join_executors != nullptr) {
+            if (left_need_to_join_executors != nullptr && right_need_to_join_executors != nullptr) {
                 std::vector<Condition> join_conds{*it};
-                std::shared_ptr<Plan> temp_join_executors = std::make_shared<JoinPlan>(T_NestLoop, 
-                                                                    std::move(left_need_to_join_executors), 
-                                                                    std::move(right_need_to_join_executors), 
-                                                                    join_conds);
-                table_join_executors = std::make_shared<JoinPlan>(T_NestLoop, std::move(temp_join_executors), 
-                                                                    std::move(table_join_executors), 
-                                                                    std::vector<Condition>());
-            } else if(left_need_to_join_executors != nullptr || right_need_to_join_executors != nullptr) {
-                if(isneedreverse) {
-                    // 新表在右侧（rhs_col 所在表），条件方向不需要 swap
-                    // 因为下面已有结果在左、新表在右，条件方向保持不变
+                std::shared_ptr<Plan> temp_join_executors = std::make_shared<JoinPlan>(T_NestLoop,
+                                                                                       std::move(left_need_to_join_executors),
+                                                                                       std::move(right_need_to_join_executors),
+                                                                                       join_conds);
+                table_join_executors = std::make_shared<JoinPlan>(T_NestLoop, std::move(temp_join_executors),
+                                                                  std::move(table_join_executors),
+                                                                  std::vector<Condition>());
+            } else if (left_need_to_join_executors != nullptr || right_need_to_join_executors != nullptr) {
+                if (isneedreverse) {
                     left_need_to_join_executors = std::move(right_need_to_join_executors);
                 }
                 std::vector<Condition> join_conds{*it};
-                // 已有结果作为外表（左），新表作为内表（右）—— 符合左深树规范
                 table_join_executors = std::make_shared<JoinPlan>(T_NestLoop,
-                                                                    std::move(table_join_executors),
-                                                                    std::move(left_need_to_join_executors), join_conds);
-                // 检查是否可以使用 INLJ
+                                                                  std::move(table_join_executors),
+                                                                  std::move(left_need_to_join_executors),
+                                                                  join_conds);
                 if (auto jp = std::dynamic_pointer_cast<JoinPlan>(table_join_executors)) {
                     check_index_join(jp);
                 }
             } else {
-                // 条件无法直接下推，作为Join后的过滤条件
-                push_conds(std::move(&(*it)), table_join_executors);
+                push_conds(&(*it), table_join_executors);
             }
             it = conds.erase(it);
         }
@@ -440,16 +388,15 @@ std::shared_ptr<Plan> Planner::make_one_rel(std::shared_ptr<Query> query)
         scantbl[0] = 1;
     }
 
-    // 连接剩余表（已有结果作为外表/左，新表作为内表/右）—— 符合左深树规范
     for (size_t i = 0; i < tables.size(); i++) {
-        if(scantbl[i] == -1) {
+        if (scantbl[i] == -1) {
             table_join_executors = std::make_shared<JoinPlan>(T_NestLoop,
-                                                    std::move(table_join_executors),
-                                                    std::move(table_scan_executors[i]),
-                                                    std::vector<Condition>());
+                                                              std::move(table_join_executors),
+                                                              std::move(table_scan_executors[i]),
+                                                              std::vector<Condition>());
         }
     }
-
+    
     return table_join_executors;
 }
 
@@ -529,16 +476,12 @@ std::shared_ptr<Plan> Planner::generate_sort_plan(std::shared_ptr<Query> query, 
  * @param conds select plan 选取条件
  */
 std::shared_ptr<Plan> Planner::generate_select_plan(std::shared_ptr<Query> query, Context *context) {
-    //逻辑优化
     query = logical_optimization(std::move(query), context);
 
-    //物理优化
     auto sel_cols = query->cols;
     bool is_select_star = query->is_select_star;
     std::shared_ptr<Plan> plannerRoot = physical_optimization(query, context);
     
-    // 检查计划树顶层是否已经包含聚合节点（直接或被 Sort/Limit 包裹）
-    // 如果有聚合节点，AggregateExecutor 已经处理了投影，不需要再包裹 ProjectionPlan
     bool has_aggregate_at_top = false;
     if (std::dynamic_pointer_cast<AggregatePlan>(plannerRoot)) {
         has_aggregate_at_top = true;
@@ -551,7 +494,6 @@ std::shared_ptr<Plan> Planner::generate_select_plan(std::shared_ptr<Query> query
             has_aggregate_at_top = true;
         }
     } else if (auto limit_plan = std::dynamic_pointer_cast<LimitPlan>(plannerRoot)) {
-        // Limit 下面可能是 Aggregate 或 Sort(Aggregate)
         auto sub = limit_plan->subplan_;
         if (std::dynamic_pointer_cast<AggregatePlan>(sub)) {
             has_aggregate_at_top = true;
@@ -568,15 +510,11 @@ std::shared_ptr<Plan> Planner::generate_select_plan(std::shared_ptr<Query> query
     
     if (!has_aggregate_at_top) {
         if (!is_select_star) {
-            // 非 SELECT *：应用投影下推优化（给 Join 子树加 Project）
             plannerRoot = apply_projection_pushdown(plannerRoot, sel_cols);
         }
-        // SELECT * 时不做投影下推，Join 子树直接连接 Scan/Filter
         
-        // 确保顶层是投影节点
         auto proj = std::make_shared<ProjectionPlan>(T_Projection, std::move(plannerRoot), 
-                                                            std::move(sel_cols));
-        // SELECT * 时标记显示为 [*]
+                                                     std::move(sel_cols));
         proj->show_star_ = is_select_star;
         plannerRoot = proj;
     }
