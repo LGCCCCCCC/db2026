@@ -1155,28 +1155,31 @@ std::vector<ColMeta> Planner::get_plan_output_cols(std::shared_ptr<Plan> plan)
  */
 void Planner::check_index_join(std::shared_ptr<JoinPlan> join_plan)
 {
-    // 获取右表的表名
     std::string right_tab_name;
     std::shared_ptr<ScanPlan> right_scan;
-    
-    // 右表可能被 ProjectionPlan 或 FilterPlan 包裹
     auto right_plan = join_plan->right_;
-    if (auto proj = std::dynamic_pointer_cast<ProjectionPlan>(right_plan)) {
-        right_plan = proj->subplan_;
+
+    while (true) {
+        if (auto proj = std::dynamic_pointer_cast<ProjectionPlan>(right_plan)) {
+            right_plan = proj->subplan_;
+            continue;
+        }
+        break;
     }
-    if (auto filter = std::dynamic_pointer_cast<FilterPlan>(right_plan)) {
-        right_plan = filter->subplan_;
-    }
+
     right_scan = std::dynamic_pointer_cast<ScanPlan>(right_plan);
-    
-    if (!right_scan) return;  // 右表不是简单的 Scan
+    if (!right_scan) {
+        return;
+    }
+    if (!right_scan->conds_.empty()) {
+        return;
+    }
     
     right_tab_name = right_scan->tab_name_;
     
-    // 检查连接条件中涉及右表的列
     for (const auto& cond : join_plan->conds_) {
-        if (cond.is_rhs_val) continue;  // 只处理列-列条件
-        if (cond.op != OP_EQ) continue;  // 只处理等值连接
+        if (cond.is_rhs_val) continue;
+        if (cond.op != OP_EQ) continue;
         
         std::string join_col_name;
         if (cond.rhs_col.tab_name == right_tab_name) {
@@ -1187,27 +1190,21 @@ void Planner::check_index_join(std::shared_ptr<JoinPlan> join_plan)
             continue;
         }
         
-        // 检查右表是否有包含该连接列的索引
         TabMeta& tab = sm_manager_->db_.get_table(right_tab_name);
         for (const auto& index_meta : tab.indexes) {
-            // 检查索引的第一列是否匹配连接列
-            if (!index_meta.cols.empty() && index_meta.cols[0].name == join_col_name) {
-                // 找到匹配的索引！切换为 INLJ
+            if (index_meta.cols.size() == 1 && index_meta.cols[0].name == join_col_name) {
                 std::vector<std::string> idx_col_names;
+                idx_col_names.reserve(index_meta.cols.size());
                 for (const auto& col : index_meta.cols) {
                     idx_col_names.push_back(col.name);
                 }
                 
-                // 将右表 ScanPlan 切换为 IndexScan
                 right_scan->tag = T_IndexScan;
                 right_scan->index_col_names_ = idx_col_names;
-                
-                // 标记 JoinPlan 使用 INLJ
                 join_plan->use_index_join_ = true;
                 join_plan->right_tab_name_ = right_tab_name;
                 join_plan->index_col_names_ = idx_col_names;
-                
-                return;  // 找到一个就够了
+                return;
             }
         }
     }

@@ -249,6 +249,16 @@ void QlManager::run_load(std::shared_ptr<LoadPlan> plan, Context *context) {
         std::string ix_name = sm_manager_->get_ix_manager()->get_index_name(tab_name, index.cols);
         index_handles.emplace_back(sm_manager_->ihs_.at(ix_name).get(), &index);
     }
+    
+    auto build_index_key = [&](const IndexMeta* index) {
+        auto key = std::make_unique<char[]>(index->col_tot_len);
+        int offset = 0;
+        for (size_t j = 0; j < static_cast<size_t>(index->col_num); j++) {
+            memcpy(key.get() + offset, rec.data + index->cols[j].offset, index->cols[j].len);
+            offset += index->cols[j].len;
+        }
+        return key;
+    };
 
     size_t line_no = 1;  // 数据行从 1 开始计数（表头已跳过）
     while (std::getline(ifs, line)) {
@@ -299,14 +309,13 @@ void QlManager::run_load(std::shared_ptr<LoadPlan> plan, Context *context) {
         for (const auto &ih_pair : index_handles) {
             IxIndexHandle *ih = ih_pair.first;
             const IndexMeta *index = ih_pair.second;
-            char *key = new char[index->col_tot_len];
+            auto key = std::make_unique<char[]>(index->col_tot_len);
             int offset = 0;
             for (size_t j = 0; j < (size_t)index->col_num; j++) {
-                memcpy(key + offset, rec.data + index->cols[j].offset, index->cols[j].len);
+                memcpy(key.get() + offset, rec.data + index->cols[j].offset, index->cols[j].len);
                 offset += index->cols[j].len;
             }
-            page_id_t insert_result = ih->insert_entry(key, rid, context->txn_);
-            delete[] key;
+            page_id_t insert_result = ih->insert_entry(key.get(), rid, context->txn_);
             if (insert_result == IX_NO_PAGE) {
                 // 唯一性冲突：回滚已插入的记录和前面已插入的索引
                 fh->delete_record(rid, context);

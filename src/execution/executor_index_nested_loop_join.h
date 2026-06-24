@@ -93,10 +93,7 @@ class IndexNestedLoopJoinExecutor : public AbstractExecutor {
         }
         left_rec_ = left_->Next();
         
-        // 查找右表匹配
         find_right_matches();
-        
-        // 如果当前左行没有匹配，继续找下一个
         while (right_matches_.empty()) {
             left_->nextTuple();
             if (left_->is_end()) {
@@ -113,10 +110,11 @@ class IndexNestedLoopJoinExecutor : public AbstractExecutor {
         
         right_match_idx_++;
         if (right_match_idx_ < right_matches_.size()) {
-            return;  // 当前左行还有更多右表匹配
+            return;
         }
         
-        // 移动到下一个左表行
+        right_matches_.clear();
+        right_match_idx_ = 0;
         while (true) {
             left_->nextTuple();
             if (left_->is_end()) {
@@ -133,8 +131,8 @@ class IndexNestedLoopJoinExecutor : public AbstractExecutor {
 
     std::unique_ptr<RmRecord> Next() override {
         if (is_end_) return nullptr;
+        if (!left_rec_ || right_match_idx_ >= right_matches_.size()) return nullptr;
         
-        // 拼接左右记录
         auto join_rec = std::make_unique<RmRecord>(len_);
         memcpy(join_rec->data, left_rec_->data, left_->tupleLen());
         memcpy(join_rec->data + left_->tupleLen(), 
@@ -201,53 +199,50 @@ class IndexNestedLoopJoinExecutor : public AbstractExecutor {
         
         if (!left_rec_) return;
         
-        // 从连接条件中提取键值
-        // 连接条件形如: left_table.col = right_table.col
-        // 需要从 left_rec_ 中提取连接键的值
         std::unique_ptr<char[]> key(new char[index_meta_.col_tot_len]);
         memset(key.get(), 0, index_meta_.col_tot_len);
         
         bool key_built = false;
-        int key_offset = 0;  // 索引键中的偏移，从0开始累加
         for (const auto& cond : join_conds_) {
-            if (!cond.is_rhs_val) {
-                // 找到与右表索引列匹配的连接条件
-                std::string right_col_name;
-                std::string left_col_tab;
-                std::string left_col_name;
-                
-                if (cond.rhs_col.tab_name == right_tab_name_) {
-                    right_col_name = cond.rhs_col.col_name;
-                    left_col_tab = cond.lhs_col.tab_name;
-                    left_col_name = cond.lhs_col.col_name;
-                } else if (cond.lhs_col.tab_name == right_tab_name_) {
-                    right_col_name = cond.lhs_col.col_name;
-                    left_col_tab = cond.rhs_col.tab_name;
-                    left_col_name = cond.rhs_col.col_name;
-                } else {
+            if (cond.is_rhs_val) {
+                continue;
+            }
+            
+            std::string right_col_name;
+            std::string left_col_tab;
+            std::string left_col_name;
+            
+            if (cond.rhs_col.tab_name == right_tab_name_) {
+                right_col_name = cond.rhs_col.col_name;
+                left_col_tab = cond.lhs_col.tab_name;
+                left_col_name = cond.lhs_col.col_name;
+            } else if (cond.lhs_col.tab_name == right_tab_name_) {
+                right_col_name = cond.lhs_col.col_name;
+                left_col_tab = cond.rhs_col.tab_name;
+                left_col_name = cond.rhs_col.col_name;
+            } else {
+                continue;
+            }
+            
+            int cur_key_offset = 0;
+            for (size_t i = 0; i < index_meta_.cols.size(); i++) {
+                if (index_meta_.cols[i].name != right_col_name) {
+                    cur_key_offset += index_meta_.cols[i].len;
                     continue;
                 }
                 
-                // 检查是否是索引列，并使用正确的键偏移
-                int cur_key_offset = 0;
-                for (size_t i = 0; i < index_meta_.cols.size(); i++) {
-                    if (index_meta_.cols[i].name == right_col_name) {
-                        // 从左表记录中提取值
-                        const auto& left_cols = left_->cols();
-                        for (const auto& lcol : left_cols) {
-                            if (lcol.name == left_col_name && 
-                                (left_col_tab.empty() || lcol.tab_name == left_col_tab)) {
-                                memcpy(key.get() + cur_key_offset, 
-                                       left_rec_->data + lcol.offset, 
-                                       index_meta_.cols[i].len);
-                                key_built = true;
-                                break;
-                            }
-                        }
+                const auto& left_cols = left_->cols();
+                for (const auto& lcol : left_cols) {
+                    if (lcol.name == left_col_name &&
+                        (left_col_tab.empty() || lcol.tab_name == left_col_tab)) {
+                        memcpy(key.get() + cur_key_offset,
+                               left_rec_->data + lcol.offset,
+                               index_meta_.cols[i].len);
+                        key_built = true;
                         break;
                     }
-                    cur_key_offset += index_meta_.cols[i].len;
                 }
+                break;
             }
         }
         
@@ -255,18 +250,14 @@ class IndexNestedLoopJoinExecutor : public AbstractExecutor {
             return;
         }
         
-        // 使用索引查找匹配行
         Iid lower = right_ih_->lower_bound(key.get());
         Iid upper = right_ih_->upper_bound(key.get());
         
         auto scan = std::make_unique<IxScan>(right_ih_, lower, upper, sm_manager_->get_bpm());
-        
         while (!scan->is_end()) {
             Rid rid = scan->rid();
-            // MVCC: 获取可见版本而非直接读物理文件
             auto rec = get_mvcc_record(rid);
             if (rec) {
-                // SSI: 记录右表点读
                 ssi_track_right_read(rid);
                 right_matches_.push_back({rid, std::move(rec)});
             }
