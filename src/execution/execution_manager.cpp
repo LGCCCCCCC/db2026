@@ -250,11 +250,11 @@ void QlManager::run_load(std::shared_ptr<LoadPlan> plan, Context *context) {
         index_handles.emplace_back(sm_manager_->ihs_.at(ix_name).get(), &index);
     }
     
-    auto build_index_key = [&](const IndexMeta* index) {
+    auto build_index_key = [&](const IndexMeta* index, const RmRecord& record) {
         auto key = std::make_unique<char[]>(index->col_tot_len);
         int offset = 0;
         for (size_t j = 0; j < static_cast<size_t>(index->col_num); j++) {
-            memcpy(key.get() + offset, rec.data + index->cols[j].offset, index->cols[j].len);
+            memcpy(key.get() + offset, record.data + index->cols[j].offset, index->cols[j].len);
             offset += index->cols[j].len;
         }
         return key;
