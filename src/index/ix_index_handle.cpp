@@ -220,14 +220,9 @@ IxIndexHandle::IxIndexHandle(DiskManager *disk_manager, BufferPoolManager *buffe
 std::pair<IxNodeHandle *, bool> IxIndexHandle::find_leaf_page(const char *key, Operation operation,
                                                             Transaction *transaction, bool find_first) {
     // 并发控制：对 B+ 树加锁保护并发读写。
-    // 写操作（INSERT/DELETE）获取排他锁（lock）后持有到操作完成，与所有读写互斥。
-    // 读操作（FIND）获取共享锁（lock_shared），多个查询可并发下降到叶子，避免读到
-    // 分裂/合并中间态。调用方须以相同模式解锁：FIND -> unlock_shared，写 -> unlock。
-    if (operation == Operation::FIND) {
-        root_latch_.lock_shared();
-    } else {
-        root_latch_.lock();
-    }
+    // 写操作（INSERT/DELETE）获取排他锁后持有到操作完成（由 insert_entry/delete_entry 解锁）。
+    // 读操作（FIND）也需要获取锁以避免读到分裂/合并中间态，但这里简化为统一加锁。
+    root_latch_.lock();
     
     // 获取根节点
     IxNodeHandle *node = fetch_node(file_hdr_->root_page_);
@@ -270,13 +265,13 @@ bool IxIndexHandle::get_value(const char *key, std::vector<Rid> *result, Transac
         result->emplace_back(*rid);
         buffer_pool_manager_->unpin_page(leaf_node->get_page_id(), false);
         delete leaf_node;
-        if (is_root_locked) root_latch_.unlock_shared();  // FIND: 共享锁
+        if (is_root_locked) root_latch_.unlock();
         return true;
     }
     
     buffer_pool_manager_->unpin_page(leaf_node->get_page_id(), false);
     delete leaf_node;
-    if (is_root_locked) root_latch_.unlock_shared();  // FIND: 共享锁
+    if (is_root_locked) root_latch_.unlock();
     return false;
 }
 
@@ -691,7 +686,7 @@ Iid IxIndexHandle::lower_bound(const char *key) {
     
     buffer_pool_manager_->unpin_page(leaf_node->get_page_id(), false);
     delete leaf_node;
-    if (is_root_locked) root_latch_.unlock_shared();  // FIND: 共享锁
+    if (is_root_locked) root_latch_.unlock();
     return iid;
 }
 
@@ -733,7 +728,7 @@ Iid IxIndexHandle::upper_bound(const char *key) {
     
     buffer_pool_manager_->unpin_page(leaf_node->get_page_id(), false);
     delete leaf_node;
-    if (is_root_locked) root_latch_.unlock_shared();  // FIND: 共享锁
+    if (is_root_locked) root_latch_.unlock();
     return iid;
 }
 
@@ -744,7 +739,7 @@ Iid IxIndexHandle::upper_bound(const char *key) {
  * @return Iid
  */
 Iid IxIndexHandle::leaf_end() const {
-    std::shared_lock<std::shared_mutex> guard(root_latch_);  // 只读：共享锁
+    std::lock_guard<std::recursive_mutex> guard(root_latch_);
     IxNodeHandle *node = fetch_node(file_hdr_->last_leaf_);
     Iid iid = {.page_no = file_hdr_->last_leaf_, .slot_no = node->get_size()};
     buffer_pool_manager_->unpin_page(node->get_page_id(), false);  // unpin it!
