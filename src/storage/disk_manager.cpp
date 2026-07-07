@@ -27,11 +27,15 @@ DiskManager::DiskManager() { memset(fd2pageno_, 0, MAX_FD * (sizeof(std::atomic<
  * @param {int} num_bytes 要写入磁盘的数据大小
  */
 void DiskManager::write_page(int fd, page_id_t page_no, const char *offset, int num_bytes) {
-    // 使用 pwrite 进行定位写：pwrite 是原子的“定位+写”操作，不修改文件偏移量，
-    // 因此多个线程可以并发地对同一 fd 的不同页面进行 I/O，无需依赖外部串行锁
-    // （相比 lseek+write 需要两步且共享文件偏移量，pwrite 是并发安全的）。
+    // Todo:
+    // 1.lseek()定位到文件头，通过(fd,page_no)可以定位指定页面及其在磁盘文件中的偏移量
+    // 2.调用write()函数
+    // 注意write返回值与num_bytes不等时 throw InternalError("DiskManager::write_page Error");
     off_t file_offset = static_cast<off_t>(page_no) * PAGE_SIZE;
-    ssize_t bytes_written = pwrite(fd, offset, num_bytes, file_offset);
+    if (lseek(fd, file_offset, SEEK_SET) == -1) {
+        throw UnixError();
+    }
+    ssize_t bytes_written = write(fd, offset, num_bytes);
     if (bytes_written != num_bytes) {
         throw InternalError("DiskManager::write_page Error");
     }
@@ -45,10 +49,15 @@ void DiskManager::write_page(int fd, page_id_t page_no, const char *offset, int 
  * @param {int} num_bytes 读取的数据量大小
  */
 void DiskManager::read_page(int fd, page_id_t page_no, char *offset, int num_bytes) {
-    // 使用 pread 进行定位读：pread 是原子的“定位+读”操作，不修改文件偏移量，
-    // 因此多个线程可以并发地对同一 fd 的不同页面进行 I/O，无需依赖外部串行锁。
+    // Todo:
+    // 1.lseek()定位到文件头，通过(fd,page_no)可以定位指定页面及其在磁盘文件中的偏移量
+    // 2.调用read()函数
+    // 注意read返回值与num_bytes不等时，throw InternalError("DiskManager::read_page Error");
     off_t file_offset = static_cast<off_t>(page_no) * PAGE_SIZE;
-    ssize_t bytes_read = pread(fd, offset, num_bytes, file_offset);
+    if (lseek(fd, file_offset, SEEK_SET) == -1) {
+        throw UnixError();
+    }
+    ssize_t bytes_read = read(fd, offset, num_bytes);
     if (bytes_read != num_bytes) {
         throw InternalError("DiskManager::read_page Error");
     }
