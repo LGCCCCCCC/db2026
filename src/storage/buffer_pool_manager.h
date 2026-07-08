@@ -23,9 +23,6 @@ See the Mulan PSL v2 for more details. */
 #include "replacer/lru_replacer.h"
 #include "replacer/replacer.h"
 
-// 前向声明，避免头文件循环依赖
-class LogManager;
-
 class BufferPoolManager {
    private:
     size_t pool_size_;      // buffer_pool中可容纳页面的个数，即帧的个数
@@ -35,12 +32,8 @@ class BufferPoolManager {
     DiskManager *disk_manager_;
     Replacer *replacer_;    // buffer_pool的置换策略，当前赛题中为LRU置换策略
     std::mutex latch_;      // 用于共享数据结构的并发控制
-    // WAL协议：淘汰脏页前需先刷日志，通过此指针调用日志刷盘接口
-    LogManager *log_mgr_ = nullptr;
 
    public:
-    // 注册日志管理器，用于在淘汰脏页前保证WAL协议
-    void set_log_manager(LogManager *log_mgr) { log_mgr_ = log_mgr; }
     BufferPoolManager(size_t pool_size, DiskManager *disk_manager)
         : pool_size_(pool_size), disk_manager_(disk_manager) {
         // 为buffer pool分配一块连续的内存空间

@@ -17,11 +17,13 @@ See the Mulan PSL v2 for more details. */
 #include <vector>
 #include "defs.h"
 #include "record/rm_defs.h"
+#include "parser/ast.h"  // 包含AggType的完整定义
 
 
 struct TabCol {
     std::string tab_name;
     std::string col_name;
+    std::string alias;  // 别名（用于 AS 语句）
 
     friend bool operator<(const TabCol &x, const TabCol &y) {
         return std::make_pair(x.tab_name, x.col_name) < std::make_pair(y.tab_name, y.col_name);
@@ -35,9 +37,70 @@ struct Value {
         float float_val;  // float value
     };
     std::string str_val;  // string value
-    std::string raw_text; // original numeric literal text for plan output
 
     std::shared_ptr<RmRecord> raw;  // raw record buffer
+
+    Value() = default;
+
+    // 拷贝构造
+    Value(const Value& other) noexcept : type(other.type), raw(other.raw) {
+        if (type == TYPE_INT) {
+            int_val = other.int_val;
+        } else if (type == TYPE_FLOAT) {
+            float_val = other.float_val;
+        } else if (type == TYPE_STRING) {
+            str_val = other.str_val;
+        }
+    }
+
+    // 移动构造
+    Value(Value&& other) noexcept : type(other.type), raw(std::move(other.raw)) {
+        if (type == TYPE_INT) {
+            int_val = other.int_val;
+            other.int_val = 0;
+        } else if (type == TYPE_FLOAT) {
+            float_val = other.float_val;
+            other.float_val = 0.0f;
+        } else if (type == TYPE_STRING) {
+            str_val = std::move(other.str_val);
+        }
+    }
+
+    // 拷贝赋值构造
+    Value& operator=(const Value& other) noexcept {
+        if (this != &other) {
+            type = other.type;
+            if (type == TYPE_INT) {
+                int_val = other.int_val;
+            } else if (type == TYPE_FLOAT) {
+                float_val = other.float_val;
+            } else if (type == TYPE_STRING) {
+                str_val = other.str_val;
+            }
+            raw = other.raw;
+        }
+        return *this;
+    }
+
+    // 移动赋值构造
+    Value& operator=(Value&& other) noexcept {
+        if (this != &other) {
+            type = other.type;
+            if (type == TYPE_INT) {
+                int_val = other.int_val;
+                other.int_val = 0;
+            } else if (type == TYPE_FLOAT) {
+                float_val = other.float_val;
+                other.float_val = 0.0f;
+            } else if (type == TYPE_STRING) {
+                str_val = std::move(other.str_val);
+            }
+            raw = std::move(other.raw);
+        }
+        return *this;
+    }
+
+    ~Value() = default;
 
     void set_int(int int_val_) {
         type = TYPE_INT;
@@ -71,47 +134,41 @@ struct Value {
             memcpy(raw->data, str_val.c_str(), str_val.size());
         }
     }
+
+    bool operator==(const Value& other) const {
+        if (type != other.type) return false;
+        switch (type) {
+            case TYPE_INT:
+                return int_val == other.int_val;
+            case TYPE_FLOAT:
+                return float_val == other.float_val;
+            case TYPE_STRING:
+                return str_val == other.str_val;
+            default:
+                return false;
+        }
+    }
 };
 
 enum CompOp { OP_EQ, OP_NE, OP_LT, OP_GT, OP_LE, OP_GE };
 
-enum AggType { AGG_NONE, AGG_COUNT, AGG_MAX, AGG_MIN, AGG_SUM, AGG_AVG };
-
-struct SelectField {
-    bool is_agg = false;
-    AggType agg_type = AGG_NONE;
-    bool agg_star = false;
-    bool is_alias_ref = false;
-    TabCol col;
-    std::string alias;
-    std::string alias_ref;
-};
-
-struct HavingCond {
-    SelectField lhs;
-    CompOp op;
-    bool is_rhs_val = false;
-    Value rhs_val;
-    SelectField rhs;
-};
-
-struct OrderByField {
-    SelectField field;
-    bool is_desc = false;
-};
+// 算术操作符（用于 UPDATE SET 子句中的自引用表达式）
+enum ArithOp { ARITH_NONE, ARITH_ADD, ARITH_SUB, ARITH_MUL };
 
 struct Condition {
-    TabCol lhs_col;   // left-hand side column
-    CompOp op;        // comparison operator
-    bool is_rhs_val;  // true if right-hand side is a value (not a column)
-    TabCol rhs_col;   // right-hand side column
-    Value rhs_val;    // right-hand side value
+    AggType agg_type;    // 聚合类型
+    TabCol lhs_col;      // left-hand side column
+    CompOp op;           // comparison operator
+    bool is_rhs_val;     // true if right-hand side is a value (not a column)
+    TabCol rhs_col;      // right-hand side column
+    Value rhs_val;       // right-hand side value
 };
 
 struct SetClause {
     TabCol lhs;
     Value rhs;
-    bool is_rhs_expr = false;
-    TabCol rhs_col;
-    bool rhs_add = true;
+    // 自引用表达式支持: lhs = ref_col arith_op rhs
+    bool is_self_ref = false;   // 是否为自引用表达式
+    TabCol ref_col;             // 引用的列
+    ArithOp arith_op = ARITH_NONE;  // 算术操作符
 };

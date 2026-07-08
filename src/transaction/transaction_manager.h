@@ -15,12 +15,11 @@ See the Mulan PSL v2 for more details. */
 #include <optional>
 #include <functional>
 #include <shared_mutex>
-#include <map>
-#include <set>
-#include <mutex>
 
 #include "transaction.h"
 #include "watermark.h"
+#include "mvcc_manager.h"
+#include "ssi_manager.h"
 #include "recovery/log_manager.h"
 #include "concurrency/lock_manager.h"
 #include "system/sm_manager.h"
@@ -62,50 +61,26 @@ public:
 
     Transaction* begin(Transaction* txn, LogManager* log_manager);
 
-    void write_begin_log(Transaction *txn, LogManager *log_manager);
-
     void commit(Transaction* txn, LogManager* log_manager);
 
     void abort(Transaction* txn, LogManager* log_manager);
-
-    static void init_transaction_snapshot(Transaction *txn, SmManager *sm_manager);
-
-    static void ensure_table_snapshot(Transaction *txn, SmManager *sm_manager, const std::string &tab_name);
-
-    static bool can_use_mvcc_index_scan(Transaction *txn, const std::string &tab_name);
-
-    static bool get_visible_record_by_rid(Transaction *txn, SmManager *sm_manager, const std::string &tab_name,
-                                          const Rid &rid, TxnRecord &record);
-
-    static void record_write(Transaction *txn, const std::string &tab_name, const Rid &rid,
-                             const RmRecord &record, bool deleted, const RmRecord *old_record = nullptr);
-
-    static bool should_track_write(Transaction *txn, const std::string &tab_name);
-
-    static void check_insert_conflict(Transaction *txn, const std::string &tab_name,
-                                      const RmRecord &record, const TabMeta &tab);
-
-    static void check_write_conflict(Transaction *txn, const std::string &tab_name, const Rid &rid);
-
-    static void record_predicate_read(Transaction *txn, const std::string &tab_name,
-                                      const std::vector<Condition> &conds,
-                                      const std::set<TxnRidKey> &rids,
-                                      const std::vector<ColMeta> &cols);
-
-    static void check_serializable_write(Transaction *txn, const std::string &tab_name,
-                                         const Rid &rid, const RmRecord *old_record,
-                                         const RmRecord *new_record,
-                                         const std::vector<ColMeta> &cols);
-
-    static void clear_table_runtime(const std::string &tab_name);
-
-    static bool has_active_transaction(txn_id_t ignore_txn_id = INVALID_TXN_ID);
 
     ConcurrencyMode get_concurrency_mode() { return concurrency_mode_; }
 
     void set_concurrency_mode(ConcurrencyMode concurrency_mode) { concurrency_mode_ = concurrency_mode; }
 
     LockManager* get_lock_manager() { return lock_manager_; }
+
+    // 语句级并发控制串行锁（仅 MVCC：SI/SER 使用）。
+    // 用于把一条语句内“MVCC 写写冲突检测 + 版本创建 + SSI rw 依赖/危险结构检测 + 提交/回滚”
+    // 这一整段并发控制临界区原子化，避免跨 MvccManager::version_latch_ 与 SsiManager::latch_
+    // 两把独立锁产生的交错。该锁严格为最外层锁（内部再获取 version_latch_/latch_），不会死锁。
+    // 串行评测下不改变任何行为。
+    std::mutex& get_stmt_cc_latch() { return stmt_cc_latch_; }
+
+    MvccManager* get_mvcc_manager() { return &mvcc_manager_; }
+
+    SsiManager* get_ssi_manager() { return &ssi_manager_; }
 
     /**
      * @description: 获取事务ID为txn_id的事务对象
@@ -117,15 +92,22 @@ public:
         
         std::unique_lock<std::mutex> lock(latch_);
         auto it = TransactionManager::txn_map.find(txn_id);
-        if (it == TransactionManager::txn_map.end()) {
-            return nullptr;
-        }
+        if (it == TransactionManager::txn_map.end()) return nullptr;
         auto *res = it->second;
         lock.unlock();
-        assert(res != nullptr);
-        assert(res->get_thread_id() == std::this_thread::get_id());
+        if (res == nullptr) return nullptr;
 
         return res;
+    }
+
+    // 清理并删除已完成的事务对象（commit/abort 之后调用）
+    void cleanup_txn(txn_id_t txn_id) {
+        std::unique_lock<std::mutex> lock(latch_);
+        auto it = txn_map.find(txn_id);
+        if (it != txn_map.end()) {
+            delete it->second;
+            txn_map.erase(it);
+        }
     }
 
     static std::unordered_map<txn_id_t, Transaction *> txn_map;     // 全局事务表，存放事务ID与事务对象的映射关系
@@ -187,27 +169,10 @@ private:
     std::mutex latch_;  // 用于txn_map的并发
     SmManager *sm_manager_;
     LockManager *lock_manager_;
+    MvccManager mvcc_manager_;              // MVCC 版本管理器
+    SsiManager ssi_manager_;                // SSI 依赖管理器
 
     std::atomic<timestamp_t> last_commit_ts_{0};    // 最后提交的时间戳,仅用于MVCC
     Watermark running_txns_{0};             // 存储所有正在运行事务的读取时间戳，以便于垃圾回收，仅用于MVCC
-
-    static std::mutex mvcc_latch_;
-    static std::unordered_map<std::string, std::map<TxnRidKey, TxnRecord>> committed_records_;
-    static std::unordered_map<std::string, std::map<TxnRidKey, txn_id_t>> active_writers_;
-    static std::unordered_map<std::string, std::map<TxnRidKey, timestamp_t>> last_write_ts_;
-    static std::unordered_map<std::string, std::map<TxnRidKey, TxnRecord>> last_write_records_;
-    static std::unordered_map<std::string, std::map<TxnRidKey, TxnRecord>> last_write_old_records_;
-    static std::set<txn_id_t> aborting_txns_;
-    static std::map<txn_id_t, std::set<txn_id_t>> rw_edges_;
-
-    static void add_rw_edge(Transaction *stmt_txn, txn_id_t from, txn_id_t to);
-    static bool record_match_conds(const RmRecord &record, const std::vector<ColMeta> &cols,
-                                   const std::vector<Condition> &conds);
-    static bool record_match_index(const RmRecord &lhs, const RmRecord &rhs, const IndexMeta &index);
-    static bool record_match_conflict_key(const RmRecord &lhs, const RmRecord &rhs, const TabMeta &tab);
-    static void ensure_table_committed_locked(SmManager *sm_manager, const std::string &tab_name);
-    static std::map<TxnRidKey, TxnRecord> build_table_snapshot_locked(SmManager *sm_manager,
-                                                                       const std::string &tab_name,
-                                                                       timestamp_t start_ts);
-    void cleanup_txn_runtime_locked(Transaction *txn, bool erase_edges);
+    std::mutex stmt_cc_latch_;              // 语句级并发控制串行锁（仅 SI/SER 使用，见 get_stmt_cc_latch）
 };

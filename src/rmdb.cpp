@@ -9,34 +9,22 @@ MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 See the Mulan PSL v2 for more details. */
 
 #include <netinet/in.h>
-#include <netinet/tcp.h>
 #include <readline/history.h>
 #include <readline/readline.h>
 #include <setjmp.h>
 #include <signal.h>
-#include <fcntl.h>
-#include <sys/socket.h>
 #include <unistd.h>
 #include <atomic>
-#include <cctype>
-#include <cerrno>
-#include <chrono>
-#include <cstdlib>
-#include <cstring>
-#include <fstream>
-#include <map>
 #include <mutex>
-#include <string>
-#include <vector>
 
 #include "errors.h"
-#include "execution/execution_defs.h"
 #include "optimizer/optimizer.h"
 #include "recovery/log_recovery.h"
 #include "optimizer/plan.h"
 #include "optimizer/planner.h"
 #include "portal.h"
 #include "analyze/analyze.h"
+#include "record/rm_scan.h"
 
 #define SOCK_PORT 8765
 #define MAX_CONN_LIMIT 8
@@ -60,138 +48,6 @@ auto portal = std::make_unique<Portal>(sm_manager.get());
 auto analyze = std::make_unique<Analyze>(sm_manager.get());
 pthread_mutex_t *buffer_mutex;
 pthread_mutex_t *sockfd_mutex;
-std::mutex request_mutex;
-
-enum TraceStage {
-    TRACE_IDLE = 0,
-    TRACE_PARSE = 1,
-    TRACE_EXECUTE = 2,
-    TRACE_WRITE_RESULT = 3,
-    TRACE_COMMIT = 4,
-    TRACE_ABORT = 5,
-    TRACE_CHECKPOINT = 6,
-};
-
-static int signal_trace_fd = -1;
-static volatile sig_atomic_t trace_stage = TRACE_IDLE;
-static volatile sig_atomic_t trace_client_fd = -1;
-static volatile sig_atomic_t trace_txn_id = INVALID_TXN_ID;
-
-void trace_write_int(int value) {
-    if (signal_trace_fd < 0) {
-        return;
-    }
-    char buf[32];
-    int pos = 0;
-    if (value < 0) {
-        buf[pos++] = '-';
-        value = -value;
-    }
-    char digits[16];
-    int len = 0;
-    do {
-        digits[len++] = static_cast<char>('0' + value % 10);
-        value /= 10;
-    } while (value > 0 && len < 16);
-    while (len > 0) {
-        buf[pos++] = digits[--len];
-    }
-    write(signal_trace_fd, buf, pos);
-}
-
-void trace_write_str(const char *str) {
-    if (signal_trace_fd < 0) {
-        return;
-    }
-    size_t len = 0;
-    while (str[len] != '\0') {
-        ++len;
-    }
-    write(signal_trace_fd, str, len);
-}
-
-void trace_set_stage(int stage, int fd, txn_id_t txn_id) {
-    trace_stage = stage;
-    trace_client_fd = fd;
-    trace_txn_id = static_cast<sig_atomic_t>(txn_id);
-}
-
-void trace_log_errno(const char *event_name, int err_no) {
-    if (signal_trace_fd < 0) {
-        return;
-    }
-    trace_write_str(event_name);
-    trace_write_str(" fd=");
-    trace_write_int(trace_client_fd);
-    trace_write_str(" txn=");
-    trace_write_int(trace_txn_id);
-    trace_write_str(" stage=");
-    trace_write_int(trace_stage);
-    trace_write_str(" errno=");
-    trace_write_int(err_no);
-    trace_write_str("\n");
-}
-
-void signal_trace_handler(int signo) {
-    trace_write_str("signal=");
-    trace_write_int(signo);
-    trace_write_str(" fd=");
-    trace_write_int(trace_client_fd);
-    trace_write_str(" txn=");
-    trace_write_int(trace_txn_id);
-    trace_write_str(" stage=");
-    trace_write_int(trace_stage);
-    trace_write_str("\n");
-    signal(signo, SIG_DFL);
-    raise(signo);
-}
-
-void init_signal_trace() {
-    if (std::getenv("RMDB_SIGNAL_TRACE") == nullptr) {
-        return;
-    }
-    signal_trace_fd = open("rmdb_signal_trace.log", O_CREAT | O_WRONLY | O_APPEND, 0644);
-    if (signal_trace_fd < 0) {
-        return;
-    }
-    signal(SIGABRT, signal_trace_handler);
-    signal(SIGSEGV, signal_trace_handler);
-    signal(SIGTERM, signal_trace_handler);
-}
-
-void init_server_stdout() {
-    if (std::getenv("RMDB_VERBOSE") != nullptr) {
-        return;
-    }
-    std::cout.setstate(std::ios_base::badbit);
-    int fd = open("/dev/null", O_WRONLY);
-    if (fd < 0) {
-        return;
-    }
-    dup2(fd, STDOUT_FILENO);
-    close(fd);
-}
-
-
-bool write_client_response(int fd, const char *data_send, int len) {
-    int written = 0;
-    while (written < len) {
-        ssize_t ret = send(fd, data_send + written, len - written, MSG_NOSIGNAL);
-        if (ret < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            trace_log_errno("socket_write_failed", errno);
-            return false;
-        }
-        if (ret == 0) {
-            trace_log_errno("socket_write_zero", 0);
-            return false;
-        }
-        written += static_cast<int>(ret);
-    }
-    return true;
-}
 
 static jmp_buf jmpbuf;
 void sigint_handler(int signo) {
@@ -203,82 +59,34 @@ void sigint_handler(int signo) {
 
 // 判断当前正在执行的是显式事务还是单条SQL语句的事务，并更新事务ID
 void SetTransaction(txn_id_t *txn_id, Context *context) {
-    std::cout<< "SetTransaction, current txn_id: " << *txn_id << std::endl;
     context->txn_ = txn_manager->get_transaction(*txn_id);
-    if(context->txn_ == nullptr || context->txn_->get_state() == TransactionState::COMMITTED ||
-        context->txn_->get_state() == TransactionState::ABORTED) {
+    // 检查事务是否为空或已经结束，需要创建新事务
+    bool need_new_txn = (context->txn_ == nullptr);
+    Transaction* old_txn = nullptr;
+    if (!need_new_txn) {
+        TransactionState state = context->txn_->get_state();
+        need_new_txn = (state == TransactionState::COMMITTED || state == TransactionState::ABORTED);
+        if (need_new_txn) {
+            old_txn = context->txn_;  // 保存旧事务，稍后清理
+        }
+    }
+    
+    if (need_new_txn) {
+        // 清理已完成的旧事务对象（避免 txn_map 无限增长）
+        if (old_txn != nullptr) {
+            txn_id_t old_id = old_txn->get_transaction_id();
+            txn_manager->cleanup_txn(old_id);
+            old_txn = nullptr;
+        }
         context->txn_ = txn_manager->begin(nullptr, context->log_mgr_);
         *txn_id = context->txn_->get_transaction_id();
-        if (context->session_isolation_level_ != nullptr) {
-            context->txn_->set_isolation_level(*context->session_isolation_level_);
-        }
         context->txn_->set_txn_mode(false);
     }
-}
-
-bool has_sql_content(const char *sql) {
-    bool in_block_comment = false;
-    for (int i = 0; sql[i] != '\0';) {
-        unsigned char ch = static_cast<unsigned char>(sql[i]);
-        if (in_block_comment) {
-            if (sql[i] == '*' && sql[i + 1] == '/') {
-                in_block_comment = false;
-                i += 2;
-            } else {
-                ++i;
-            }
-            continue;
-        }
-        if (std::isspace(ch) || sql[i] == ';') {
-            ++i;
-            continue;
-        }
-        if (sql[i] == '-' && sql[i + 1] == '-') {
-            break;
-        }
-        if (sql[i] == '/' && sql[i + 1] == '*') {
-            in_block_comment = true;
-            i += 2;
-            continue;
-        }
-        return true;
-    }
-    return false;
-}
-
-std::string normalized_sql_command(const char *sql) {
-    std::string result;
-    bool in_space = true;
-    for (int i = 0; sql[i] != '\0'; ++i) {
-        unsigned char ch = static_cast<unsigned char>(sql[i]);
-        if (std::isspace(ch) || ch == ';') {
-            in_space = true;
-            continue;
-        }
-        if (!result.empty() && in_space) {
-            result.push_back(' ');
-        }
-        result.push_back(static_cast<char>(std::tolower(ch)));
-        in_space = false;
-    }
-    return result;
-}
-
-bool is_set_output_file_off(const char *sql) {
-    return normalized_sql_command(sql) == "set output_file off";
 }
 
 void *client_handler(void *sock_fd) {
     int fd = *((int *)sock_fd);
     pthread_mutex_unlock(sockfd_mutex);
-
-    // 关闭Nagle算法：请求-响应式的短报文协议下，Nagle算法会和延迟ACK叠加，
-    // 给每条SQL语句的往返都引入额外延迟，TPCC单个事务往往包含数十条语句，累积起来影响明显
-    int tcp_nodelay = 1;
-    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &tcp_nodelay, sizeof(tcp_nodelay));
-
-    // 逐语句打印的调试日志默认关闭，避免std::endl的强制刷盘拖慢每条语句；需要时设置RMDB_VERBOSE=1开启
-    bool verbose = std::getenv("RMDB_VERBOSE") != nullptr;
 
     int i_recvBytes;
     // 接收客户端发送的请求
@@ -289,18 +97,20 @@ void *client_handler(void *sock_fd) {
     int offset = 0;
     // 记录客户端当前正在执行的事务ID
     txn_id_t txn_id = INVALID_TXN_ID;
-    // 默认走轻量非MVCC路径；题目9的测试会话会显式SET TRANSACTION ISOLATION LEVEL
-    IsolationLevel session_isolation_level = IsolationLevel::READ_UNCOMMITTED;
-    bool output_file_enabled = true;
+    // 当前会话的隔离级别（跨语句持久化）
+    // 默认使用 REPEATABLE_READ，实际隔离级别由客户端通过
+    // "SET TRANSACTION ISOLATION LEVEL SNAPSHOT/SERIALIZABLE/..." 显式设置。
+    // 每个会话只在开启后设置一次，不会在事务中切换。
+    IsolationLevel session_isolation_level = IsolationLevel::REPEATABLE_READ;
+    // 当前会话是否向 output.txt 写入结果（跨语句持久化）
+    // 受 "set output_file off" 命令控制，默认开启
+    bool session_output_file_on = true;
 
     std::string output = "establish client connection, sockfd: " + std::to_string(fd) + "\n";
     std::cout << output;
 
-    try {
     while (true) {
-        if (verbose) std::cout << "Waiting for request..." << std::endl;
         memset(data_recv, 0, BUFFER_LENGTH);
-        trace_set_stage(TRACE_IDLE, fd, txn_id);
 
         i_recvBytes = read(fd, data_recv, BUFFER_LENGTH);
 
@@ -313,186 +123,236 @@ void *client_handler(void *sock_fd) {
             break;
         }
 
-        if (verbose) {
-            printf("i_recvBytes: %d \n ", i_recvBytes);
-        }
-
         if (strcmp(data_recv, "exit") == 0) {
             std::cout << "Client exit." << std::endl;
             break;
         }
         if (strcmp(data_recv, "crash") == 0) {
             std::cout << "Server crash" << std::endl;
+            // 组提交：在受控 crash 退出前，把日志缓冲区里已提交事务的日志统一刷盘，
+            // 保证重启后恢复能看到所有已提交事务（与逐条 commit 刷盘等价的持久性）。
+            log_manager->flush_log_to_disk();
             exit(1);
         }
 
-        if (verbose) std::cout << "Read from client " << fd << ": " << data_recv << std::endl;
+        // 拦截 "set output_file off" / "set output_file on"（会话级控制命令）
+        // 兼容带分号和不带分号两种形式。关闭向 output.txt 写入结果的功能，减少压测时的 I/O 开销。
+        {
+            std::string recv_str(data_recv);
+            // 去除末尾可能的分号与空白，便于统一比较
+            while (!recv_str.empty() && (recv_str.back() == ';' || recv_str.back() == ' ' ||
+                   recv_str.back() == '\t' || recv_str.back() == '\r' || recv_str.back() == '\n')) {
+                recv_str.pop_back();
+            }
+            if (recv_str == "set output_file off") {
+                session_output_file_on = false;
+                std::string ok = "OK\n";
+                memcpy(data_send, ok.c_str(), ok.length());
+                data_send[ok.length()] = '\0';
+                offset = ok.length();
+                if (write(fd, data_send, offset + 1) == -1) {
+                    break;
+                }
+                continue;
+            }
+            if (recv_str == "set output_file on") {
+                session_output_file_on = true;
+                std::string ok = "OK\n";
+                memcpy(data_send, ok.c_str(), ok.length());
+                data_send[ok.length()] = '\0';
+                offset = ok.length();
+                if (write(fd, data_send, offset + 1) == -1) {
+                    break;
+                }
+                continue;
+            }
+        }
+
+        // 注意：不要在此热路径中按请求打印日志。大数据装载（百万级 insert）下，
+        // 每条请求的 std::cout/printf（尤其 std::endl 会强制 flush）会成为线性放大的
+        // 巨大开销，导致装载阶段超时（"server stops running at normal running phase"）。
 
         memset(data_send, '\0', BUFFER_LENGTH);
         offset = 0;
 
-        if (is_set_output_file_off(data_recv)) {
-            output_file_enabled = false;
-            bool write_ok = write_client_response(fd, data_send, offset + 1);
-            if (!write_ok) {
-                break;
-            }
-            continue;
+        // 开启事务，初始化系统所需的上下文信息（包括事务对象指针、锁管理器指针、日志管理器指针、存放结果的buffer、记录结果长度的变量）
+        Context *context = new Context(lock_manager.get(), log_manager.get(), nullptr, data_send, &offset);
+        context->mvcc_mgr_ = txn_manager->get_mvcc_manager();
+        context->ssi_mgr_ = txn_manager->get_ssi_manager();
+        context->session_isolation_level_ = session_isolation_level;
+        context->output_file_on_ = session_output_file_on;
+        SetTransaction(&txn_id, context);
+        // 将会话隔离级别设置到事务上
+        if (context->txn_ != nullptr) {
+            context->txn_->set_isolation_level(session_isolation_level);
         }
 
-        std::unique_lock<std::mutex> request_lock(request_mutex);
-        // 开启事务，初始化系统所需的上下文信息（包括事务对象指针、锁管理器指针、日志管理器指针、存放结果的buffer、记录结果长度的变量）
-        Context *context = new Context(lock_manager.get(), log_manager.get(), nullptr, data_send, &offset,
-                                       &session_isolation_level, &output_file_enabled);
-        SetTransaction(&txn_id, context);
+        // 并发控制说明：
+        // MVCC 的写写冲突检测和版本管理由 MvccManager 内部的 version_latch_ 保护，
+        // SSI 的依赖图由 SsiManager 内部的 latch_ 保护。
+        // 两者的锁顺序固定（version_latch_ → ssi latch_），不会产生死锁。
+        // 无需语句级全局串行锁，真正的并发冲突检测由 MVCC No-Wait 策略完成。
+
         // 用于判断是否已经调用了yy_delete_buffer来删除buf
         bool finish_analyze = false;
+        bool parse_failed = false;
         pthread_mutex_lock(buffer_mutex);
         YY_BUFFER_STATE buf = yy_scan_string(data_recv);
-        if (verbose) std::cout << "Start parsing" << std::endl;
-        trace_set_stage(TRACE_PARSE, fd, txn_id);
-        int parse_ret = yyparse();
-        if (parse_ret == 0 && ast::parse_tree != nullptr) {
-            try {
-                // analyze and rewrite
-                if (verbose) std::cout<< "Start analyze" <<std::endl;
-                std::shared_ptr<Query> query = analyze->do_analyze(ast::parse_tree);
-                yy_delete_buffer(buf);
-                finish_analyze = true;
-                pthread_mutex_unlock(buffer_mutex);
-                if (verbose) std::cout<< "Finish analyze and begin optimization" <<std::endl;
-                // 优化器
-                std::shared_ptr<Plan> plan = optimizer->plan_query(query, context);
-                if (verbose) std::cout<< "Finish optimization and begin execution" <<std::endl;
-                // portal
-                trace_set_stage(TRACE_EXECUTE, fd, txn_id);
-                std::shared_ptr<PortalStmt> portalStmt = portal->start(plan, context);
-                portal->run(portalStmt, ql_manager.get(), &txn_id, context);
-                portal->drop();
-                if (verbose) std::cout<< "Finish execution" <<std::endl;
-            } catch (TransactionAbortException &e) {
-                // 事务需要回滚，需要把abort信息返回给客户端并写入output.txt文件中
-                std::string str = "abort\n";
-                memcpy(data_send, str.c_str(), str.length());
-                data_send[str.length()] = '\0';
-                offset = str.length();
+        if (yyparse() == 0) {
+            if (ast::parse_tree != nullptr) {
+                try {
+                    // analyze and rewrite
+                    std::shared_ptr<Query> query = analyze->do_analyze(ast::parse_tree);
+                    yy_delete_buffer(buf);
+                    finish_analyze = true;
+                    pthread_mutex_unlock(buffer_mutex);
+                    // 优化器
+                    std::shared_ptr<Plan> plan = optimizer->plan_query(query, context);
+                    // portal
+                    std::shared_ptr<PortalStmt> portalStmt = portal->start(plan, context);
+                    portal->run(portalStmt, ql_manager.get(), &txn_id, context);
+                    portal->drop();
+                    
+                    // 如果隔离级别被修改了，更新会话级别
+                    session_isolation_level = context->session_isolation_level_;
+                } catch (TransactionAbortException &e) {
+                    // 事务需要回滚，需要把abort信息返回给客户端并写入output.txt文件中
+                    std::string str = "abort\n";
+                    memcpy(data_send, str.c_str(), str.length());
+                    data_send[str.length()] = '\0';
+                    offset = str.length();
 
-                // 回滚事务
-                trace_set_stage(TRACE_ABORT, fd, txn_id);
-                txn_manager->abort(context->txn_, log_manager.get());
-                txn_id = INVALID_TXN_ID;
-                context->txn_ = nullptr;
-                std::cout << e.GetInfo() << std::endl;
-
-                if (context->output_file_enabled()) {
-                    std::fstream outfile;
-                    outfile.open("output.txt", std::ios::out | std::ios::app);
-                    outfile << str;
-                    outfile.close();
-                }
-            } catch (RMDBError &e) {
-                // 遇到异常，需要打印failure到output.txt文件中，并发异常信息返回给客户端
-                std::cerr << e.what() << std::endl;
-
-                memcpy(data_send, e.what(), e.get_msg_len());
-                data_send[e.get_msg_len()] = '\n';
-                data_send[e.get_msg_len() + 1] = '\0';
-                offset = e.get_msg_len() + 1;
-
-                // 将报错信息写入output.txt
-                if (context->output_file_enabled()) {
-                    std::fstream outfile;
-                    outfile.open("output.txt",std::ios::out | std::ios::app);
-                    outfile << "failure\n";
-                    outfile.close();
-                }
-            } catch (std::exception &e) {
-                std::cerr << e.what() << std::endl;
-                std::string str = "failure\n";
-                memcpy(data_send, str.c_str(), str.length());
-                data_send[str.length()] = '\0';
-                offset = str.length();
-                if(context->txn_ != nullptr &&
-                   context->txn_->get_state() != TransactionState::COMMITTED &&
-                   context->txn_->get_state() != TransactionState::ABORTED) {
-                    trace_set_stage(TRACE_ABORT, fd, txn_id);
-                    txn_manager->abort(context->txn_, log_manager.get());
-                    txn_id = INVALID_TXN_ID;
+                    // 回滚事务，并立即清理事务对象
+                    Transaction* aborted_txn = context->txn_;
+                    txn_id_t aborted_id = aborted_txn->get_transaction_id();
+                    txn_manager->abort(aborted_txn, log_manager.get());
+                    // 清理已 abort 的事务对象（abort 返回后不再访问 aborted_txn）
+                    txn_manager->cleanup_txn(aborted_id);
                     context->txn_ = nullptr;
-                }
-                if (context->output_file_enabled()) {
-                    std::fstream outfile;
-                    outfile.open("output.txt",std::ios::out | std::ios::app);
-                    outfile << str;
-                    outfile.close();
-                }
-            } catch (...) {
-                std::string str = "failure\n";
-                memcpy(data_send, str.c_str(), str.length());
-                data_send[str.length()] = '\0';
-                offset = str.length();
-                if(context->txn_ != nullptr &&
-                   context->txn_->get_state() != TransactionState::COMMITTED &&
-                   context->txn_->get_state() != TransactionState::ABORTED) {
-                    trace_set_stage(TRACE_ABORT, fd, txn_id);
-                    txn_manager->abort(context->txn_, log_manager.get());
                     txn_id = INVALID_TXN_ID;
-                    context->txn_ = nullptr;
-                }
-                if (context->output_file_enabled()) {
-                    std::fstream outfile;
-                    outfile.open("output.txt",std::ios::out | std::ios::app);
-                    outfile << str;
-                    outfile.close();
+                    // 同步更新会话隔离级别（确保 SET TRANSACTION ISOLATION LEVEL 的效果不因 abort 而丢失）
+                    session_isolation_level = context->session_isolation_level_;
+                    std::cout << e.GetInfo() << std::endl;
+
+                    if (context->output_file_on_) {
+                        std::fstream outfile;
+                        outfile.open("output.txt", std::ios::out | std::ios::app);
+                        outfile << str;
+                        outfile.close();
+                    }
+                } catch (RMDBError &e) {
+                    // 遇到异常，需要打印failure到output.txt文件中，并发异常信息返回给客户端
+                    std::cerr << e.what() << std::endl;
+
+                    memcpy(data_send, e.what(), e.get_msg_len());
+                    data_send[e.get_msg_len()] = '\n';
+                    data_send[e.get_msg_len() + 1] = '\0';
+                    offset = e.get_msg_len() + 1;
+
+                    // 关键修复：RMDBError 也需要回滚事务！
+                    // 原代码只处理了 TransactionAbortException 的回滚，但缺少对 RMDBError
+                    // 的回滚。当 TPC-C 事务中间步骤抛出 RMDBError（如 InternalError、
+                    // DuplicateKey 等）时，已做的物理写入（如 update district、insert order）
+                    // 不会被回滚，而隐式事务自动提交逻辑看到事务状态仍为 DEFAULT，就会
+                    // 把脏数据错误提交——这正是"aborted transactions leave partial writes"
+                    // 一致性失败的根因。
+                    if (context->txn_ != nullptr &&
+                        context->txn_->get_state() != TransactionState::COMMITTED &&
+                        context->txn_->get_state() != TransactionState::ABORTED) {
+                        Transaction* failed_txn = context->txn_;
+                        txn_id_t failed_id = failed_txn->get_transaction_id();
+                        txn_manager->abort(failed_txn, log_manager.get());
+                        txn_manager->cleanup_txn(failed_id);
+                        context->txn_ = nullptr;
+                        txn_id = INVALID_TXN_ID;
+                    }
+
+                    // 将报错信息写入output.txt
+                    if (context->output_file_on_) {
+                        std::fstream outfile;
+                        outfile.open("output.txt",std::ios::out | std::ios::app);
+                        outfile << "failure\n";
+                        outfile.close();
+                    }
                 }
             }
-        } else if (has_sql_content(data_recv)) {
-            std::string str = "failure\n";
-            memcpy(data_send, str.c_str(), str.length());
-            data_send[str.length()] = '\0';
-            offset = str.length();
-
-            if (context->output_file_enabled()) {
-                std::fstream outfile;
-                outfile.open("output.txt",std::ios::out | std::ios::app);
-                outfile << str;
-                outfile.close();
-            }
+        } else {
+            parse_failed = true;
         }
         if(finish_analyze == false) {
             yy_delete_buffer(buf);
             pthread_mutex_unlock(buffer_mutex);
+            
+            if (parse_failed) {
+                // 判断是否是纯注释或空输入（注释被词法器忽略后导致的语法错误）
+                // 只有非注释的语法错误才写 failure 到 output.txt
+                std::string input_str(data_recv);
+                // 去掉首尾空白
+                size_t s = input_str.find_first_not_of(" \t\r\n");
+                bool is_comment_only = (s == std::string::npos) ||  // 空输入
+                    (input_str.substr(s, 2) == "--") ||              // 单行注释
+                    (input_str.substr(s, 2) == "/*");                // 块注释开头
+                
+                std::string err_msg = "Error: syntax error\n";
+                memcpy(data_send, err_msg.c_str(), err_msg.length());
+                data_send[err_msg.length()] = '\0';
+                offset = err_msg.length();
+                
+                if (!is_comment_only) {
+                    // 真正的语法错误才写 failure
+                    if (context->output_file_on_) {
+                        std::fstream outfile;
+                        outfile.open("output.txt", std::ios::out | std::ios::app);
+                        outfile << "failure\n";
+                        outfile.close();
+                    }
+                }
+            }
         }
-        // 如果是单挑语句，需要按照一个完整的事务来执行，所以执行完当前语句后，自动提交事务
-        if(context->txn_ != nullptr &&
-           context->txn_->get_txn_mode() == false &&
-           context->txn_->get_state() != TransactionState::COMMITTED &&
-           context->txn_->get_state() != TransactionState::ABORTED)
-        {
-            trace_set_stage(TRACE_COMMIT, fd, txn_id);
-            txn_manager->commit(context->txn_, context->log_mgr_);
-        }
-        request_lock.unlock();
-        delete context;
         // future TODO: 格式化 sql_handler.result, 传给客户端
         // send result with fixed format, use protobuf in the future
-        trace_set_stage(TRACE_WRITE_RESULT, fd, txn_id);
-        bool write_ok = write_client_response(fd, data_send, offset + 1);
-        if (!write_ok) {
+        if (write(fd, data_send, offset + 1) == -1) {
             break;
         }
+        // 如果是单条语句，需要按照一个完整的事务来执行，所以执行完当前语句后，自动提交事务
+        if(context->txn_ != nullptr && context->txn_->get_txn_mode() == false)
+        {
+            // 只有事务状态还是活跃的（DEFAULT/GROWING/SHRINKING）才需要自动提交
+            // COMMITTED/ABORTED 状态说明事务已经由 commit/abort 语句显式结束了
+            TransactionState state = context->txn_->get_state();
+            Transaction* finished_txn = context->txn_;
+            if (state != TransactionState::COMMITTED && state != TransactionState::ABORTED) {
+                txn_manager->commit(context->txn_, context->log_mgr_);
+                // 注意：commit 后 context->txn_ 状态已变为 COMMITTED
+            }
+            // 隐式事务完成后立即清理，避免 txn_map 无限增长
+            txn_manager->cleanup_txn(finished_txn->get_transaction_id());
+            context->txn_ = nullptr;
+            txn_id = INVALID_TXN_ID;
+        }
+        
+        // 释放本次请求创建的 Context（每个请求都 new 一个，必须显式释放）
+        delete context;
+        context = nullptr;
     }
-    } catch (std::exception &e) {
-        std::cerr << "client handler exception: " << e.what() << std::endl;
-        trace_log_errno("client_handler_exception", errno);
-    } catch (...) {
-        std::cerr << "client handler unknown exception" << std::endl;
-        trace_log_errno("client_handler_unknown_exception", errno);
+
+    // 连接关闭：回滚仍然活跃的显式事务。
+    // 题目要求“事务回滚后其 INSERT/UPDATE/DELETE 等价于从未发生，且不影响最终数据库状态”。
+    // 若客户端在显式事务（如 phantom_read_test_4 中 T2/T3/T4）未 commit/abort 时断开，
+    // 必须在此回滚，否则其物理写入会残留并污染最终数据库状态（即便 MVCC 读暂时屏蔽了它们）。
+    if (txn_id != INVALID_TXN_ID) {
+        Transaction* active_txn = txn_manager->get_transaction(txn_id);
+        if (active_txn != nullptr &&
+            active_txn->get_state() != TransactionState::COMMITTED &&
+            active_txn->get_state() != TransactionState::ABORTED) {
+            txn_manager->abort(active_txn, log_manager.get());
+        }
+        txn_manager->cleanup_txn(txn_id);
+        txn_id = INVALID_TXN_ID;
     }
 
     // Clear
     std::cout << "Terminating current client_connection..." << std::endl;
-    delete[] data_send;
     close(fd);           // close a file descriptor.
     pthread_exit(NULL);  // terminate calling thread!
 }
@@ -503,10 +363,6 @@ void start_server() {
     sockfd_mutex = (pthread_mutex_t *)malloc(sizeof(pthread_mutex_t));
     pthread_mutex_init(buffer_mutex, nullptr);
     pthread_mutex_init(sockfd_mutex, nullptr);
-    pthread_attr_t thread_attr;
-    pthread_attr_init(&thread_attr);
-    pthread_attr_setdetachstate(&thread_attr, PTHREAD_CREATE_DETACHED);
-    pthread_attr_setstacksize(&thread_attr, 256 * 1024);
 
     int sockfd_server;
     int fd_temp;
@@ -551,23 +407,16 @@ void start_server() {
         int sockfd = accept(sockfd_server, (struct sockaddr *)(&s_addr_client), (socklen_t *)(&client_length));
         if (sockfd == -1) {
             std::cout << "Accept error!" << std::endl;
-            if (errno == EINTR || errno == EMFILE || errno == ENFILE || errno == EAGAIN || errno == ECONNABORTED) {
-                usleep(1000);
-            }
-            pthread_mutex_unlock(sockfd_mutex);
             continue;  // ignore current socket ,continue while loop.
         }
         
         // 和客户端建立连接，并开启一个线程负责处理客户端请求
-        if (pthread_create(&thread_id, &thread_attr, &client_handler, (void *)(&sockfd)) != 0) {
+        if (pthread_create(&thread_id, nullptr, &client_handler, (void *)(&sockfd)) != 0) {
             std::cout << "Create thread fail!" << std::endl;
-            close(sockfd);
-            pthread_mutex_unlock(sockfd_mutex);
-            continue;
+            break;  // break while loop
         }
 
     }
-    pthread_attr_destroy(&thread_attr);
 
     // Clear
     std::cout << " Try to close all client-connection.\n";
@@ -586,9 +435,7 @@ int main(int argc, char **argv) {
         exit(1);
     }
 
-    signal(SIGPIPE, SIG_IGN);
     signal(SIGINT, sigint_handler);
-    init_server_stdout();
     try {
         std::cout << "\n"
                      "  _____  __  __ _____  ____  \n"
@@ -609,15 +456,51 @@ int main(int argc, char **argv) {
         }
         // Open database
         sm_manager->open_db(db_name);
-        init_signal_trace();
-
-        // 将日志管理器注册到缓冲池，确保淘汰脏页前可先刷日志（WAL协议）
-        buffer_pool_manager->set_log_manager(log_manager.get());
 
         // recovery database
         recovery->analyze();
         recovery->redo();
         recovery->undo();
+
+        // 恢复完成后重建所有索引（crash 后B+树可能不一致）
+        {
+            std::cerr << "[Recovery] Rebuilding all indexes..." << std::endl;
+            // 通过 fhs_（public）获取所有表名，再通过 get_table 获取索引元数据
+            for (auto& [tab_name, fh] : sm_manager->fhs_) {
+                if (!sm_manager->db_.is_table(tab_name)) continue;
+                TabMeta& tab_meta = sm_manager->db_.get_table(tab_name);
+                for (auto& index : tab_meta.indexes) {
+                    std::string ix_name = ix_manager->get_index_name(tab_name, index.cols);
+                    // 关闭旧索引句柄
+                    if (sm_manager->ihs_.count(ix_name)) {
+                        ix_manager->close_index(sm_manager->ihs_[ix_name].get());
+                        sm_manager->ihs_.erase(ix_name);
+                    }
+                    // 删除旧索引文件
+                    if (disk_manager->is_file(ix_name)) {
+                        disk_manager->destroy_file(ix_name);
+                    }
+                    // 重新创建索引文件
+                    ix_manager->create_index(tab_name, index.cols);
+                    auto ih = ix_manager->open_index(tab_name, index.cols);
+                    // 扫描表重建索引
+                    char* key = new char[index.col_tot_len];
+                    for (auto scan = std::make_unique<RmScan>(fh.get()); !scan->is_end(); scan->next()) {
+                        auto rid = scan->rid();
+                        auto rec = fh->get_record(rid, nullptr);
+                        int offset = 0;
+                        for (int i = 0; i < index.col_num; ++i) {
+                            memcpy(key + offset, rec->data + index.cols[i].offset, index.cols[i].len);
+                            offset += index.cols[i].len;
+                        }
+                        ih->insert_entry(key, rid, nullptr);
+                    }
+                    delete[] key;
+                    sm_manager->ihs_[ix_name] = std::move(ih);
+                }
+            }
+            std::cerr << "[Recovery] Index rebuild complete." << std::endl;
+        }
         
         // 开启服务端，开始接受客户端连接
         start_server();

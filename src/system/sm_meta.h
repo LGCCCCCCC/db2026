@@ -73,6 +73,11 @@ struct TabMeta {
 
     TabMeta(){}
 
+    TabMeta(const TabMeta &other) {
+        name = other.name;
+        for(auto col : other.cols) cols.push_back(col);
+    }
+
     /* 判断当前表中是否存在名为col_name的字段 */
     bool is_col(const std::string &col_name) const {
         auto pos = std::find_if(cols.begin(), cols.end(), [&](const ColMeta &col) { return col.name == col_name; });
@@ -163,14 +168,6 @@ class DbMeta {
 
     /* 判断数据库中是否存在指定名称的表 */
     bool is_table(const std::string &tab_name) const { return tabs_.find(tab_name) != tabs_.end(); }
-
-    std::vector<std::string> get_table_names() const {
-        std::vector<std::string> names;
-        for (auto &entry : tabs_) {
-            names.push_back(entry.first);
-        }
-        return names;
-    }
 
     void SetTabMeta(const std::string &tab_name, const TabMeta &meta) {
         tabs_[tab_name] = meta;

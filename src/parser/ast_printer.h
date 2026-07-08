@@ -79,9 +79,6 @@ private:
             std::cout << "HELP\n";
         } else if (auto x = std::dynamic_pointer_cast<ShowTables>(node)) {
             std::cout << "SHOW_TABLES\n";
-        } else if (auto x = std::dynamic_pointer_cast<ShowIndex>(node)) {
-            std::cout << "SHOW_INDEX\n";
-            print_val(x->tab_name, offset);
         } else if (auto x = std::dynamic_pointer_cast<CreateTable>(node)) {
             std::cout << "CREATE_TABLE\n";
             print_val(x->tab_name, offset);
@@ -128,7 +125,11 @@ private:
         } else if (auto x = std::dynamic_pointer_cast<SetClause>(node)) {
             std::cout << "SET_CLAUSE\n";
             print_val(x->col_name, offset);
-            print_node(x->val, offset);
+            if (x->val) {
+                print_node(x->val, offset);
+            } else if (x->ref_col) {
+                print_node(x->ref_col, offset);
+            }
         } else if (auto x = std::dynamic_pointer_cast<BinaryExpr>(node)) {
             std::cout << "BINARY_EXPR\n";
             print_node(x->lhs, offset);
@@ -138,10 +139,6 @@ private:
             std::cout << "INSERT\n";
             print_val(x->tab_name, offset);
             print_node_list(x->vals, offset);
-        } else if (auto x = std::dynamic_pointer_cast<LoadStmt>(node)) {
-            std::cout << "LOAD\n";
-            print_val(x->file_name, offset);
-            print_val(x->tab_name, offset);
         } else if (auto x = std::dynamic_pointer_cast<DeleteStmt>(node)) {
             std::cout << "DELETE\n";
             print_val(x->tab_name, offset);
@@ -153,12 +150,17 @@ private:
             print_node_list(x->conds, offset);
         } else if (auto x = std::dynamic_pointer_cast<SelectStmt>(node)) {
             std::cout << "SELECT\n";
-            print_node_list(x->cols, offset);
+            print_node_list(x->select_list, offset);
             print_val_list(x->tabs, offset);
             print_node_list(x->conds, offset);
-        } else if (auto x = std::dynamic_pointer_cast<ExplainAnalyze>(node)) {
-            std::cout << "EXPLAIN_ANALYZE\n";
-            print_node(x->select, offset);
+            if (!x->group_bys.empty()) {
+                std::cout << std::string(offset, ' ') << "GROUP BY:\n";
+                print_node_list(x->group_bys, offset);
+            }
+            if (!x->havings.empty()) {
+                std::cout << std::string(offset, ' ') << "HAVING:\n";
+                print_node_list(x->havings, offset);
+            }
         } else if (auto x = std::dynamic_pointer_cast<TxnBegin>(node)) {
             std::cout << "BEGIN\n";
         } else if (auto x = std::dynamic_pointer_cast<TxnCommit>(node)) {
@@ -167,6 +169,10 @@ private:
             std::cout << "ABORT\n";
         } else if (auto x = std::dynamic_pointer_cast<TxnRollback>(node)) {
             std::cout << "ROLLBACK\n";
+        } else if (auto x = std::dynamic_pointer_cast<LoadStmt>(node)) {
+            std::cout << "LOAD\n";
+            print_val(x->file_name, offset + 2);
+            print_val(x->tab_name, offset + 2);
         } else {
             assert(0);
         }

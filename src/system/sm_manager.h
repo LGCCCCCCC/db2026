@@ -10,11 +10,6 @@ See the Mulan PSL v2 for more details. */
 
 #pragma once
 
-#include <set>
-#include <unordered_map>
-#include <unordered_set>
-#include <mutex>
-
 #include "index/ix.h"
 #include "record/rm_file_handle.h"
 #include "sm_defs.h"
@@ -55,7 +50,27 @@ class SmManager {
 
     RmManager* get_rm_manager() { return rm_manager_; }  
 
-    IxManager* get_ix_manager() { return ix_manager_; }  
+    IxManager* get_ix_manager() { return ix_manager_; }
+    
+    DiskManager* get_disk_manager() { return disk_manager_; }
+    
+    // 刷所有脏页到磁盘（用于静态检查点）
+    void flush_all_pages() {
+        // 刷新所有表数据文件
+        for (auto& [tab_name, fh] : fhs_) {
+            (void)tab_name;
+            int fd = fh->GetFd();
+            fh->flush_file_hdr();
+            buffer_pool_manager_->flush_all_pages(fd);
+        }
+        // 刷新所有索引文件
+        for (auto& [ix_name, ih] : ihs_) {
+            (void)ix_name;
+            buffer_pool_manager_->flush_all_pages(ih->GetFd());
+        }
+        // 刷新元数据
+        flush_meta();
+    }  
 
     bool is_dir(const std::string& db_name);
 
@@ -69,20 +84,7 @@ class SmManager {
 
     void flush_meta();
 
-    void flush_db();
-
-    // 只把某张表的指定记录页与file_hdr刷盘，用于abort后按事务足迹定向落盘
-    void flush_table_pages(const std::string &tab_name, const std::set<int> &page_nos);
-
-    void rebuild_indexes();
-
-    void create_static_checkpoint(LogManager *log_manager, bool save_restart = true);
-
-    void load_csv(const std::string &file_name, const std::string &tab_name, Context *context);
-
     void show_tables(Context* context);
-
-    void show_index(const std::string& tab_name, Context* context);
 
     void desc_table(const std::string& tab_name, Context* context);
 
@@ -95,4 +97,6 @@ class SmManager {
     void drop_index(const std::string& tab_name, const std::vector<std::string>& col_names, Context* context);
     
     void drop_index(const std::string& tab_name, const std::vector<ColMeta>& col_names, Context* context);
+    
+    void show_index(const std::string& tab_name, Context* context);
 };

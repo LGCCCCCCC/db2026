@@ -12,13 +12,11 @@ See the Mulan PSL v2 for more details. */
 
 #include <atomic>
 #include <deque>
-#include <map>
 #include <memory>
 #include <set>
 #include <string>
 #include <thread>
 #include <unordered_set>
-#include <unordered_map>
 #include <vector>
 
 #include "common/common.h"
@@ -56,23 +54,10 @@ struct UndoLog {
   UndoLink prev_version_{};
 };
 
-using TxnRidKey = std::pair<int, int>;
-
-struct TxnRecord {
-    Rid rid;
-    std::shared_ptr<RmRecord> record;
-    bool deleted = false;
-};
-
-struct TxnPredicateRead {
-    std::string tab_name;
-    std::vector<Condition> conds;
-    std::set<TxnRidKey> rids;
-};
 
 class Transaction {
    public:
-    explicit Transaction(txn_id_t txn_id, IsolationLevel isolation_level = IsolationLevel::READ_UNCOMMITTED)
+    explicit Transaction(txn_id_t txn_id, IsolationLevel isolation_level = IsolationLevel::REPEATABLE_READ)
         : state_(TransactionState::DEFAULT), isolation_level_(isolation_level), txn_id_(txn_id) {
         write_set_ = std::make_shared<std::deque<WriteRecord *>>();
         lock_set_ = std::make_shared<std::unordered_set<LockDataId>>();
@@ -94,12 +79,11 @@ class Transaction {
     inline void set_start_ts(timestamp_t start_ts) { start_ts_ = start_ts; }
     inline timestamp_t get_start_ts() { return start_ts_; }
 
+    inline void set_active_at_begin(const std::set<txn_id_t>& active) { active_at_begin_ = active; }
+    inline const std::set<txn_id_t>& get_active_at_begin() { return active_at_begin_; }
+
     inline IsolationLevel get_isolation_level() { return isolation_level_; }
-    inline void set_isolation_level(IsolationLevel isolation_level) { isolation_level_ = isolation_level; }
-    inline bool use_mvcc() {
-        return isolation_level_ == IsolationLevel::SNAPSHOT_ISOLATION ||
-               isolation_level_ == IsolationLevel::SERIALIZABLE;
-    }
+    inline void set_isolation_level(IsolationLevel level) { isolation_level_ = level; }
 
     inline TransactionState get_state() { return state_; }
     inline void set_state(TransactionState state) { state_ = state; }
@@ -120,104 +104,6 @@ class Transaction {
 
     inline timestamp_t get_read_ts() const { return read_ts_; }
     inline timestamp_t get_commit_ts() const { return commit_ts_; }
-    inline void set_commit_ts(timestamp_t commit_ts) { commit_ts_ = commit_ts; }
-
-    inline bool has_snapshot(const std::string &tab_name) {
-        return snapshot_records_.find(tab_name) != snapshot_records_.end();
-    }
-
-    inline bool has_snapshot_record(const std::string &tab_name, const Rid &rid) {
-        auto tab_it = snapshot_records_.find(tab_name);
-        if (tab_it == snapshot_records_.end()) {
-            return false;
-        }
-        return tab_it->second.count({rid.page_no, rid.slot_no}) != 0;
-    }
-
-    inline bool has_local_old_record(const std::string &tab_name, const Rid &rid) {
-        auto tab_it = local_old_records_.find(tab_name);
-        if (tab_it == local_old_records_.end()) {
-            return false;
-        }
-        return tab_it->second.count({rid.page_no, rid.slot_no}) != 0;
-    }
-
-    inline void set_snapshot_records(const std::string &tab_name, std::map<TxnRidKey, TxnRecord> records) {
-        snapshot_records_[tab_name] = std::move(records);
-    }
-
-    inline std::vector<TxnRecord> get_visible_records(const std::string &tab_name) {
-        std::map<TxnRidKey, TxnRecord> records;
-        auto snapshot_it = snapshot_records_.find(tab_name);
-        if (snapshot_it != snapshot_records_.end()) {
-            records = snapshot_it->second;
-        }
-        auto local_it = local_records_.find(tab_name);
-        if (local_it != local_records_.end()) {
-            for (auto &entry : local_it->second) {
-                if (entry.second.deleted) {
-                    records.erase(entry.first);
-                } else {
-                    records[entry.first] = entry.second;
-                }
-            }
-        }
-
-        std::vector<TxnRecord> result;
-        for (auto &entry : records) {
-            if (!entry.second.deleted && entry.second.record != nullptr) {
-                result.push_back(entry.second);
-            }
-        }
-        return result;
-    }
-
-    inline void put_local_record(const std::string &tab_name, const Rid &rid, const RmRecord &record, bool deleted) {
-        TxnRecord txn_record;
-        txn_record.rid = rid;
-        txn_record.record = std::make_shared<RmRecord>(record);
-        txn_record.deleted = deleted;
-        local_records_[tab_name][{rid.page_no, rid.slot_no}] = std::move(txn_record);
-    }
-
-    inline void put_local_old_record(const std::string &tab_name, const Rid &rid, const RmRecord &record) {
-        TxnRidKey key{rid.page_no, rid.slot_no};
-        if (local_old_records_[tab_name].count(key) != 0) {
-            return;
-        }
-        TxnRecord txn_record;
-        txn_record.rid = rid;
-        txn_record.record = std::make_shared<RmRecord>(record);
-        txn_record.deleted = false;
-        local_old_records_[tab_name][key] = std::move(txn_record);
-    }
-
-    inline std::unordered_map<std::string, std::map<TxnRidKey, TxnRecord>> &get_local_records() {
-        return local_records_;
-    }
-
-    inline std::unordered_map<std::string, std::map<TxnRidKey, TxnRecord>> &get_local_old_records() {
-        return local_old_records_;
-    }
-
-    inline void append_predicate_read(const TxnPredicateRead &read) {
-        predicate_reads_.push_back(read);
-    }
-
-    inline std::vector<TxnPredicateRead> &get_predicate_reads() {
-        return predicate_reads_;
-    }
-
-    inline void clear_runtime_records() {
-        snapshot_records_.clear();
-        local_records_.clear();
-        local_old_records_.clear();
-        predicate_reads_.clear();
-    }
-
-    inline void clear_snapshot_records() {
-        snapshot_records_.clear();
-    }
 
     /** 修改现有的撤销日志 */
     inline auto ModifyUndoLog(int log_idx, UndoLog new_log) {
@@ -251,6 +137,7 @@ class Transaction {
     lsn_t prev_lsn_;                  // 当前事务执行的最后一条操作对应的lsn，用于系统故障恢复
     txn_id_t txn_id_;                 // 事务的ID，唯一标识符
     timestamp_t start_ts_;            // 事务的开始时间戳
+    std::set<txn_id_t> active_at_begin_;  // 事务开始时的活跃事务快照 (用于MVCC可见性)
 
     std::shared_ptr<std::deque<WriteRecord *>> write_set_;  // 事务包含的所有写操作
     std::shared_ptr<std::unordered_set<LockDataId>> lock_set_;  // 事务申请的所有锁
@@ -267,8 +154,4 @@ class Transaction {
   std::vector<UndoLog> undo_logs_;
   /** 用于访问事务级撤销日志的锁。 */
   std::mutex latch_;
-  std::unordered_map<std::string, std::map<TxnRidKey, TxnRecord>> snapshot_records_;
-  std::unordered_map<std::string, std::map<TxnRidKey, TxnRecord>> local_records_;
-  std::unordered_map<std::string, std::map<TxnRidKey, TxnRecord>> local_old_records_;
-  std::vector<TxnPredicateRead> predicate_reads_;
 };

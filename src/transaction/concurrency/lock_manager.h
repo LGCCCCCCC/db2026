@@ -10,7 +10,6 @@ See the Mulan PSL v2 for more details. */
 
 #pragma once
 
-#include <list>
 #include <mutex>
 #include <condition_variable>
 #include "transaction/transaction.h"
@@ -63,11 +62,6 @@ public:
     bool unlock(Transaction* txn, LockDataId lock_data_id);
 
 private:
-    bool lock_on_data(Transaction* txn, LockDataId lock_data_id, LockMode lock_mode);
-    bool compatible(LockMode requested, LockMode granted) const;
-    bool can_grant(LockRequestQueue &queue, std::list<LockRequest>::iterator request_it) const;
-    void update_group_lock_mode(LockRequestQueue &queue);
-
     std::mutex latch_;      // 用于锁表的并发
     std::unordered_map<LockDataId, LockRequestQueue> lock_table_;   // 全局锁表
 };

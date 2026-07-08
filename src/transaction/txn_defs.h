@@ -22,6 +22,15 @@ enum class TransactionState { DEFAULT, GROWING, SHRINKING, COMMITTED, ABORTED };
 /* 系统的隔离级别，当前赛题中为可串行化隔离级别 */
 enum class IsolationLevel { READ_UNCOMMITTED, REPEATABLE_READ, READ_COMMITTED, SNAPSHOT_ISOLATION, SERIALIZABLE };
 
+/* 辅助函数：判断是否为 MVCC 快照隔离级别（SI 或 SER） */
+inline bool is_mvcc_level(IsolationLevel level) {
+    return level == IsolationLevel::SNAPSHOT_ISOLATION || level == IsolationLevel::SERIALIZABLE;
+}
+/* 辅助函数：判断是否为 SSI（Serializable Snapshot Isolation）级别 */
+inline bool is_ssi_level(IsolationLevel level) {
+    return level == IsolationLevel::SERIALIZABLE;
+}
+
 /* 事务写操作类型，包括插入、删除、更新三种操作 */
 enum class WType { INSERT_TUPLE = 0, DELETE_TUPLE, UPDATE_TUPLE};
 
@@ -117,7 +126,13 @@ struct std::hash<LockDataId> {
 };
 
 /* 事务回滚原因 */
-enum class AbortReason { LOCK_ON_SHIRINKING = 0, UPGRADE_CONFLICT, DEADLOCK_PREVENTION };
+enum class AbortReason {
+    LOCK_ON_SHIRINKING = 0,
+    UPGRADE_CONFLICT,
+    DEADLOCK_PREVENTION,
+    WRITE_WRITE_CONFLICT,      // MVCC 同一记录上的写写冲突（SI/SER 通用）
+    SSI_DANGEROUS_STRUCTURE    // SER 下新增 rw 反依赖形成 SSI 危险结构
+};
 
 /* 事务回滚异常，在rmdb.cpp中进行处理 */
 class TransactionAbortException : public std::exception {
@@ -144,6 +159,16 @@ class TransactionAbortException : public std::exception {
 
             case AbortReason::DEADLOCK_PREVENTION: {
                 return "Transaction " + std::to_string(txn_id_) + " aborted for deadlock prevention\n";
+            } break;
+
+            case AbortReason::WRITE_WRITE_CONFLICT: {
+                return "Transaction " + std::to_string(txn_id_) +
+                       " aborted due to write-write conflict\n";
+            } break;
+
+            case AbortReason::SSI_DANGEROUS_STRUCTURE: {
+                return "Transaction " + std::to_string(txn_id_) +
+                       " aborted due to SSI dangerous structure\n";
             } break;
 
             default: {

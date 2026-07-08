@@ -13,7 +13,6 @@ See the Mulan PSL v2 for more details. */
 #include <cassert>
 #include <cstring>
 #include <memory>
-#include <map>
 #include <string>
 #include <vector>
 
@@ -29,33 +28,26 @@ class Query{
     std::vector<Condition> conds;
     // 投影列
     std::vector<TabCol> cols;
-    std::vector<SelectField> select_fields;
-    std::vector<TabCol> group_cols;
-    std::vector<HavingCond> having_conds;
-    std::vector<OrderByField> order_by_fields;
-    std::vector<ColMeta> output_cols;
+    // 投影列的别名（与 cols 一一对应）
+    std::vector<std::string> col_aliases;
+    // 聚合类型（对应每个投影列）
+    std::vector<AggType> agg_types;
+    // GROUP BY列
+    std::vector<TabCol> group_by_cols;
+    // HAVING条件
+    std::vector<Condition> having_conds;
     // 表名
     std::vector<std::string> tables;
-    std::vector<ast::TableRef> table_refs;
-    std::map<std::string, std::string> alias_to_table;
+    // 表别名映射：别名 -> 真实表名
+    std::map<std::string, std::string> alias_map;
+    // 反向映射：真实表名 -> 别名（用于 EXPLAIN 输出）
     std::map<std::string, std::string> table_to_alias;
-    bool select_all = false;
-    bool is_explain_analyze = false;
-    bool has_aggregate = false;
-    bool has_group = false;
-    bool has_having = false;
-    bool has_order = false;
-    bool has_limit = false;
-    int limit = 0;
-    std::vector<std::shared_ptr<Query>> union_queries;
-    std::vector<ColMeta> union_input_cols;
-    std::vector<ColMeta> union_cols;
-    std::vector<size_t> union_project_idxs;
-    std::string union_alias;
     // update 的set 值
     std::vector<SetClause> set_clauses;
     //insert 的values值
     std::vector<Value> values;
+    // 是否为 SELECT *
+    bool is_select_star = false;
 
     Query(){}
 
@@ -72,27 +64,11 @@ public:
     std::shared_ptr<Query> do_analyze(std::shared_ptr<ast::TreeNode> root);
 
 private:
-    void analyze_select(const std::shared_ptr<ast::SelectStmt> &select, Query &query);
-    void analyze_union(const std::shared_ptr<ast::UnionStmt> &select, Query &query);
-    SelectField convert_select_expr(const std::shared_ptr<ast::SelectExpr> &expr,
-                                    const std::vector<ColMeta> &all_cols,
-                                    const Query &query,
-                                    bool allow_alias_ref = false);
-    HavingCond convert_having_cond(const std::shared_ptr<ast::HavingCond> &cond,
-                                   const std::vector<ColMeta> &all_cols,
-                                   const Query &query);
-    bool is_group_col(const std::vector<TabCol> &group_cols, const TabCol &col);
-    std::string select_field_name(const SelectField &field);
-    std::vector<ColMeta> build_output_cols(const std::vector<SelectField> &select_fields,
-                                           const std::vector<ColMeta> &all_cols);
-    ColMeta merge_union_col(const ColMeta &lhs, const ColMeta &rhs);
-    ColMeta get_col_meta(const std::vector<ColMeta> &all_cols, const TabCol &target);
-    TabCol check_column(const std::vector<ColMeta> &all_cols, TabCol target,
-                        const std::map<std::string, std::string> &alias_to_table = {});
+    TabCol check_column(const std::vector<ColMeta> &all_cols, TabCol target);
     void get_all_cols(const std::vector<std::string> &tab_names, std::vector<ColMeta> &all_cols);
     void get_clause(const std::vector<std::shared_ptr<ast::BinaryExpr>> &sv_conds, std::vector<Condition> &conds);
-    void check_clause(const std::vector<std::string> &tab_names, std::vector<Condition> &conds,
-                      const std::map<std::string, std::string> &alias_to_table = {});
+    void check_clause(const std::vector<std::string> &tab_names, std::vector<Condition> &conds);
     Value convert_sv_value(const std::shared_ptr<ast::Value> &sv_val);
     CompOp convert_sv_comp_op(ast::SvCompOp op);
 };
+

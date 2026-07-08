@@ -10,34 +10,37 @@ See the Mulan PSL v2 for more details. */
 
 #pragma once
 
-#include <set>
-
 #include "execution_defs.h"
 #include "execution_manager.h"
 #include "executor_abstract.h"
 #include "index/ix.h"
 #include "system/sm.h"
+#include "transaction/mvcc_manager.h"
+#include "transaction/ssi_manager.h"
+#include "transaction/txn_defs.h"
 
 class SeqScanExecutor : public AbstractExecutor {
-private:
+   private:
     std::string tab_name_;              // 表的名称
     std::vector<Condition> conds_;      // scan的条件
     RmFileHandle *fh_;                  // 表的数据文件句柄
     std::vector<ColMeta> cols_;         // scan后生成的记录的字段
     size_t len_;                        // scan后生成的每条记录的长度
+    std::vector<Condition> fed_conds_;  // 同conds_，两个字段相同
+
+    Rid rid_;
     std::unique_ptr<RecScan> scan_;     // table_iterator
-    bool end_ = false;
-    bool use_mvcc_ = false;
-    bool use_mvcc_direct_ = false;
-    std::vector<TxnRecord> mvcc_records_;
-    size_t mvcc_pos_ = 0;
-    std::set<TxnRidKey> mvcc_direct_read_rids_;
-    std::unique_ptr<RmRecord> cur_record_ = nullptr;
+    std::unique_ptr<RmRecord> mvcc_current_rec_;  // MVCC 版本数据缓存
+
+    // 补充扫描：物理上已不存在但对当前快照仍可见的记录（被并发已提交事务删除的记录）
+    std::vector<std::pair<Rid, RmRecord>> extra_recs_;
+    size_t extra_idx_ = 0;
+    bool done_ = false;
+
     SmManager *sm_manager_;
 
-public:
-    SeqScanExecutor(SmManager *sm_manager, std::string tab_name,
-                    std::vector<Condition> conds, Context *context) {
+   public:
+    SeqScanExecutor(SmManager *sm_manager, std::string tab_name, std::vector<Condition> conds, Context *context) {
         sm_manager_ = sm_manager;
         tab_name_ = std::move(tab_name);
         conds_ = std::move(conds);
@@ -45,186 +48,282 @@ public:
         fh_ = sm_manager_->fhs_.at(tab_name_).get();
         cols_ = tab.cols;
         len_ = cols_.back().offset + cols_.back().len;
+
         context_ = context;
+
+        fed_conds_ = conds_;
     }
 
     void beginTuple() override {
-        use_mvcc_ = context_ != nullptr && context_->txn_ != nullptr && context_->txn_->use_mvcc();
-        use_mvcc_direct_ = false;
-        mvcc_direct_read_rids_.clear();
-        bool can_use_direct = !use_mvcc_ ||
-            TransactionManager::can_use_mvcc_index_scan(context_->txn_, tab_name_);
-        if (use_mvcc_ && can_use_direct) {
-            use_mvcc_direct_ = true;
-            scan_ = std::make_unique<RmScan>(fh_);
-            nextTuple();
-            return;
-        }
-        if (use_mvcc_) {
-            TransactionManager::ensure_table_snapshot(context_->txn_, sm_manager_, tab_name_);
-            mvcc_records_.clear();
-            std::set<TxnRidKey> read_rids;
-            for (auto &record : context_->txn_->get_visible_records(tab_name_)) {
-                sql_profile_scan(tab_name_, false, true);
-                if (record.record != nullptr && match_record(record.record.get())) {
-                    read_rids.insert({record.rid.page_no, record.rid.slot_no});
-                    mvcc_records_.push_back(record);
-                }
+        // SSI: 记录谓词读，并检测读端依赖
+        if (ssi_track_predicate_read()) {
+            if (context_ && context_->txn_) {
+                throw TransactionAbortException(context_->txn_->get_transaction_id(),
+                                                AbortReason::SSI_DANGEROUS_STRUCTURE);
             }
-            TransactionManager::record_predicate_read(context_->txn_, tab_name_, conds_, read_rids, cols_);
-            mvcc_pos_ = 0;
-            if (mvcc_records_.empty()) {
-                end_ = true;
-                cur_record_ = nullptr;
-                return;
-            }
-            _abstract_rid = mvcc_records_[mvcc_pos_].rid;
-            cur_record_ = std::make_unique<RmRecord>(*mvcc_records_[mvcc_pos_].record);
-            end_ = false;
-            return;
         }
+
+        // 计算物理上缺失但快照可见的记录（被并发已提交/未提交事务删除，但当前快照仍应看到）
+        build_extra_records();
+        extra_idx_ = 0;
+        done_ = false;
+
         scan_ = std::make_unique<RmScan>(fh_);
-        nextTuple();  // 直接推进到第一条满足条件的记录
+        advance();
     }
 
     void nextTuple() override {
-        if (use_mvcc_direct_) {
-            end_ = true;
-            while (!scan_->is_end())
-            {
-                Rid cur = scan_->rid();
-                auto rec = fh_->get_record(cur, context_);
-                sql_profile_scan(tab_name_, false);
-                scan_->next();
-                if (match_record(rec.get()))
-                {
-                    _abstract_rid = cur;
-                    mvcc_direct_read_rids_.insert({cur.page_no, cur.slot_no});
-                    cur_record_ = std::move(rec);
-                    end_ = false;
-                    return;
-                }
-            }
-            TransactionManager::record_predicate_read(context_->txn_, tab_name_, conds_,
-                                                      mvcc_direct_read_rids_, cols_);
-            cur_record_ = nullptr;
-            return;
-        }
-        if (use_mvcc_) {
-            mvcc_pos_++;
-            if (mvcc_pos_ >= mvcc_records_.size()) {
-                end_ = true;
-                cur_record_ = nullptr;
-                return;
-            }
-            _abstract_rid = mvcc_records_[mvcc_pos_].rid;
-            cur_record_ = std::make_unique<RmRecord>(*mvcc_records_[mvcc_pos_].record);
-            end_ = false;
-            return;
-        }
-        end_ = true;  // 先假设已结束，找到匹配记录后再重置
-        while (!scan_->is_end())
-        {
-            Rid cur = scan_->rid();
-            auto rec = fh_->get_record(cur, context_);
-            sql_profile_scan(tab_name_, false);
-            scan_->next();
-            if (match_record(rec.get()))
-            {
-                _abstract_rid = cur;
-                // 谓词匹配时记录已经取出，留给Next()直接复用，避免同一行按rid重复get_record
-                cur_record_ = std::move(rec);
-                end_ = false;
-                return;
-            }
-        }
+        advance();
     }
 
-    std::unique_ptr<RmRecord> Next() override
-    {
-        if (end_) return nullptr;
-        sql_profile_return(tab_name_);
-        return std::make_unique<RmRecord>(*cur_record_);
+    std::unique_ptr<RmRecord> Next() override {
+        return std::move(mvcc_current_rec_);
     }
 
-    Rid &rid() override { return _abstract_rid; }
+    bool is_end() const override {
+        return done_;
+    }
 
-    bool is_end() const override { return end_; }
+   private:
+    // 推进到下一个匹配且可见的记录：先物理扫描，再补充缺失记录
+    void advance() {
+        // 阶段1：物理扫描
+        while (scan_ != nullptr && !scan_->is_end()) {
+            rid_ = scan_->rid();
+            scan_->next();  // 预先前进
+            auto rec = get_mvcc_record(rid_);
+            if (rec == nullptr) continue;
+            if (!eval_conds(cols_, fed_conds_, rec.get())) continue;
+            mvcc_current_rec_ = std::move(rec);
+            if (ssi_track_read(rid_)) {
+                throw TransactionAbortException(context_->txn_->get_transaction_id(),
+                                                AbortReason::SSI_DANGEROUS_STRUCTURE);
+            }
+            return;
+        }
+        // 阶段2：补充扫描（物理缺失但快照可见的记录）
+        while (extra_idx_ < extra_recs_.size()) {
+            Rid er_rid = extra_recs_[extra_idx_].first;
+            RmRecord& er_rec = extra_recs_[extra_idx_].second;
+            ++extra_idx_;
+            if (!eval_conds(cols_, fed_conds_, &er_rec)) continue;
+            rid_ = er_rid;
+            mvcc_current_rec_ = std::make_unique<RmRecord>(er_rec);
+            if (ssi_track_read(rid_)) {
+                throw TransactionAbortException(context_->txn_->get_transaction_id(),
+                                                AbortReason::SSI_DANGEROUS_STRUCTURE);
+            }
+            return;
+        }
+        done_ = true;
+        mvcc_current_rec_ = nullptr;
+    }
 
-    size_t tupleLen() const override { return len_; }
+    // 构建补充记录集合（仅 MVCC 级别）
+    void build_extra_records() {
+        extra_recs_.clear();
+        if (context_ == nullptr || context_->mvcc_mgr_ == nullptr || context_->txn_ == nullptr) return;
+        if (!is_mvcc_level(context_->txn_->get_isolation_level())) return;
+        extra_recs_ = context_->mvcc_mgr_->get_visible_absent_records(
+            tab_name_,
+            context_->txn_->get_transaction_id(),
+            context_->txn_->get_start_ts(),
+            context_->txn_->get_active_at_begin(),
+            [this](const Rid& r) { return fh_->is_record(r); });
+    }
 
-    std::string getType() override { return "SeqScanExecutor"; }
+   public:
 
-    const std::vector<ColMeta> &cols() const override { return cols_; }
-
-private:
-    bool eval_cond(const ColMeta &col, const char *rec_data, const Condition &cond) const 
-    {
-        const char *lhs = rec_data + col.offset;
-
-        // 处理数值比较
-        if (col.type != TYPE_STRING && cond.rhs_val.type != TYPE_STRING) 
-        {
-            // 提取列值
-            double l = (col.type == TYPE_INT)
-                ? static_cast<double>(*reinterpret_cast<const int *>(lhs))
-                : static_cast<double>(*reinterpret_cast<const float *>(lhs));
-            // 提取条件值
-            double r = (cond.rhs_val.type == TYPE_INT)
-                ? static_cast<double>(cond.rhs_val.int_val)
-                : static_cast<double>(cond.rhs_val.float_val);
-            // 统一比较
-            switch (cond.op) 
-            {
-                case OP_EQ: return l == r;
-                case OP_NE: return l != r;
-                case OP_LT: return l < r;
-                case OP_GT: return l > r;
-                case OP_LE: return l <= r;
-                case OP_GE: return l >= r;
-                default:    return false;
+    size_t tupleLen() const override {
+        return len_;
+    }
+    
+    const std::vector<ColMeta> &cols() const override {
+        return cols_;
+    }
+    
+    bool eval_conds(const std::vector<ColMeta> &rec_cols, const std::vector<Condition> &conds, const RmRecord *rec) {
+        for (auto &cond : conds) {
+            auto lhs_col = get_col(rec_cols, cond.lhs_col);
+            char *lhs_data = rec->data + lhs_col->offset;
+            char *rhs_data;
+            ColType rhs_type;
+            int rhs_len;
+            
+            if (cond.is_rhs_val) {
+                rhs_type = cond.rhs_val.type;
+                rhs_data = cond.rhs_val.raw->data;
+                rhs_len = cond.rhs_val.raw->size;
+            } else {
+                auto rhs_col = get_col(rec_cols, cond.rhs_col);
+                rhs_type = rhs_col->type;
+                rhs_data = rec->data + rhs_col->offset;
+                rhs_len = rhs_col->len;
+            }
+            
+            // 支持 INT 和 FLOAT 之间的比较
+            int cmp = compare_values(lhs_data, lhs_col->type, lhs_col->len,
+                                     rhs_data, rhs_type, rhs_len);
+            
+            if (!eval_cond(cmp, cond.op)) {
+                return false;
             }
         }
-
-        // 处理字符串比较，去掉尾部 '\0' 填充后再比较
-        auto strip_null = [](std::string &s) 
-        {
-            auto p = s.find_last_not_of('\0');
-            s.erase(p != std::string::npos ? p + 1 : 0);
-        };
-        std::string ls(lhs, col.len);
-        strip_null(ls);
-        std::string rs(cond.rhs_val.raw->data, cond.rhs_val.raw->size);
-        strip_null(rs);
-        int cmp = ls.compare(rs);
-        switch (cond.op) 
-        {
+        return true;
+    }
+    
+    // 支持跨类型比较的函数
+    int compare_values(const char *lhs_data, ColType lhs_type, int lhs_len,
+                      const char *rhs_data, ColType rhs_type, int rhs_len) {
+        // 如果两边类型相同，直接使用 ix_compare
+        if (lhs_type == rhs_type) {
+            return ix_compare(lhs_data, rhs_data, lhs_type, lhs_len);
+        }
+        
+        // INT 和 FLOAT 之间的比较
+        if ((lhs_type == TYPE_INT && rhs_type == TYPE_FLOAT) ||
+            (lhs_type == TYPE_FLOAT && rhs_type == TYPE_INT)) {
+            float lhs_val, rhs_val;
+            
+            if (lhs_type == TYPE_INT) {
+                lhs_val = static_cast<float>(*(int*)lhs_data);
+            } else {
+                lhs_val = *(float*)lhs_data;
+            }
+            
+            if (rhs_type == TYPE_INT) {
+                rhs_val = static_cast<float>(*(int*)rhs_data);
+            } else {
+                rhs_val = *(float*)rhs_data;
+            }
+            
+            return (lhs_val < rhs_val) ? -1 : ((lhs_val > rhs_val) ? 1 : 0);
+        }
+        
+        // 其他情况：类型不兼容
+        throw IncompatibleTypeError(coltype2str(lhs_type), coltype2str(rhs_type));
+    }
+    
+    bool eval_cond(int cmp, CompOp op) {
+        switch (op) {
             case OP_EQ: return cmp == 0;
             case OP_NE: return cmp != 0;
             case OP_LT: return cmp < 0;
             case OP_GT: return cmp > 0;
             case OP_LE: return cmp <= 0;
             case OP_GE: return cmp >= 0;
-            default:    return false;
+            default: throw InternalError("Unknown CompOp");
         }
+    }
+    
+    // MVCC: 获取当前 rid 对应的可见版本记录
+    // 返回 nullptr 表示不可见
+    std::unique_ptr<RmRecord> get_mvcc_record(const Rid& rid) {
+        if (context_ == nullptr || context_->mvcc_mgr_ == nullptr || context_->txn_ == nullptr) {
+            // 没有 MVCC 上下文，直接从物理文件读
+            try { return fh_->get_record(rid, context_); } catch (...) { return nullptr; }
+        }
+
+        // 非 MVCC 隔离级别（如未显式设置）直接读物理文件最新数据
+        if (!is_mvcc_level(context_->txn_->get_isolation_level())) {
+            try { return fh_->get_record(rid, context_); } catch (...) { return nullptr; }
+        }
+
+        std::unique_ptr<RmRecord> ver_record;
+        int result = context_->mvcc_mgr_->get_visible_version(
+            tab_name_, rid,
+            context_->txn_->get_transaction_id(),
+            context_->txn_->get_start_ts(),
+            context_->txn_->get_active_at_begin(),
+            ver_record);
+
+        if (result == 0) {
+            // 无版本链信息，从物理文件读（该记录可能是旧数据或已被回滚）
+            try { return fh_->get_record(rid, context_); } catch (...) { return nullptr; }
+        } else if (result == 1 && ver_record != nullptr) {
+            // 有可见版本，返回版本数据
+            return ver_record;
+        } else {
+            // 不可见
+            return nullptr;
+        }
+    }
+    
+    // MVCC 可见性检查（保留兼容）
+    bool is_mvcc_visible(const Rid& rid) {
+        if (context_ == nullptr || context_->mvcc_mgr_ == nullptr || context_->txn_ == nullptr) {
+            return true;
+        }
+        return context_->mvcc_mgr_->is_visible(
+            tab_name_, rid,
+            context_->txn_->get_transaction_id(),
+            context_->txn_->get_start_ts(),
+            context_->txn_->get_active_at_begin());
+    }
+    
+    // SSI: 记录读操作并检查依赖（在读到有效记录后调用）
+    // 返回 true 表示形成危险结构，需要 abort
+    bool ssi_track_read(const Rid& rid) {
+        if (context_ == nullptr || context_->ssi_mgr_ == nullptr || context_->txn_ == nullptr) {
+            return false;
+        }
+        if (!is_ssi_level(context_->txn_->get_isolation_level())) {
+            return false;
+        }
+        if (context_->ssi_no_read_track_) return false;  // 写操作的 rid 收集扫描不记录读
+        txn_id_t txn_id = context_->txn_->get_transaction_id();
+
+        // 记录点读
+        context_->ssi_mgr_->add_read_record(txn_id, tab_name_, rid);
+
+        // Bug 5 修复：检查有没有对本事务快照不可见的写入者
+        // 这些写入者的写入会改变本次读结果 → 建立 current_reader ->rw writer 依赖
+        auto invisible_writers = context_->mvcc_mgr_->get_invisible_writers(
+            tab_name_, rid,
+            txn_id,
+            context_->txn_->get_start_ts(),
+            context_->txn_->get_active_at_begin());
+
+        if (!invisible_writers.empty()) {
+            bool danger = context_->ssi_mgr_->on_read(txn_id, tab_name_, invisible_writers);
+            if (danger) return true;
+        }
+        return false;
     }
 
-    // 检查一条记录是否满足所有 where 条件
-    bool match_record(const RmRecord *rec) const 
-    {
-        for (const auto &cond : conds_) 
-        {
-            // 跳过列与列比较（当前不支持）以及不属于本表的条件
-            if (!cond.is_rhs_val || cond.lhs_col.tab_name != tab_name_) continue;
-            const ColMeta *col = nullptr;
-            for (const auto &c : cols_)
-                if (c.name == cond.lhs_col.col_name) 
-                {
-                    col = &c;
-                    break; 
-                }
-            if (!col || !eval_cond(*col, rec->data, cond)) return false;
+    // SSI: 记录谓词读（在 beginTuple 开始时调用），同时检测读端依赖
+    // 返回 true 表示形成危险结构，需要 abort
+    bool ssi_track_predicate_read() {
+        if (context_ == nullptr || context_->ssi_mgr_ == nullptr || context_->txn_ == nullptr) {
+            return false;
         }
-        return true;
+        if (!is_ssi_level(context_->txn_->get_isolation_level())) {
+            return false;
+        }
+        if (context_->ssi_no_read_track_) return false;  // 写操作的 rid 收集扫描不记录读
+        txn_id_t txn_id = context_->txn_->get_transaction_id();
+
+        // 记录谓词读（含空结果查询）
+        context_->ssi_mgr_->add_predicate_read(txn_id, tab_name_, fed_conds_);
+
+        // 检查对本事务快照不可见、且落在本查询谓词范围内的写入者（精确谓词匹配）
+        auto& cols = cols_;
+        auto& conds = fed_conds_;
+        auto invisible_writers = context_->mvcc_mgr_->get_invisible_writers_for_table(
+            tab_name_,
+            txn_id,
+            context_->txn_->get_start_ts(),
+            context_->txn_->get_active_at_begin(),
+            [&cols, &conds](const char* data) {
+                return eval_conds_on_record(data, cols, conds);
+            });
+
+        if (!invisible_writers.empty()) {
+            bool danger = context_->ssi_mgr_->on_read(txn_id, tab_name_, invisible_writers);
+            if (danger) return true;
+        }
+        return false;
     }
+
+    Rid &rid() override { return rid_; }
 };
