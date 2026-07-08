@@ -10,28 +10,19 @@ See the Mulan PSL v2 for more details. */
 
 #pragma once
 
+#include <memory>
 #include <map>
 #include <set>
-#include <vector>
 #include <unordered_map>
 #include "log_manager.h"
 #include "storage/disk_manager.h"
 #include "system/sm_manager.h"
-#include "record/rm_file_handle.h"
-
-// 日志条目（用于 redo/undo 阶段）
-struct LogEntry {
-    int offset;           // 日志在文件中的偏移
-    LogType log_type;     // 操作类型
-    txn_id_t txn_id;      // 事务ID
-    uint32_t log_tot_len; // 日志总长度
-};
 
 class RedoLogsInPage {
 public:
     RedoLogsInPage() { table_file_ = nullptr; }
     RmFileHandle* table_file_;
-    std::vector<lsn_t> redo_logs_;
+    std::vector<lsn_t> redo_logs_;   // 在该page上需要redo的操作的lsn
 };
 
 class RecoveryManager {
@@ -45,17 +36,24 @@ public:
     void analyze();
     void redo();
     void undo();
-
 private:
-    // 确保记录文件中 target_page_no 对应的页面存在，正确处理 pin/unpin
-    void ensure_page_exists(RmFileHandle* fh, int target_page_no);
-    LogBuffer buffer_;
-    DiskManager* disk_manager_;
-    BufferPoolManager* buffer_pool_manager_;
-    SmManager* sm_manager_;
-    
-    // 恢复过程中的状态
-    std::set<txn_id_t> redo_list_;       // 已提交事务（需要redo）
-    std::set<txn_id_t> undo_list_;       // 未提交事务（需要undo）
-    std::vector<LogEntry> log_entries_;   // 所有操作日志条目
+    std::vector<std::unique_ptr<LogRecord>> logs_;
+    std::set<txn_id_t> committed_txns_;
+    std::set<txn_id_t> active_txns_;
+    LogBuffer buffer_;                                              // 读入日志
+    DiskManager* disk_manager_;                                     // 用来读写文件
+    BufferPoolManager* buffer_pool_manager_;                        // 对页面进行读写
+    SmManager* sm_manager_;                                         // 访问数据库元数据
+    // 记录analyze阶段读取到的有效日志末尾偏移，恢复完成后写入RESTART_FILE以更新检查点
+    int analyzed_end_offset_ = 0;
+
+    int get_checkpoint_offset();
+    std::unique_ptr<LogRecord> parse_log_record(const char *data);
+    bool is_record(const std::string &tab_name, const Rid &rid);
+    void redo_insert(const InsertLogRecord *log);
+    void redo_delete(const DeleteLogRecord *log);
+    void redo_update(const UpdateLogRecord *log);
+    void undo_insert(const InsertLogRecord *log);
+    void undo_delete(const DeleteLogRecord *log);
+    void undo_update(const UpdateLogRecord *log);
 };

@@ -72,12 +72,6 @@ class DiskManager {
     void SetLogFd(int log_fd) { log_fd_ = log_fd; }
 
     int GetLogFd() { return log_fd_; }
-    
-    // 获取日志文件当前大小（用于检查点）
-    int get_log_file_size() {
-        if (log_fd_ == -1) return 0;
-        return lseek(log_fd_, 0, SEEK_END);
-    }
 
     /**
      * @description: 设置文件已经分配的页面个数

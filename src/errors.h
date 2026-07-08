@@ -82,6 +82,11 @@ class IndexEntryNotFoundError : public RMDBError {
     IndexEntryNotFoundError() : RMDBError("Index entry not found") {}
 };
 
+class IndexEntryExistsError : public RMDBError {
+   public:
+    IndexEntryExistsError() : RMDBError("Index entry already exists") {}
+};
+
 // SM errors
 class DatabaseNotFoundError : public RMDBError {
    public:
@@ -152,11 +157,6 @@ class IncompatibleTypeError : public RMDBError {
 class AmbiguousColumnError : public RMDBError {
    public:
     AmbiguousColumnError(const std::string &col_name) : RMDBError("Ambiguous column: " + col_name) {}
-};
-
-class AnalysisError : public RMDBError {
-   public:
-    AnalysisError(const std::string &msg) : RMDBError("Analysis error: " + msg) {}
 };
 
 class PageNotExistError : public RMDBError {

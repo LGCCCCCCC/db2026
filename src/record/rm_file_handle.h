@@ -51,7 +51,6 @@ class RmFileHandle {
     BufferPoolManager *buffer_pool_manager_;
     int fd_;        // 打开文件后产生的文件句柄
     RmFileHdr file_hdr_;    // 文件头，维护当前表文件的元数据
-    mutable std::mutex latch_;      // 保护并发 insert/delete/update 对 file_hdr_ 和页面的修改
 
    public:
     RmFileHandle(DiskManager *disk_manager, BufferPoolManager *buffer_pool_manager, int fd)
@@ -64,26 +63,22 @@ class RmFileHandle {
         disk_manager_->set_fd2pageno(fd, file_hdr_.num_pages);
     }
 
-    RmFileHdr get_file_hdr() { return file_hdr_; }
-    int GetFd() { return fd_; }
-    
-    // 将文件头刷写到磁盘
-    void flush_file_hdr() {
-        disk_manager_->write_page(fd_, RM_FILE_HDR_PAGE, (char*)&file_hdr_, sizeof(file_hdr_));
+    RmFileHdr get_file_hdr() {
+        return file_hdr_;
     }
+    int GetFd() { return fd_; }
 
     /* 判断指定位置上是否已经存在一条记录，通过Bitmap来判断 */
     bool is_record(const Rid &rid) const {
-        std::lock_guard<std::mutex> guard(latch_);
         RmPageHandle page_handle = fetch_page_handle(rid.page_no);
-        bool result = Bitmap::is_set(page_handle.bitmap, rid.slot_no);
-        buffer_pool_manager_->unpin_page(PageId{fd_, rid.page_no}, false);
-        return result;
+        bool ret = Bitmap::is_set(page_handle.bitmap, rid.slot_no);  // page的slot_no位置上是否有record
+        buffer_pool_manager_->unpin_page(page_handle.page->get_page_id(), false);
+        return ret;
     }
 
     std::unique_ptr<RmRecord> get_record(const Rid &rid, Context *context) const;
 
-    Rid insert_record(char *buf, Context *context);
+    Rid insert_record(char *buf, Context *context, const std::string &tab_name = "");
 
     void insert_record(const Rid &rid, char *buf);
 

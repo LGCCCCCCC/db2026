@@ -14,9 +14,6 @@ See the Mulan PSL v2 for more details. */
 #include "transaction/concurrency/lock_manager.h"
 #include "recovery/log_manager.h"
 
-class MvccManager;  // 前向声明
-class SsiManager;   // 前向声明
-
 // class TransactionManager;
 
 // used for data_send
@@ -25,12 +22,18 @@ static int const_offset = -1;
 class Context {
 public:
     Context (LockManager *lock_mgr, LogManager *log_mgr, 
-            Transaction *txn, char *data_send = nullptr, int *offset = &const_offset)
+            Transaction *txn, char *data_send = nullptr, int *offset = &const_offset,
+            IsolationLevel *session_isolation_level = nullptr,
+            bool *output_file_enabled = nullptr)
         : lock_mgr_(lock_mgr), log_mgr_(log_mgr), txn_(txn),
-          data_send_(data_send), offset_(offset), mvcc_mgr_(nullptr), ssi_mgr_(nullptr) {
+          data_send_(data_send), offset_(offset), session_isolation_level_(session_isolation_level),
+          output_file_enabled_(output_file_enabled) {
             ellipsis_ = false;
-            session_isolation_level_ = IsolationLevel::REPEATABLE_READ;  // 默认隔离级别
           }
+
+    bool output_file_enabled() const {
+        return output_file_enabled_ == nullptr || *output_file_enabled_;
+    }
 
     // TransactionManager *txn_mgr_;
     LockManager *lock_mgr_;
@@ -38,10 +41,7 @@ public:
     Transaction *txn_;
     char *data_send_;
     int *offset_;
+    IsolationLevel *session_isolation_level_;
+    bool *output_file_enabled_;
     bool ellipsis_;
-    IsolationLevel session_isolation_level_;  // 当前会话的隔离级别
-    MvccManager *mvcc_mgr_;                  // MVCC 版本管理器指针
-    SsiManager *ssi_mgr_;                    // SSI 依赖管理器指针
-    bool ssi_no_read_track_ = false;         // 为 true 时扫描不记录 SSI 读集合（用于 UPDATE/DELETE 的 rid 收集扫描）
-    bool output_file_on_ = true;             // 是否向 output.txt 写入结果（受 "set output_file off" 控制）
 };

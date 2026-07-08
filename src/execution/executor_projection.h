@@ -21,9 +21,10 @@ class ProjectionExecutor : public AbstractExecutor {
     std::vector<ColMeta> cols_;                     // 需要投影的字段
     size_t len_;                                    // 字段总长度
     std::vector<size_t> sel_idxs_;
-    std::unique_ptr<RmRecord> current_proj_rec_;    // 缓存当前投影后的记录
+    std::unique_ptr<RmRecord> cur_record_ = nullptr;
+    bool end_ = true;
 
-   public:
+public:
     ProjectionExecutor(std::unique_ptr<AbstractExecutor> prev, const std::vector<TabCol> &sel_cols) {
         prev_ = std::move(prev);
 
@@ -40,61 +41,58 @@ class ProjectionExecutor : public AbstractExecutor {
         len_ = curr_offset;
     }
 
+    void fetchNextValidRecord()
+    {
+        end_ = prev_->is_end();
+        if(end_)
+        {
+            cur_record_ = nullptr;
+            return;
+        }
+        cur_record_ = prev_->Next();
+        if (!cur_record_) 
+            end_ = true;
+    }
+
     void beginTuple() override {
         prev_->beginTuple();
-        current_proj_rec_ = nullptr;
-        if (!prev_->is_end()) {
-            auto prev_rec = prev_->Next();
-            if (prev_rec != nullptr) {
-                current_proj_rec_ = make_proj_record(prev_rec.get());
-            }
-        }
+        end_ = prev_->is_end();
+        fetchNextValidRecord();
     }
 
     void nextTuple() override {
+        if(end_)
+            return;
         prev_->nextTuple();
-        current_proj_rec_ = nullptr;
-        if (!prev_->is_end()) {
-            auto prev_rec = prev_->Next();
-            if (prev_rec != nullptr) {
-                current_proj_rec_ = make_proj_record(prev_rec.get());
-            }
-        }
+        fetchNextValidRecord();
     }
 
     std::unique_ptr<RmRecord> Next() override {
-        if (current_proj_rec_ == nullptr) {
+        if(end_)
             return nullptr;
+
+        auto pro_rec = std::make_unique<RmRecord>(len_);
+        for (size_t i = 0; i < cols_.size(); i++)
+        {
+            size_t idx = sel_idxs_[i];
+            auto &col = cols_[i];
+            auto &prev_col = prev_->cols()[idx];
+
+            memcpy(pro_rec->data + col.offset,
+                   cur_record_->data + prev_col.offset,
+                   col.len);
         }
-        // 返回拷贝，保留缓存以便 NLJ 等多次访问同一行时不出错
-        // （NLJ 每次调用 Next() 后立即使用数据，不需要持久保留，但 move 语义会清空缓存）
-        return std::make_unique<RmRecord>(*current_proj_rec_);
-    }
-    
-    bool is_end() const override {
-        return prev_->is_end();
-    }
-    
-    size_t tupleLen() const override {
-        return len_;
-    }
-    
-    const std::vector<ColMeta> &cols() const override {
-        return cols_;
+
+        return pro_rec;
     }
 
-    Rid &rid() override { return _abstract_rid; }
+    Rid &rid() override { return prev_->rid(); }
 
-   private:
-    std::unique_ptr<RmRecord> make_proj_record(const RmRecord* prev_rec) {
-        auto &prev_cols = prev_->cols();
-        auto proj_rec = std::make_unique<RmRecord>(len_);
-        for (size_t i = 0; i < sel_idxs_.size(); i++) {
-            size_t prev_idx = sel_idxs_[i];
-            auto &prev_col = prev_cols[prev_idx];
-            auto &proj_col = cols_[i];
-            memcpy(proj_rec->data + proj_col.offset, prev_rec->data + prev_col.offset, proj_col.len);
-        }
-        return proj_rec;
-    }
+    bool is_end() const override { return end_; }
+
+    size_t tupleLen() const override { return len_; }
+
+    std::string getType() override { return "ProjectionExecutor"; }
+
+    const std::vector<ColMeta> &cols() const override { return cols_; }
 };

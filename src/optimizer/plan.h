@@ -12,6 +12,7 @@ See the Mulan PSL v2 for more details. */
 
 #include <cassert>
 #include <cstring>
+#include <map>
 #include <memory>
 #include <string>
 #include <vector>
@@ -23,13 +24,14 @@ typedef enum PlanTag{
     T_Invalid = 1,
     T_Help,
     T_ShowTable,
-    T_DescTable,
     T_ShowIndex,
+    T_DescTable,
     T_CreateTable,
     T_DropTable,
     T_CreateIndex,
     T_DropIndex,
     T_SetKnob,
+    T_Load,
     T_Insert,
     T_Update,
     T_Delete,
@@ -38,19 +40,18 @@ typedef enum PlanTag{
     T_Transaction_commit,
     T_Transaction_abort,
     T_Transaction_rollback,
+    T_StaticCheckpoint,
+    T_SetSnapshotIsolation,
+    T_SetSerializable,
     T_SeqScan,
     T_IndexScan,
     T_NestLoop,
     T_SortMerge,    // sort merge join
     T_Sort,
     T_Projection,
-    T_Filter,
-    T_Aggregate,    // 新增：聚合
-    T_Union,        // 新增：Union集合算子
-    T_SetIsolationLevel,  // 新增：设置隔离级别
-    T_StaticCheckpoint,   // 新增：静态检查点
-    T_Load,               // 新增：LOAD 数据装载
-    T_Explain
+    T_ExplainAnalyze,
+    T_AdvancedSelect,
+    T_Union
 } PlanTag;
 
 // 查询执行计划
@@ -58,7 +59,6 @@ class Plan
 {
 public:
     PlanTag tag;
-    mutable size_t rows_ = 0;  // Runtime row count for EXPLAIN ANALYZE
     virtual ~Plan() = default;
 };
 
@@ -98,7 +98,6 @@ class JoinPlan : public Plan
             right_ = std::move(right);
             conds_ = std::move(conds);
             type = INNER_JOIN;
-            use_index_join_ = false;
         }
         ~JoinPlan(){}
         // 左节点
@@ -107,12 +106,13 @@ class JoinPlan : public Plan
         std::shared_ptr<Plan> right_;
         // 连接条件
         std::vector<Condition> conds_;
+        bool use_inlj_ = false;
+        std::string right_tab_name_;
+        std::string right_index_col_;
+        TabCol left_key_col_;
+        std::vector<Condition> right_conds_;
         // future TODO: 后续可以支持的连接类型
         JoinType type;
-        // INLJ 相关
-        bool use_index_join_;                      // 是否使用索引连接
-        std::string right_tab_name_;               // 右表表名（INLJ用）
-        std::vector<std::string> index_col_names_; // 索引列名（INLJ用）
 };
 
 class ProjectionPlan : public Plan
@@ -123,26 +123,112 @@ class ProjectionPlan : public Plan
             Plan::tag = tag;
             subplan_ = std::move(subplan);
             sel_cols_ = std::move(sel_cols);
-            show_star_ = false;
         }
         ~ProjectionPlan(){}
         std::shared_ptr<Plan> subplan_;
         std::vector<TabCol> sel_cols_;
-        bool show_star_;  // EXPLAIN 时是否显示为 [*]
+        
 };
 
-class FilterPlan : public Plan
+class ExplainAnalyzePlan : public Plan
 {
     public:
-        FilterPlan(std::shared_ptr<Plan> subplan, std::vector<Condition> conds)
+        ExplainAnalyzePlan(std::vector<std::string> tables,
+                           std::vector<TabCol> sel_cols,
+                           std::vector<Condition> conds,
+                           std::map<std::string, std::string> table_to_alias,
+                           bool select_all)
         {
-            Plan::tag = T_Filter;
-            subplan_ = std::move(subplan);
+            Plan::tag = T_ExplainAnalyze;
+            tables_ = std::move(tables);
+            sel_cols_ = std::move(sel_cols);
             conds_ = std::move(conds);
+            table_to_alias_ = std::move(table_to_alias);
+            select_all_ = select_all;
         }
-        ~FilterPlan(){}
-        std::shared_ptr<Plan> subplan_;
+        ~ExplainAnalyzePlan(){}
+        std::vector<std::string> tables_;
+        std::vector<TabCol> sel_cols_;
         std::vector<Condition> conds_;
+        std::map<std::string, std::string> table_to_alias_;
+        bool select_all_;
+};
+
+class AdvancedSelectPlan : public Plan
+{
+    public:
+        AdvancedSelectPlan(std::shared_ptr<Plan> subplan,
+                           std::vector<SelectField> select_fields,
+                           std::vector<TabCol> group_cols,
+                           std::vector<HavingCond> having_conds,
+                           std::vector<OrderByField> order_by_fields,
+                           bool has_aggregate,
+                           bool select_all,
+                           bool has_limit,
+                           int limit)
+        {
+            Plan::tag = T_AdvancedSelect;
+            subplan_ = std::move(subplan);
+            select_fields_ = std::move(select_fields);
+            group_cols_ = std::move(group_cols);
+            having_conds_ = std::move(having_conds);
+            order_by_fields_ = std::move(order_by_fields);
+            has_aggregate_ = has_aggregate;
+            select_all_ = select_all;
+            has_limit_ = has_limit;
+            limit_ = limit;
+        }
+        ~AdvancedSelectPlan(){}
+        std::shared_ptr<Plan> subplan_;
+        std::vector<SelectField> select_fields_;
+        std::vector<TabCol> group_cols_;
+        std::vector<HavingCond> having_conds_;
+        std::vector<OrderByField> order_by_fields_;
+        bool has_aggregate_;
+        bool select_all_;
+        bool has_limit_;
+        int limit_;
+};
+
+class UnionPlan : public Plan
+{
+    public:
+        UnionPlan(std::vector<std::shared_ptr<Plan>> branch_plans,
+                  std::vector<ColMeta> input_cols,
+                  std::vector<ColMeta> output_cols,
+                  std::vector<OrderByField> order_by_fields,
+                  std::vector<size_t> project_idxs,
+                  std::string union_alias)
+        {
+            Plan::tag = T_Union;
+            branch_plans_ = std::move(branch_plans);
+            input_cols_ = std::move(input_cols);
+            output_cols_ = std::move(output_cols);
+            order_by_fields_ = std::move(order_by_fields);
+            project_idxs_ = std::move(project_idxs);
+            union_alias_ = std::move(union_alias);
+        }
+        ~UnionPlan(){}
+        std::vector<std::shared_ptr<Plan>> branch_plans_;
+        std::vector<ColMeta> input_cols_;
+        std::vector<ColMeta> output_cols_;
+        std::vector<OrderByField> order_by_fields_;
+        std::vector<size_t> project_idxs_;
+        std::string union_alias_;
+};
+
+class LoadPlan : public Plan
+{
+    public:
+        LoadPlan(std::string file_name, std::string tab_name)
+        {
+            Plan::tag = T_Load;
+            file_name_ = std::move(file_name);
+            tab_name_ = std::move(tab_name);
+        }
+        ~LoadPlan(){}
+        std::string file_name_;
+        std::string tab_name_;
 };
 
 class SortPlan : public Plan
@@ -160,67 +246,6 @@ class SortPlan : public Plan
         TabCol sel_col_;
         bool is_desc_;
         
-};
-
-// 多列排序计划
-class MultiSortPlan : public Plan
-{
-    public:
-        MultiSortPlan(std::shared_ptr<Plan> subplan, 
-                     std::vector<TabCol> sort_cols, 
-                     std::vector<bool> is_descs)
-        {
-            Plan::tag = T_Sort;
-            subplan_ = std::move(subplan);
-            sort_cols_ = std::move(sort_cols);
-            is_descs_ = std::move(is_descs);
-        }
-        ~MultiSortPlan(){}
-        std::shared_ptr<Plan> subplan_;
-        std::vector<TabCol> sort_cols_;
-        std::vector<bool> is_descs_;
-};
-
-class AggregatePlan : public Plan
-{
-    public:
-        AggregatePlan(PlanTag tag, std::shared_ptr<Plan> subplan,
-                     std::vector<TabCol> sel_cols,
-                     std::vector<AggType> agg_types,
-                     std::vector<TabCol> group_bys,
-                     std::vector<Condition> havings,
-                     std::vector<std::string> col_aliases = {})
-        {
-            Plan::tag = tag;
-            subplan_ = std::move(subplan);
-            sel_cols_ = std::move(sel_cols);
-            agg_types_ = std::move(agg_types);
-            group_bys_ = std::move(group_bys);
-            havings_ = std::move(havings);
-            col_aliases_ = std::move(col_aliases);
-        }
-        ~AggregatePlan(){}
-        std::shared_ptr<Plan> subplan_;
-        std::vector<TabCol> sel_cols_;
-        std::vector<AggType> agg_types_;
-        std::vector<TabCol> group_bys_;
-        std::vector<Condition> havings_;
-        std::vector<std::string> col_aliases_;
-};
-
-// LIMIT 计划节点
-class LimitPlan : public Plan
-{
-    public:
-        LimitPlan(std::shared_ptr<Plan> subplan, int limit)
-        {
-            Plan::tag = T_Sort;  // 复用已有 tag
-            subplan_ = std::move(subplan);
-            limit_ = limit;
-        }
-        ~LimitPlan(){}
-        std::shared_ptr<Plan> subplan_;
-        int limit_;
 };
 
 // dml语句，包括insert; delete; update; select语句　
@@ -287,66 +312,6 @@ class SetKnobPlan : public Plan
         }
     ast::SetKnobType set_knob_type_;
     bool bool_value_;
-};
-
-// 设置隔离级别的计划
-class SetIsolationLevelPlan : public Plan
-{
-    public:
-        SetIsolationLevelPlan(ast::SvIsolationLevel level) {
-            Plan::tag = T_SetIsolationLevel;
-            isolation_level_ = level;
-        }
-    ast::SvIsolationLevel isolation_level_;
-};
-
-// LOAD 数据装载计划
-class LoadPlan : public Plan
-{
-    public:
-        LoadPlan(std::string file_name, std::string tab_name) {
-            Plan::tag = T_Load;
-            file_name_ = std::move(file_name);
-            tab_name_ = std::move(tab_name);
-        }
-    std::string file_name_;
-    std::string tab_name_;
-};
-
-class ExplainPlan : public Plan
-{
-    public:
-        ExplainPlan(bool analyze, std::shared_ptr<Plan> subplan, 
-                    std::map<std::string, std::string> table_to_alias = {})
-        {
-            Plan::tag = T_Explain;
-            analyze_ = analyze;
-            subplan_ = std::move(subplan);
-            table_to_alias_ = std::move(table_to_alias);
-        }
-        ~ExplainPlan(){}
-        bool analyze_;
-        std::shared_ptr<Plan> subplan_;
-        std::map<std::string, std::string> table_to_alias_;  // 真实表名 -> 别名
-};
-
-// Union plan: 合并多个子计划的结果并去重
-class UnionPlan : public Plan
-{
-    public:
-        UnionPlan(std::vector<std::shared_ptr<Plan>> subplans,
-                  std::vector<ColMeta> output_cols,
-                  size_t output_len)
-        {
-            Plan::tag = T_Union;
-            subplans_ = std::move(subplans);
-            output_cols_ = std::move(output_cols);
-            output_len_ = output_len;
-        }
-        ~UnionPlan(){}
-        std::vector<std::shared_ptr<Plan>> subplans_;  // 各分支的执行计划
-        std::vector<ColMeta> output_cols_;              // 输出列元信息（统一后的类型）
-        size_t output_len_;                            // 输出记录长度
 };
 
 class plannerInfo{

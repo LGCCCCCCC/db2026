@@ -9,24 +9,29 @@ MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 See the Mulan PSL v2 for more details. */
 
 #include "buffer_pool_manager.h"
+#include "recovery/log_manager.h"
 
 /**
  * @description: 从free_list或replacer中得到可淘汰帧页的 *frame_id
  * @return {bool} true: 可替换帧查找成功 , false: 可替换帧查找失败
  * @param {frame_id_t*} frame_id 帧页id指针,返回成功找到的可替换帧id
  */
-bool BufferPoolManager::find_victim_page(Shard& shard, frame_id_t* frame_id) {
+bool BufferPoolManager::find_victim_page(frame_id_t* frame_id) {
     // Todo:
-    // 1 使用分片的free_list_判断缓冲池是否已满需要淘汰页面
+    // 1 使用BufferPoolManager::free_list_判断缓冲池是否已满需要淘汰页面
     // 1.1 未满获得frame
     // 1.2 已满使用lru_replacer中的方法选择淘汰页面
-    // 注意：调用方须持有 shard.latch_。
-    if (!shard.free_list_.empty()) {
-        *frame_id = shard.free_list_.front();
-        shard.free_list_.pop_front();
+    if(!free_list_.empty())
+    {
+        *frame_id= free_list_.front();
+        free_list_.pop_front();
         return true;
     }
-    return shard.replacer_->victim(frame_id);
+    // 1.2 已满使用lru_replacer中的方法选择淘汰页面
+    else if(replacer_->victim(frame_id))
+        return true;
+
+    return false;
 }
 
 /**
@@ -35,29 +40,25 @@ bool BufferPoolManager::find_victim_page(Shard& shard, frame_id_t* frame_id) {
  * @param {PageId} new_page_id 新的page_id
  * @param {frame_id_t} new_frame_id 新的帧frame_id
  */
-void BufferPoolManager::update_page(Shard& shard, Page *page, PageId new_page_id, frame_id_t new_frame_id) {
+void BufferPoolManager::update_page(Page *page,PageId new_page_id,frame_id_t new_frame_id) {
     // Todo:
     // 1 如果是脏页，写回磁盘，并且把dirty置为false
     // 2 更新page table
     // 3 重置page的data，更新page id
-    // 注意：调用方须持有 shard.latch_。旧页与新页均路由到同一分片
-    // （帧固定归属该分片），因此这里只操作 shard.page_table_ 即可。
-    PageId old_page_id = page->get_page_id();
-    // 如果是脏页，写回磁盘
-    if (page->is_dirty()) {
-        disk_manager_->write_page(old_page_id.fd, old_page_id.page_no, page->get_data(), PAGE_SIZE);
-        page->is_dirty_ = false;
+    if(page->is_dirty())
+    {
+        // 写回脏页前先刷日志，保证WAL协议：日志必须先于数据页落盘
+        if (log_mgr_ != nullptr) {
+            log_mgr_->flush_log_to_disk();
+        }
+        disk_manager_->write_page(page->get_page_id().fd,page->get_page_id().page_no,page->get_data(),PAGE_SIZE);
+        page->is_dirty_=false;
     }
-    // 更新page table
-    if (old_page_id.page_no != INVALID_PAGE_ID) {
-        shard.page_table_.erase(old_page_id);
-    }
-    if (new_page_id.page_no != INVALID_PAGE_ID) {
-        shard.page_table_[new_page_id] = new_frame_id;
-    }
-    // 重置page的data，更新page id
-    page->id_ = new_page_id;
+    page_table_.erase(page->get_page_id());
+    page_table_[new_page_id]=new_frame_id;
     page->reset_memory();
+    page->id_=new_page_id;
+
 }
 
 /**
@@ -68,48 +69,83 @@ void BufferPoolManager::update_page(Shard& shard, Page *page, PageId new_page_id
  * @param {PageId} page_id 需要获取的页的PageId
  */
 Page* BufferPoolManager::fetch_page(PageId page_id) {
-    //Todo:
-    // 1.     从page_table_中搜寻目标页
-    // 1.1    若目标页有被page_table_记录，则将其所在frame固定(pin)，并返回目标页。
+    std::scoped_lock lock(latch_);
+    Page *targetPage = nullptr;
+    // Todo:
+    //  1.     从page_table_中搜寻目标页
+    //  1.1    若目标页有被page_table_记录，则将其所在frame固定(pin)，并返回目标页。
+    if(page_table_.count(page_id)>0)
+    {
+        frame_id_t fid=page_table_[page_id];
+        replacer_->pin(fid);
+
+        // 返回目标页
+        targetPage=&(pages_[fid]);
+        targetPage->pin_count_++;
+        //std::cout << "pageid.fd" << page_id.fd << "page_id.page_no" << page_id.page_no << "pincount加一,当前pincount为" << targetPage->pin_count_ << std::endl;
+        return targetPage;
+    }
     // 1.2    否则，尝试调用find_victim_page获得一个可用的frame，若失败则返回nullptr
-    // 2.     若获得的可用frame存储的为dirty page，则须调用updata_page将page写回到磁盘
-    // 3.     调用disk_manager_的read_page读取目标页到frame
-    // 4.     固定目标页，更新pin_count_
-    // 5.     返回目标页
-    Shard& shard = shards_[shard_index(page_id)];
-    std::scoped_lock lock{shard.latch_};
-    
-    // 1. 从page_table_中搜寻目标页
-    auto it = shard.page_table_.find(page_id);
-    if (it != shard.page_table_.end()) {
-        // 1.1 目标页在缓冲池中
-        frame_id_t frame_id = it->second;
-        Page* page = &pages_[frame_id];
-        page->pin_count_++;
-        shard.replacer_->pin(frame_id);
-        return page;
+    else
+    {
+        // 为了防止并发冲突，将find_victim_page展开
+        frame_id_t fid(INVALID_FRAME_ID);
+        bool found=false;
+        // 1 使用BufferPoolManager::free_list_判断缓冲池是否已满需要淘汰页面
+        // 1.1 未满获得frame
+        bool is_empty=free_list_.empty();
+        if(is_empty==false)
+        {
+            fid=free_list_.front();
+            free_list_.pop_front();
+            Page *p=&pages_[fid];
+            found=true;
+        }
+        else
+            found=replacer_->victim(&fid);  // 1.2 已满使用lru_replacer中的方法选择淘汰页面
+        if(found==false)
+            return nullptr;
+        targetPage=&(pages_[fid]);
+
+        // 2.调用updata_page修改页面信息，并在旧页面脏的情况下将其写回磁盘
+        // 原本此处调用update_page()函数，但调用需要临时解锁操作，会带来并发冲突问题，因此将update_page()剥离出来
+        // 2.1 如果是脏页，写回磁盘，并且把dirty置为false
+        if(targetPage->is_dirty())
+        {
+            // 原本此处调用flush_page()函数，但调用需要临时解锁操作，会带来并发冲突问题
+            // 为了解决此问题，将flush_page()函数展开
+            PageId old_page_id=targetPage->get_page_id();
+            if(page_table_.count(old_page_id)>0)
+            {
+                frame_id_t fid=page_table_[old_page_id];
+                // 淘汰脏页前先刷日志，保证WAL协议：防止未提交事务数据落盘而日志未落盘
+                if (log_mgr_ != nullptr) {
+                    log_mgr_->flush_log_to_disk();
+                }
+                disk_manager_->write_page(old_page_id.fd,old_page_id.page_no,targetPage->data_,PAGE_SIZE);
+            }
+            targetPage->is_dirty_=false;
+        }
+        // 2.2 更新page table
+        page_table_.erase(targetPage->get_page_id());
+        //std::cout << "page id.fd: " << targetPage->get_page_id().fd << "page id.page_no " << targetPage->get_page_id().page_no << "被从缓冲区移除" << std::endl;
+        page_table_.insert(std::make_pair(page_id, fid));
+        //std::cout << "page id.fd: " << page_id.fd << "page id.page_no " << page_id.page_no << "被加入缓冲区" << "对应帧号为:" << fid << std::endl;
+        // 2.3 重置page的data，更新page id
+        targetPage->reset_memory();
+        targetPage->id_=page_id;
+
+        // 3.调用disk_manager_的read_page读取目标页到frame
+        disk_manager_->read_page(page_id.fd,page_id.page_no,targetPage->data_,PAGE_SIZE);
+        // 4.固定目标页，更新pin_count_
+        replacer_->pin(fid);
+        targetPage->pin_count_++;
+        //std::cout << "pageid.fd" << page_id.fd << "page_id.page_no" << page_id.page_no << "pincount加一,当前pincount为" << targetPage->pin_count_ << std::endl;
+        // 5.返回目标页
+        return targetPage;
     }
-    
-    // 1.2 目标页不在缓冲池中，需要从磁盘读取
-    frame_id_t frame_id;
-    if (!find_victim_page(shard, &frame_id)) {
-        return nullptr;
-    }
-    
-    // 2. 若获得的frame存储的为dirty page，写回磁盘
-    Page* page = &pages_[frame_id];
-    update_page(shard, page, page_id, frame_id);
-    
-    // 3. 从磁盘读取目标页到frame
-    disk_manager_->read_page(page_id.fd, page_id.page_no, page->get_data(), PAGE_SIZE);
-    
-    // 4. 固定目标页，更新pin_count_
-    page->pin_count_ = 1;
-    page->id_ = page_id;
-    shard.replacer_->pin(frame_id);
-    
-    // 5. 返回目标页
-    return page;
+    return nullptr;
+
 }
 
 /**
@@ -128,39 +164,23 @@ bool BufferPoolManager::unpin_page(PageId page_id, bool is_dirty) {
     // 2.2 若pin_count_大于0，则pin_count_自减一
     // 2.2.1 若自减后等于0，则调用replacer_的Unpin
     // 3 根据参数is_dirty，更改P的is_dirty_
-    Shard& shard = shards_[shard_index(page_id)];
-    std::scoped_lock lock{shard.latch_};
-    
-    // 1. 尝试在page_table_中搜寻page_id对应的页P
-    auto it = shard.page_table_.find(page_id);
-    if (it == shard.page_table_.end()) {
-        // 1.1 P在页表中不存在
+    std::scoped_lock lock(latch_);
+    if(page_table_.find(page_id)==page_table_.end())
         return false;
-    }
-    
+
     // 1.2 P在页表中存在，获取其pin_count_
-    frame_id_t frame_id = it->second;
-    Page* page = &pages_[frame_id];
-    
-    // 2.1 若pin_count_已经等于0，则返回false
-    if (page->pin_count_ <= 0) {
+    frame_id_t fid=page_table_[page_id];
+    Page *targetPage=&(pages_[fid]);
+    if(targetPage->pin_count_<=0)
         return false;
-    }
-    
-    // 2.2 若pin_count_大于0，则pin_count_自减一
-    page->pin_count_--;
-    
-    // 2.2.1 若自减后等于0，则调用replacer_的Unpin
-    if (page->pin_count_ == 0) {
-        shard.replacer_->unpin(frame_id);
-    }
-    
-    // 3 根据参数is_dirty，更改P的is_dirty_
-    if (is_dirty) {
-        page->is_dirty_ = true;
-    }
-    
+    if(!--targetPage->pin_count_)
+        replacer_->unpin(fid);
+    //std::cout << "pageid.fd" << page_id.fd << "page_id.page_no" << page_id.page_no << "pincount减一,当前pincount为" << targetPage->pin_count_ << std::endl;
+    if(is_dirty)
+        targetPage->is_dirty_=true;
+
     return true;
+
 }
 
 /**
@@ -175,24 +195,18 @@ bool BufferPoolManager::flush_page(PageId page_id) {
     // 1.1 目标页P没有被page_table_记录 ，返回false
     // 2. 无论P是否为脏都将其写回磁盘。
     // 3. 更新P的is_dirty_
-    Shard& shard = shards_[shard_index(page_id)];
-    std::scoped_lock lock{shard.latch_};
-    
-    // 1. 查找页表,尝试获取目标页P
-    auto it = shard.page_table_.find(page_id);
-    if (it == shard.page_table_.end()) {
-        // 1.1 目标页P没有被page_table_记录
+    std::scoped_lock lock(latch_);
+    if(page_id.page_no==INVALID_PAGE_ID)
         return false;
-    }
-    
-    // 2. 无论P是否为脏都将其写回磁盘
-    frame_id_t frame_id = it->second;
-    Page* page = &pages_[frame_id];
-    disk_manager_->write_page(page_id.fd, page_id.page_no, page->get_data(), PAGE_SIZE);
-    
-    // 3. 更新P的is_dirty_
-    page->is_dirty_ = false;
-    
+    auto s=page_table_.find(page_id);
+    if(s==page_table_.end())
+        return false;
+
+    frame_id_t fd=s->second;
+    Page *page=&(pages_[fd]);
+    disk_manager_->write_page(page_id.fd,page_id.page_no,page->get_data(),PAGE_SIZE);
+
+    page->is_dirty_=false;
     return true;
 }
 
@@ -202,35 +216,54 @@ bool BufferPoolManager::flush_page(PageId page_id) {
  * @param {PageId*} page_id 当成功创建一个新的page时存储其page_id
  */
 Page* BufferPoolManager::new_page(PageId* page_id) {
-    // 1.   在fd对应的文件分配一个新的page_id（allocate_page 内部原子自增，可在锁外调用）
-    // 2.   根据最终 page_id 计算所属分片，锁定该分片后获得一个可用的frame
-    // 3.   将frame的数据写回磁盘
-    // 4.   固定frame，更新pin_count_
-    // 5.   返回获得的page
-
-    // 1. 先分配新的 page_no。这样才能确定页面归属哪个分片；分配与取帧解耦是安全的，
-    //    因为 allocate_page 使用原子自增，且新页号唯一、不会与其它分片冲突。
-    page_id->page_no = disk_manager_->allocate_page(page_id->fd);
-
-    // 2. 根据最终 PageId 路由到固定分片，之后该页的 fetch/unpin/delete 都会命中同一分片。
-    Shard& shard = shards_[shard_index(*page_id)];
-    std::scoped_lock lock{shard.latch_};
-
-    frame_id_t frame_id;
-    if (!find_victim_page(shard, &frame_id)) {
-        return nullptr;
+    std::scoped_lock lock(latch_);
+    frame_id_t frame_id_val = INVALID_FRAME_ID;
+    frame_id_t *frame_id = &frame_id_val;
+    bool found=false;
+    // 为了防止并发冲突，将find_victim_page展开
+    //  1.1 使用BufferPoolManager::free_list_判断缓冲池是否已满需要淘汰页面
+    //  1.2 未满获得frame
+    bool is_empty=free_list_.empty();
+    if(is_empty==false)
+    {
+        *frame_id=free_list_.front();
+        free_list_.pop_front();
+        found=true;
     }
-    
-    // 3. 将frame的数据写回磁盘（通过update_page）
-    Page* page = &pages_[frame_id];
-    update_page(shard, page, *page_id, frame_id);
-    
-    // 4. 固定frame，更新pin_count_
-    page->pin_count_ = 1;
-    page->id_ = *page_id;
-    shard.replacer_->pin(frame_id);
-    
-    // 5. 返回获得的page
+    else
+        found=replacer_->victim(frame_id);
+    if(found==false)
+        return nullptr;
+    // 2.在fd对应的文件分配一个新的page_id
+    page_id->page_no=disk_manager_->allocate_page(page_id->fd);
+    // 3.将frame的数据写回磁盘
+    Page *page=&(pages_[*frame_id]);
+    if(page->is_dirty()==true)
+    {
+        // 原本此处调用update_page()函数，但调用需要临时解锁操作，会带来并发冲突问题
+        // 为了解决此问题，将update_page()函数剥离出来
+        // 淘汰脏页前先刷日志，保证WAL协议：防止未提交事务数据落盘而日志未落盘
+        if (log_mgr_ != nullptr) {
+            log_mgr_->flush_log_to_disk();
+        }
+        disk_manager_->write_page(page->get_page_id().fd,page->get_page_id().page_no,page->data_,PAGE_SIZE);
+        page->is_dirty_=false;
+    }
+    // 4.   更新page_table_
+    page_table_.erase(page->id_);
+    //std::cout << "page id.fd: " << page->get_page_id().fd << "page id.page_no " << page->get_page_id().page_no << "被从缓冲区移除" << std::endl;
+    page_table_.insert(std::make_pair(*page_id, *frame_id));
+    //std::cout << "page id.fd: " << page_id->fd << "page id.page_no " << page_id->page_no << "被加入缓冲区" << "对应帧号为:" << *frame_id << std::endl;
+    // 5.   固定frame，更新pin_count_
+    replacer_->pin(*frame_id);
+    page->pin_count_++;
+    //std::cout << "page id.fd: " << page->get_page_id().fd << "page id.page_no " << page->get_page_id().page_no << "pincount加一,当前pincount为" << page->pin_count_ << std::endl;
+    // 6.   更新page_id
+    page->id_.fd=page_id->fd;
+    page->id_.page_no=page_id->page_no;
+    // 7.    修改其元数据
+    page->reset_memory();
+    // 8.   返回获得的page
     return page;
 }
 
@@ -240,36 +273,33 @@ Page* BufferPoolManager::new_page(PageId* page_id) {
  * @param {PageId} page_id 目标页
  */
 bool BufferPoolManager::delete_page(PageId page_id) {
-    // 1.   在page_table_中查找目标页，若不存在返回true
-    // 2.   若目标页的pin_count不为0，则返回false
-    // 3.   将目标页数据写回磁盘，从页表中删除目标页，重置其元数据，将其加入free_list_，返回true
-    Shard& shard = shards_[shard_index(page_id)];
-    std::scoped_lock lock{shard.latch_};
-    
-    // 1. 在page_table_中查找目标页
-    auto it = shard.page_table_.find(page_id);
-    if (it == shard.page_table_.end()) {
+    std::scoped_lock lock(latch_);
+    //std::cout << "begin delete page:Page_id.fd:" << page_id.fd << "page_id.pageno" << page_id.page_no << std::endl;
+    if(!page_table_.count(page_id))
         return true;
-    }
-    
-    // 2. 若目标页的pin_count不为0，则返回false
-    frame_id_t frame_id = it->second;
-    Page* page = &pages_[frame_id];
-    if (page->pin_count_ != 0) {
+
+    // 2.若目标页的pin_count不为0，则返回false
+    frame_id_t fid=page_table_[page_id];
+    Page *page=&(pages_[fid]);
+    if(page->pin_count_>0)
+    {
+        //std::cout << "pin_count_:" << page->pin_count_ << std::endl;
+        //std::cout << "未完全解锁" << std::endl;
+        // replacer_->unpin(fid);
         return false;
     }
-    
-    // 3. 将目标页数据写回磁盘，从页表中删除目标页，重置其元数据，将其加入free_list_
-    if (page->is_dirty()) {
-        disk_manager_->write_page(page_id.fd, page_id.page_no, page->get_data(), PAGE_SIZE);
-    }
-    shard.page_table_.erase(page_id);
-    page->id_ = PageId{.fd = -1, .page_no = INVALID_PAGE_ID};
-    page->is_dirty_ = false;
+    // 3.   将目标页数据写回磁盘，从页表中删除目标页，重置其元数据，将其加入free_list_，返回true
+    //std::cout << "开始删除缓冲池页面" << std::endl;
+    disk_manager_->write_page(page_id.fd,page_id.page_no,page->data_,PAGE_SIZE);
+    page->is_dirty_=false;
+    page_table_.erase(page_id);
+    //std::cout << "page id.fd: " << page->get_page_id().fd << "page id.page_no " << page->get_page_id().page_no << "被从缓冲区移除" << std::endl;
     page->reset_memory();
-    shard.free_list_.push_back(frame_id);
-    
+    page->pin_count_=0;
+    free_list_.emplace_back(fid);
+
     return true;
+
 }
 
 /**
@@ -277,22 +307,14 @@ bool BufferPoolManager::delete_page(PageId page_id) {
  * @param {int} fd 文件句柄
  */
 void BufferPoolManager::flush_all_pages(int fd) {
-    // 帧号 i 归属分片 (i % NUM_SHARDS)。逐个分片加锁，仅扫描该分片持有的帧，
-    // 从而避免持有单一全局锁；一次只持有一把分片锁，不存在跨分片死锁。
-    for (size_t s = 0; s < NUM_SHARDS; ++s) {
-        Shard& shard = shards_[s];
-        std::scoped_lock lock{shard.latch_};
-        for (size_t i = s; i < pool_size_; i += NUM_SHARDS) {
-            Page* page = &pages_[i];
-            if (page->get_page_id().fd == fd && page->get_page_id().page_no != INVALID_PAGE_ID
-                && page->is_dirty()) {
-                // 只刷脏页：干净页与磁盘内容一致，无需重写。
-                // 静态检查点每次都重写全部页会造成几百 MB 的冗余 I/O（每次 ~十几秒停顿），
-                // 只刷脏页可把单次检查点开销降一个数量级。
-                disk_manager_->write_page(page->get_page_id().fd, page->get_page_id().page_no,
-                                         page->get_data(), PAGE_SIZE);
-                page->is_dirty_ = false;
-            }
+    std::scoped_lock lock(latch_);
+    for(size_t i=0;i<pool_size_;i++)
+    {
+        Page *page=&pages_[i];
+        if(page->get_page_id().fd==fd&&page->get_page_id().page_no!=INVALID_PAGE_ID)
+        {
+            disk_manager_->write_page(page->get_page_id().fd,page->get_page_id().page_no,page->get_data(),PAGE_SIZE);
+            page->is_dirty_=false;
         }
     }
 }

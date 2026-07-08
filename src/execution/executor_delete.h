@@ -14,10 +14,6 @@ See the Mulan PSL v2 for more details. */
 #include "executor_abstract.h"
 #include "index/ix.h"
 #include "system/sm.h"
-#include "transaction/mvcc_manager.h"
-#include "transaction/ssi_manager.h"
-#include "transaction/txn_defs.h"
-#include <iostream>
 
 class DeleteExecutor : public AbstractExecutor {
    private:
@@ -25,6 +21,7 @@ class DeleteExecutor : public AbstractExecutor {
     std::vector<Condition> conds_;  // delete的条件
     RmFileHandle *fh_;              // 表的数据文件句柄
     std::vector<Rid> rids_;         // 需要删除的记录的位置
+    std::vector<TxnRecord> records_;
     std::string tab_name_;          // 表名称
     SmManager *sm_manager_;
 
@@ -40,105 +37,60 @@ class DeleteExecutor : public AbstractExecutor {
         context_ = context;
     }
 
+    DeleteExecutor(SmManager *sm_manager, const std::string &tab_name, std::vector<Condition> conds,
+                   std::vector<Rid> rids, std::vector<TxnRecord> records, Context *context) {
+        sm_manager_ = sm_manager;
+        tab_name_ = tab_name;
+        tab_ = sm_manager_->db_.get_table(tab_name);
+        fh_ = sm_manager_->fhs_.at(tab_name).get();
+        conds_ = conds;
+        rids_ = rids;
+        records_ = std::move(records);
+        context_ = context;
+    }
+
     std::unique_ptr<RmRecord> Next() override {
-        for (auto &rid : rids_) {
-            // 2PL: 对要删除的记录加排他锁（非 MVCC 模式下的并发控制）
-            if (context_ != nullptr && context_->txn_ != nullptr && context_->lock_mgr_ != nullptr &&
-                !is_mvcc_level(context_->txn_->get_isolation_level())) {
-                int tab_fd = fh_->GetFd();
-                context_->lock_mgr_->lock_exclusive_on_record(context_->txn_, rid, tab_fd);
-            }
+        if(rids_.empty())
+            return nullptr;
 
-            // MVCC 可见性检查：先确认该记录对当前事务可见
-            // 对于 MVCC 级别，需要通过版本链获取可见的旧记录（避免读物理文件上已删除的 slot）
+        for (size_t rid_idx = 0; rid_idx < rids_.size(); ++rid_idx)
+        {
+            auto &rid = rids_[rid_idx];
+            TransactionManager::check_write_conflict(context_ == nullptr ? nullptr : context_->txn_, tab_name_, rid);
             std::unique_ptr<RmRecord> rec;
-            if (context_ != nullptr && context_->mvcc_mgr_ != nullptr && context_->txn_ != nullptr &&
-                is_mvcc_level(context_->txn_->get_isolation_level())) {
-                std::unique_ptr<RmRecord> ver_record;
-                int vis = context_->mvcc_mgr_->get_visible_version(
-                    tab_name_, rid,
-                    context_->txn_->get_transaction_id(),
-                    context_->txn_->get_start_ts(),
-                    context_->txn_->get_active_at_begin(),
-                    ver_record);
-                if (vis == 1 && ver_record != nullptr) {
-                    rec = std::move(ver_record);
-                } else if (vis == 0) {
-                    // 无版本链，读物理文件
-                    try { rec = fh_->get_record(rid, context_); } catch (...) { continue; }
-                } else {
-                    // 不可见（已被删除或不在快照内），跳过
-                    continue;
-                }
+            if (rid_idx < records_.size() && records_[rid_idx].record != nullptr) {
+                rec = std::make_unique<RmRecord>(*records_[rid_idx].record);
             } else {
-                // 非 MVCC 模式，直接读物理文件
-                try { rec = fh_->get_record(rid, context_); } catch (...) { continue; }
+                rec = fh_->get_record(rid, context_);
             }
-
-            // MVCC: 写写冲突检测（SI 和 SER 均需要）
-            if (context_ != nullptr && context_->mvcc_mgr_ != nullptr && context_->txn_ != nullptr &&
-                is_mvcc_level(context_->txn_->get_isolation_level())) {
-                bool ok = context_->mvcc_mgr_->mark_delete(
-                    tab_name_, rid,
-                    context_->txn_->get_transaction_id(),
-                    context_->txn_->get_start_ts(),
-                    context_->txn_->get_active_at_begin(),
-                    rec.get());
-                if (!ok) {
-                    throw TransactionAbortException(context_->txn_->get_transaction_id(),
-                                                    AbortReason::WRITE_WRITE_CONFLICT);
-                }
+            TransactionManager::check_serializable_write(context_ == nullptr ? nullptr : context_->txn_,
+                                                         tab_name_, rid, rec.get(), nullptr, tab_.cols);
+            if (context_ != nullptr && context_->txn_ != nullptr && context_->log_mgr_ != nullptr) {
+                DeleteLogRecord log(context_->txn_->get_transaction_id(), context_->txn_->get_prev_lsn(),
+                                    *rec, rid, tab_name_);
+                context_->log_mgr_->add_log_to_buffer(&log);
+                context_->txn_->set_prev_lsn(log.lsn_);
             }
-
-            // SSI: 检查删除是否与其他事务的读产生 rw 反依赖（仅 SER 级别）
-            if (context_ != nullptr && context_->ssi_mgr_ != nullptr && context_->txn_ != nullptr &&
-                is_ssi_level(context_->txn_->get_isolation_level())) {
-                context_->ssi_mgr_->add_write_record(
-                    context_->txn_->get_transaction_id(), tab_name_, rid);
-                // DELETE 检查被删除前的旧记录是否满足其他事务的谓词读
-                const char* rec_data = rec->data;
-                auto& cols = tab_.cols;
-                bool danger = context_->ssi_mgr_->on_write(
-                    context_->txn_->get_transaction_id(), tab_name_, rid,
-                    [rec_data, &cols](const std::vector<Condition>& conds) {
-                        return eval_conds_on_record(rec_data, cols, conds);
-                    });
-                if (danger) {
-                    throw TransactionAbortException(context_->txn_->get_transaction_id(),
-                                                    AbortReason::SSI_DANGEROUS_STRUCTURE);
-                }
-            }
-
-            // 记录写操作到事务（用于回滚，需要保存原始记录）
-            if (context_->txn_ != nullptr) {
-                WriteRecord *wr = new WriteRecord(WType::DELETE_TUPLE, tab_name_, rid, *rec);
-                context_->txn_->append_write_record(wr);
-            }
-            
-            // Delete from index first
             for (auto &index : tab_.indexes) {
-                auto ih = sm_manager_->ihs_.at(sm_manager_->get_ix_manager()->get_index_name(tab_name_, index.cols)).get();
-                char* key = new char[index.col_tot_len];
+                std::vector<char> key(index.col_tot_len);
                 int offset = 0;
-                for (size_t i = 0; i < index.col_num; ++i) {
-                    memcpy(key + offset, rec->data + index.cols[i].offset, index.cols[i].len);
-                    offset += index.cols[i].len;
+                for (auto &col : index.cols) {
+                    memcpy(key.data() + offset, rec->data + col.offset, col.len);
+                    offset += col.len;
                 }
-                ih->delete_entry(key, context_->txn_);
-                delete[] key;
+                auto ih = sm_manager_->ihs_.at(sm_manager_->get_ix_manager()->get_index_name(tab_name_, index.cols)).get();
+                ih->delete_entry(key.data(), context_->txn_);
             }
-            
-            // Delete from record file
+            // 删除记录
             fh_->delete_record(rid, context_);
-            
-            // WAL: 写DELETE日志（commit时统一刷盘）
-            if (context_->log_mgr_ != nullptr && context_->txn_ != nullptr) {
-                DeleteLogRecord log_rec(context_->txn_->get_transaction_id(), *rec, rid, tab_name_);
-                log_rec.prev_lsn_ = context_->txn_->get_prev_lsn();
-                lsn_t lsn = context_->log_mgr_->add_log_to_buffer(&log_rec);
-                context_->txn_->set_prev_lsn(lsn);
+            if (context_ != nullptr && context_->txn_ != nullptr) {
+                context_->txn_->append_write_record(new WriteRecord(WType::DELETE_TUPLE, tab_name_, rid, *rec));
+                if (TransactionManager::should_track_write(context_->txn_, tab_name_)) {
+                    TransactionManager::record_write(context_->txn_, tab_name_, rid, *rec, true, rec.get());
+                }
             }
         }
+
         return nullptr;
     }
 

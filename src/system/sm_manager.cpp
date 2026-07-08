@@ -13,11 +13,107 @@ See the Mulan PSL v2 for more details. */
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <algorithm>
+#include <cerrno>
+#include <cstdlib>
 #include <fstream>
+#include <map>
+#include <set>
+#include <stdexcept>
 
 #include "index/ix.h"
 #include "record/rm.h"
 #include "record_printer.h"
+#include "transaction/transaction_manager.h"
+
+namespace {
+
+void make_index_key(const IndexMeta &index, const RmRecord *rec, char *key) {
+    int offset = 0;
+    for (auto &col : index.cols) {
+        memcpy(key + offset, rec->data + col.offset, col.len);
+        offset += col.len;
+    }
+}
+
+bool output_file_enabled(Context *context) {
+    return context == nullptr || context->output_file_enabled();
+}
+
+void refresh_col_index(TabMeta &tab) {
+    for (auto &col : tab.cols) {
+        col.index = false;
+    }
+    for (auto &index : tab.indexes) {
+        for (auto &index_col : index.cols) {
+            auto col = tab.get_col(index_col.name);
+            col->index = true;
+        }
+    }
+}
+
+void parse_csv_line(const std::string &line, std::vector<std::string> &fields) {
+    fields.clear();
+    size_t start = 0;
+    for (size_t i = 0; i <= line.size(); ++i) {
+        if (i == line.size() || line[i] == ',') {
+            size_t len = i - start;
+            if (len > 0 && line[start + len - 1] == '\r') {
+                len--;
+            }
+            fields.emplace_back(line.data() + start, len);
+            start = i + 1;
+        }
+    }
+}
+
+struct LoadIndexEntry {
+    const IndexMeta *index;
+    IxIndexHandle *ih;
+    std::vector<char> key;
+};
+
+bool is_csv_header(const std::vector<std::string> &fields, const TabMeta &tab) {
+    if (fields.size() != tab.cols.size()) {
+        return false;
+    }
+    for (size_t i = 0; i < fields.size(); ++i) {
+        if (fields[i] != tab.cols[i].name) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void write_csv_field(const std::string &field, const ColMeta &col, RmRecord &rec) {
+    char *dest = rec.data + col.offset;
+    if (col.type == TYPE_INT) {
+        char *end = nullptr;
+        errno = 0;
+        long value = std::strtol(field.c_str(), &end, 10);
+        if (end == field.c_str() || *end != '\0' || errno != 0) {
+            throw IncompatibleTypeError(coltype2str(col.type), "STRING");
+        }
+        int int_value = static_cast<int>(value);
+        memcpy(dest, &int_value, sizeof(int));
+    } else if (col.type == TYPE_FLOAT) {
+        char *end = nullptr;
+        errno = 0;
+        float value = std::strtof(field.c_str(), &end);
+        if (end == field.c_str() || *end != '\0' || errno != 0) {
+            throw IncompatibleTypeError(coltype2str(col.type), "STRING");
+        }
+        memcpy(dest, &value, sizeof(float));
+    } else {
+        if ((int)field.size() > col.len) {
+            throw StringOverflowError();
+        }
+        memset(dest, 0, col.len);
+        memcpy(dest, field.data(), field.size());
+    }
+}
+
+}
 
 /**
  * @description: 判断是否为一个文件夹
@@ -85,37 +181,32 @@ void SmManager::drop_db(const std::string& db_name) {
  * @param {string&} db_name 数据库名称，与文件夹同名
  */
 void SmManager::open_db(const std::string& db_name) {
-    if (!is_dir(db_name)) {
+    if(!is_dir(db_name))
         throw DatabaseNotFoundError(db_name);
-    }
-    
-    // 进入数据库文件夹
-    if (chdir(db_name.c_str()) < 0) {
+
+    // 进入数据库目录
+    if(chdir(db_name.c_str())<0)
         throw UnixError();
-    }
-    
-    // 读取数据库元数据文件
+
+    // 读取元数据
     std::ifstream ifs(DB_META_NAME);
-    if (!ifs.is_open()) {
-        throw UnixError();
-    }
-    ifs >> db_;  // 使用重载的>>操作符读取数据库元数据
-    
-    // 打开数据库中所有表的数据文件
-    for (auto &entry : db_.tabs_) {
-        auto &tab = entry.second;
-        fhs_.emplace(tab.name, rm_manager_->open_file(tab.name));
-        
-        // 打开表上的所有索引文件
-        for (auto &index : tab.indexes) {
-            auto index_name = ix_manager_->get_index_name(tab.name, index.cols);
-            ihs_.emplace(index_name, ix_manager_->open_index(tab.name, index.cols));
+    if(!ifs.is_open())
+        throw FileNotFoundError(DB_META_NAME);
+
+    ifs>>db_;
+    ifs.close();
+
+    // 打开表文件并装载数据
+    fhs_.clear();
+    ihs_.clear();
+    for(auto &tab:db_.tabs_) {
+        refresh_col_index(tab.second);
+        fhs_.emplace(tab.first, rm_manager_->open_file(tab.first));
+        for (auto &index : tab.second.indexes) {
+            auto ix_name = ix_manager_->get_index_name(tab.first, index.cols);
+            ihs_.emplace(ix_name, ix_manager_->open_index(tab.first, index.cols));
         }
     }
-    
-    // 打开日志文件（用于故障恢复）
-    int log_fd = disk_manager_->open_file(LOG_FILE_NAME);
-    disk_manager_->SetLogFd(log_fd);
 }
 
 /**
@@ -127,23 +218,184 @@ void SmManager::flush_meta() {
     ofs << db_;
 }
 
+void SmManager::flush_db() {
+    flush_meta();
+    for (auto &tab : fhs_) {
+        auto file_hdr = tab.second->get_file_hdr();
+        disk_manager_->write_page(tab.second->GetFd(), RM_FILE_HDR_PAGE, (char *)&file_hdr, sizeof(file_hdr));
+        buffer_pool_manager_->flush_all_pages(tab.second->GetFd());
+    }
+    for (auto &index : ihs_) {
+        ix_manager_->flush_index(index.second.get());
+    }
+}
+
+void SmManager::flush_table_pages(const std::string &tab_name, const std::set<int> &page_nos) {
+    auto fh_it = fhs_.find(tab_name);
+    if (fh_it == fhs_.end()) {
+        return;
+    }
+    auto fh = fh_it->second.get();
+    auto file_hdr = fh->get_file_hdr();
+    disk_manager_->write_page(fh->GetFd(), RM_FILE_HDR_PAGE, (char *)&file_hdr, sizeof(file_hdr));
+    for (int page_no : page_nos) {
+        buffer_pool_manager_->flush_page({fh->GetFd(), page_no});
+    }
+}
+
+void SmManager::rebuild_indexes() {
+    for (auto &entry : db_.tabs_) {
+        TabMeta &tab = entry.second;
+        auto indexes = tab.indexes;
+        for (auto &index : indexes) {
+            auto ix_name = ix_manager_->get_index_name(tab.name, index.cols);
+            auto ih = ihs_.find(ix_name);
+            if (ih != ihs_.end()) {
+                ix_manager_->close_index(ih->second.get());
+                ihs_.erase(ih);
+            }
+            if (ix_manager_->exists(tab.name, index.cols)) {
+                ix_manager_->destroy_index(tab.name, index.cols);
+            }
+            ix_manager_->create_index(tab.name, index.cols);
+            std::unique_ptr<IxIndexHandle> new_ih = ix_manager_->open_index(tab.name, index.cols);
+            RmFileHandle *fh = fhs_.at(tab.name).get();
+            for (RmScan scan(fh); !scan.is_end(); scan.next()) {
+                Rid rid = scan.rid();
+                auto rec = fh->get_record(rid, nullptr);
+                std::vector<char> key(index.col_tot_len);
+                make_index_key(index, rec.get(), key.data());
+                new_ih->insert_entry(key.data(), rid, nullptr);
+            }
+            ihs_.emplace(ix_name, std::move(new_ih));
+        }
+        refresh_col_index(tab);
+    }
+}
+
+void SmManager::create_static_checkpoint(LogManager *log_manager, bool save_restart) {
+    if (log_manager != nullptr) {
+        log_manager->flush_log_to_disk();
+    }
+    int checkpoint_offset = disk_manager_->get_file_size(LOG_FILE_NAME);
+    if (checkpoint_offset < 0) {
+        checkpoint_offset = 0;
+    }
+    if (log_manager != nullptr) {
+        CheckpointLogRecord checkpoint_log;
+        log_manager->add_log_to_buffer(&checkpoint_log);
+        log_manager->flush_log_to_disk();
+    }
+    flush_db();
+    std::ofstream ofs(RESTART_FILE_NAME);
+    ofs << (save_restart ? checkpoint_offset : 0);
+}
+
+void SmManager::load_csv(const std::string &file_name, const std::string &tab_name, Context *context) {
+    if (!db_.is_table(tab_name)) {
+        throw TableNotFoundError(tab_name);
+    }
+    std::ifstream ifs(file_name);
+    if (!ifs.is_open()) {
+        throw FileNotFoundError(file_name);
+    }
+
+    TabMeta &tab = db_.get_table(tab_name);
+    RmFileHandle *fh = fhs_.at(tab_name).get();
+    std::vector<LoadIndexEntry> load_indexes;
+    load_indexes.reserve(tab.indexes.size());
+    for (auto &index : tab.indexes) {
+        auto ih = ihs_.at(ix_manager_->get_index_name(tab_name, index.cols)).get();
+        load_indexes.push_back({&index, ih, std::vector<char>(index.col_tot_len)});
+    }
+    std::string line;
+    std::vector<std::string> fields;
+    fields.reserve(tab.cols.size());
+    bool first_line = true;
+    bool changed = false;
+    try {
+        while (std::getline(ifs, line)) {
+            if (line.empty() || line == "\r") {
+                continue;
+            }
+            parse_csv_line(line, fields);
+            if (first_line) {
+                first_line = false;
+                if (is_csv_header(fields, tab)) {
+                    continue;
+                }
+            }
+            if (fields.size() != tab.cols.size()) {
+                throw InvalidValueCountError();
+            }
+
+            RmRecord rec(fh->get_file_hdr().record_size);
+            for (size_t i = 0; i < fields.size(); ++i) {
+                write_csv_field(fields[i], tab.cols[i], rec);
+            }
+
+            Transaction *txn = context == nullptr ? nullptr : context->txn_;
+            TransactionManager::check_insert_conflict(txn, tab_name, rec, tab);
+
+            for (auto &load_index : load_indexes) {
+                make_index_key(*load_index.index, &rec, load_index.key.data());
+                std::vector<Rid> result;
+                if (load_index.ih->get_value(load_index.key.data(), &result, txn)) {
+                    throw IndexEntryExistsError();
+                }
+            }
+
+            Rid temp_rid{-1, -1};
+            TransactionManager::check_serializable_write(txn, tab_name, temp_rid, nullptr, &rec, tab.cols);
+
+            // 注意：WAL日志在insert_record内部完成写入（先于unpin），保证日志先于脏页落盘
+            Rid rid = fh->insert_record(rec.data, context, tab_name);
+
+            for (size_t i = 0; i < load_indexes.size(); ++i) {
+                auto &load_index = load_indexes[i];
+                if (load_index.ih->insert_entry(load_index.key.data(), rid, txn) == IX_NO_PAGE) {
+                    for (size_t j = 0; j < i; ++j) {
+                        load_indexes[j].ih->delete_entry(load_indexes[j].key.data(), txn);
+                    }
+                    fh->delete_record(rid, context);
+                    throw IndexEntryExistsError();
+                }
+            }
+
+            if (txn != nullptr) {
+                txn->append_write_record(new WriteRecord(WType::INSERT_TUPLE, tab_name, rid));
+                if (TransactionManager::should_track_write(txn, tab_name)) {
+                    TransactionManager::record_write(txn, tab_name, rid, rec, false);
+                }
+            }
+            changed = true;
+        }
+    } catch (RMDBError &e) {
+        if (changed) {
+            throw std::runtime_error(e.what());
+        }
+        throw;
+    }
+}
+
 /**
  * @description: 关闭数据库并把数据落盘
  */
 void SmManager::close_db() {
-    // 刷新数据库元数据到磁盘
+
+    // 刷新元数据到磁盘
     flush_meta();
-    
-    // 关闭所有索引文件
+    for(auto &index : ihs_)
+        ix_manager_->close_index(index.second.get());
     ihs_.clear();
-    
-    // 关闭所有表的数据文件
+    // 关闭所有的表文件
+    for(auto &tab : fhs_)
+        rm_manager_->close_file(tab.second.get());
     fhs_.clear();
-    
-    // 回到上级目录
-    if (chdir("..") < 0) {
+
+    // 回到根目录
+    if(chdir("..") < 0)
         throw UnixError();
-    }
 }
 
 /**
@@ -152,7 +404,7 @@ void SmManager::close_db() {
  */
 void SmManager::show_tables(Context* context) {
     std::fstream outfile;
-    if (context->output_file_on_) {
+    if (output_file_enabled(context)) {
         outfile.open("output.txt", std::ios::out | std::ios::app);
         outfile << "| Tables |\n";
     }
@@ -163,12 +415,41 @@ void SmManager::show_tables(Context* context) {
     for (auto &entry : db_.tabs_) {
         auto &tab = entry.second;
         printer.print_record({tab.name}, context);
-        if (context->output_file_on_) {
+        if (outfile.is_open()) {
             outfile << "| " << tab.name << " |\n";
         }
     }
     printer.print_separator(context);
-    if (context->output_file_on_) {
+    if (outfile.is_open()) {
+        outfile.close();
+    }
+}
+
+void SmManager::show_index(const std::string& tab_name, Context* context) {
+    TabMeta &tab = db_.get_table(tab_name);
+    std::fstream outfile;
+    if (output_file_enabled(context)) {
+        outfile.open("output.txt", std::ios::out | std::ios::app);
+    }
+    for (auto &index : tab.indexes) {
+        std::string cols = "(";
+        for (int i = 0; i < index.col_num; ++i) {
+            if (i > 0) {
+                cols += ",";
+            }
+            cols += index.cols[i].name;
+        }
+        cols += ")";
+        std::string line = "| " + tab_name + " | unique | " + cols + " |\n";
+        if (outfile.is_open()) {
+            outfile << line;
+        }
+        if (context != nullptr && context->data_send_ != nullptr && context->offset_ != nullptr) {
+            memcpy(context->data_send_ + *(context->offset_), line.c_str(), line.size());
+            *(context->offset_) += line.size();
+        }
+    }
+    if (outfile.is_open()) {
         outfile.close();
     }
 }
@@ -203,10 +484,9 @@ void SmManager::desc_table(const std::string& tab_name, Context* context) {
  * @param {Context*} context 
  */
 void SmManager::create_table(const std::string& tab_name, const std::vector<ColDef>& col_defs, Context* context) {
-    if (db_.is_table(tab_name)) {
+    if (db_.is_table(tab_name)) 
         throw TableExistsError(tab_name);
-    }
-    
+
     // Create table meta
     int curr_offset = 0;
     TabMeta tab;
@@ -221,7 +501,6 @@ void SmManager::create_table(const std::string& tab_name, const std::vector<ColD
         curr_offset += col_def.len;
         tab.cols.push_back(col);
     }
-    
     // Create & open record file
     int record_size = curr_offset;  // record_size就是col meta所占的大小（表的元数据也是以记录的形式进行存储的）
     rm_manager_->create_file(tab_name, record_size);
@@ -238,43 +517,37 @@ void SmManager::create_table(const std::string& tab_name, const std::vector<ColD
  * @param {Context*} context
  */
 void SmManager::drop_table(const std::string& tab_name, Context* context) {
-    if (!db_.is_table(tab_name)) {
+
+    if(!db_.is_table(tab_name))
         throw TableNotFoundError(tab_name);
-    }
-    
-    TabMeta &tab = db_.get_table(tab_name);
-    
-    // 删除表上的所有索引
+
+    auto &tab = db_.get_table(tab_name);
     for (auto &index : tab.indexes) {
-        auto index_name = ix_manager_->get_index_name(tab_name, index.cols);
-        
-        // 先关闭索引句柄（如果打开的话）
-        if (ihs_.count(index_name) > 0) {
-            ix_manager_->close_index(ihs_[index_name].get());
-            ihs_.erase(index_name);
+        auto ix_name = ix_manager_->get_index_name(tab_name, index.cols);
+        auto ih = ihs_.find(ix_name);
+        if (ih != ihs_.end()) {
+            ix_manager_->close_index(ih->second.get());
+            ihs_.erase(ih);
         }
-        
-        // 删除索引文件
         ix_manager_->destroy_index(tab_name, index.cols);
     }
-    
-    // 关闭并删除表的数据文件
-    // 1. 先获取文件句柄指针，手动关闭文件
-    auto fh_iter = fhs_.find(tab_name);
-    if (fh_iter != fhs_.end()) {
-        // 关闭文件：调用 RmManager::close_file
-        rm_manager_->close_file(fh_iter->second.get());
-        // 从文件句柄映射中移除
-        fhs_.erase(fh_iter);
+
+    // 删除记录文件
+    if(fhs_.find(tab_name)!=fhs_.end())
+    {
+        auto rmhandle = fhs_[tab_name].get();
+        for(int i=0; i<rmhandle->get_file_hdr().num_pages;i++)
+            buffer_pool_manager_->delete_page(PageId{rmhandle->GetFd(),i});
+        rm_manager_->close_file(fhs_[tab_name].get());
+        rm_manager_->destroy_file(tab_name);
+        fhs_.erase(tab_name);
     }
-    
-    // 2. 删除物理文件
-    rm_manager_->destroy_file(tab_name);
-    
-    // 从数据库元数据中删除表信息
+
+    // 删除元数据
+    db_.tabs_[tab_name].indexes.clear();
+    db_.tabs_[tab_name].cols.clear();
     db_.tabs_.erase(tab_name);
-    
-    // 刷新元数据到磁盘
+
     flush_meta();
 }
 
@@ -285,96 +558,53 @@ void SmManager::drop_table(const std::string& tab_name, Context* context) {
  * @param {Context*} context
  */
 void SmManager::create_index(const std::string& tab_name, const std::vector<std::string>& col_names, Context* context) {
-    // 异常情况检查放前面
-    auto& table_meta = db_.get_table(tab_name);
-    
-    // 检查索引是否已存在（优先检查元数据）
-    if (table_meta.is_index(col_names)) {
+    if (!db_.is_table(tab_name))
+        throw TableNotFoundError(tab_name);
+    TabMeta &tab = db_.get_table(tab_name);
+    if (tab.is_index(col_names))
         throw IndexExistsError(tab_name, col_names);
-    }
-    
-    // 如果磁盘上有残留文件但元数据中没有，先删除残留文件
-    auto&& ix_name = ix_manager_->get_index_name(tab_name, col_names);
-    if (disk_manager_->is_file(ix_name)) {
-        // 构建 col_metas 用于删除
-        std::vector<ColMeta> temp_cols;
-        for (auto& col_name : col_names) {
-            temp_cols.emplace_back(*table_meta.get_col(col_name));
-        }
-        try {
-            ix_manager_->destroy_index(tab_name, temp_cols);
-            
-            // 验证文件是否真的被删除
-            if (disk_manager_->is_file(ix_name)) {
-                throw InternalError("Failed to delete residual index file: " + ix_name);
-            }
-        } catch (const std::exception& e) {
-            throw;
-        }
-    }
-    
-    // 构建索引列元数据
-    std::vector<ColMeta> col_metas;
-    col_metas.reserve(col_names.size());
-    auto total_len = 0;
-    for (auto& col_name : col_names) {
-        col_metas.emplace_back(*table_meta.get_col(col_name));
-        total_len += col_metas.back().len;
-    }
-    
-    // CRITICAL FIX: 在创建索引前删除任何残留文件
-    // create_index() 调用 create_file() 不会覆盖已存在的文件
-    // 如果文件已存在，create_file() 会抛出异常或者使用旧文件
-    std::string actual_ix_name = ix_manager_->get_index_name(tab_name, col_metas);
-    if (disk_manager_->is_file(actual_ix_name)) {
-        disk_manager_->destroy_file(actual_ix_name);
-    }
-    
-    // 创建索引文件
-    ix_manager_->create_index(tab_name, col_metas);
-    auto&& ih = ix_manager_->open_index(tab_name, col_metas);
-    
-    auto&& fh = fhs_[tab_name];
-    
-    // 扫描表，构建索引
-    int offset = 0;
-    int record_count = 0;
-    char* key = new char[total_len];
-    for (auto&& scan = std::make_unique<RmScan>(fh.get()); !scan->is_end(); scan->next()) {
-        auto&& rid = scan->rid();
-        auto&& record = fh->get_record(rid, context);
-        offset = 0;
-        for (auto& col_meta : col_metas) {
-            memcpy(key + offset, record->data + col_meta.offset, col_meta.len);
-            offset += col_meta.len;
-        }
-        
-        // 插入B+树，检查唯一性
-        page_id_t result = ih->insert_entry(key, rid, context->txn_);
-        if (result == IX_NO_PAGE) {
-            // 释放内存
-            delete[] key;
-            // 重复了，回滚
-            ix_manager_->close_index(ih.get());
-            ix_manager_->destroy_index(tab_name, col_metas);
-            throw InternalError("Duplicate key in unique index");
-        }
-        record_count++;
-    }
-    // 释放内存
-    delete[] key;
-    
-    // 更新表元索引数据
+
+    std::set<std::string> seen_cols;
     IndexMeta index_meta;
     index_meta.tab_name = tab_name;
-    index_meta.col_tot_len = total_len;
-    index_meta.col_num = static_cast<int>(col_names.size());
-    index_meta.cols = col_metas;
-    table_meta.indexes.push_back(index_meta);
-    
-    // 插入索引句柄
-    ihs_[ix_name] = std::move(ih);
-    // 持久化
+    index_meta.col_tot_len = 0;
+    index_meta.col_num = col_names.size();
+    for (auto &col_name : col_names) {
+        if (seen_cols.count(col_name) != 0) {
+            throw RMDBError("Duplicate column in index: " + col_name);
+        }
+        seen_cols.insert(col_name);
+        auto col = tab.get_col(col_name);
+        index_meta.cols.push_back(*col);
+        index_meta.col_tot_len += col->len;
+    }
+
+    ix_manager_->create_index(tab_name, index_meta.cols);
+    std::unique_ptr<IxIndexHandle> ih = ix_manager_->open_index(tab_name, index_meta.cols);
+    RmFileHandle *fh = fhs_.at(tab_name).get();
+    try {
+        for (RmScan scan(fh); !scan.is_end(); scan.next()) {
+            Rid rid = scan.rid();
+            auto rec = fh->get_record(rid, context);
+            std::vector<char> key(index_meta.col_tot_len);
+            make_index_key(index_meta, rec.get(), key.data());
+            std::vector<Rid> result;
+            if (ih->get_value(key.data(), &result, context == nullptr ? nullptr : context->txn_)) {
+                throw IndexEntryExistsError();
+            }
+            ih->insert_entry(key.data(), rid, context == nullptr ? nullptr : context->txn_);
+        }
+    } catch (...) {
+        ix_manager_->close_index(ih.get());
+        ih.reset();
+        ix_manager_->destroy_index(tab_name, index_meta.cols);
+        throw;
+    }
+
+    auto ix_name = ix_manager_->get_index_name(tab_name, index_meta.cols);
+    ihs_.emplace(ix_name, std::move(ih));
+    tab.indexes.push_back(index_meta);
+    refresh_col_index(tab);
     flush_meta();
 }
 
@@ -385,39 +615,20 @@ void SmManager::create_index(const std::string& tab_name, const std::vector<std:
  * @param {Context*} context
  */
 void SmManager::drop_index(const std::string& tab_name, const std::vector<std::string>& col_names, Context* context) {
-    // 1. 检查表是否存在
-    if (!db_.is_table(tab_name)) {
+    (void)context;
+    if (!db_.is_table(tab_name))
         throw TableNotFoundError(tab_name);
-    }
-    
     TabMeta &tab = db_.get_table(tab_name);
-    
-    // 2. 检查索引是否存在
-    if (!tab.is_index(col_names)) {
-        throw IndexNotFoundError(tab_name, col_names);
+    auto index = tab.get_index_meta(col_names);
+    auto ix_name = ix_manager_->get_index_name(tab_name, index->cols);
+    auto ih = ihs_.find(ix_name);
+    if (ih != ihs_.end()) {
+        ix_manager_->close_index(ih->second.get());
+        ihs_.erase(ih);
     }
-    
-    // 3. 获取索引元数据
-    auto index_meta_iter = tab.get_index_meta(col_names);
-    
-    // 4. 先关闭索引句柄
-    auto index_name = ix_manager_->get_index_name(tab_name, index_meta_iter->cols);
-    
-    // 检查索引句柄是否存在并关闭
-    if (ihs_.count(index_name) > 0) {
-        // 关闭索引文件
-        ix_manager_->close_index(ihs_[index_name].get());
-        // 从map中移除
-        ihs_.erase(index_name);
-    }
-    
-    // 5. 删除索引文件
-    ix_manager_->destroy_index(tab_name, index_meta_iter->cols);
-    
-    // 6. 从表元数据中移除索引
-    tab.indexes.erase(index_meta_iter);
-    
-    // 7. 刷新元数据
+    ix_manager_->destroy_index(tab_name, index->cols);
+    tab.indexes.erase(index);
+    refresh_col_index(tab);
     flush_meta();
 }
 
@@ -429,56 +640,8 @@ void SmManager::drop_index(const std::string& tab_name, const std::vector<std::s
  */
 void SmManager::drop_index(const std::string& tab_name, const std::vector<ColMeta>& cols, Context* context) {
     std::vector<std::string> col_names;
-    for (const auto &col : cols) {
+    for (auto &col : cols) {
         col_names.push_back(col.name);
     }
     drop_index(tab_name, col_names, context);
-}
-
-
-/**
- * @description: 显示表的索引
- * @param {string&} tab_name 表名称
- * @param {Context*} context
- */
-void SmManager::show_index(const std::string& tab_name, Context* context) {
-    // 检查表是否存在
-    if (!db_.is_table(tab_name)) {
-        throw TableNotFoundError(tab_name);
-    }
-    
-    TabMeta &tab = db_.get_table(tab_name);
-    
-    // 打印索引信息到 output.txt
-    std::fstream outfile;
-    if (context->output_file_on_) {
-        outfile.open("output.txt", std::ios::out | std::ios::app);
-    }
-    
-    for (const auto &index : tab.indexes) {
-        // 输出格式: | table_name | unique | (col1,col2,...) |
-        if (context->output_file_on_) {
-            outfile << "| " << tab_name << " | unique | (";
-            for (size_t i = 0; i < index.cols.size(); ++i) {
-                if (i > 0) outfile << ",";
-                outfile << index.cols[i].name;
-            }
-            outfile << ") |\n";
-        }
-        
-        // 同时输出到客户端
-        std::string output = "| " + tab_name + " | unique | (";
-        for (size_t i = 0; i < index.cols.size(); ++i) {
-            if (i > 0) output += ",";
-            output += index.cols[i].name;
-        }
-        output += ") |\n";
-        
-        memcpy(context->data_send_ + *(context->offset_), output.c_str(), output.length());
-        *(context->offset_) += output.length();
-    }
-    
-    if (context->output_file_on_) {
-        outfile.close();
-    }
 }

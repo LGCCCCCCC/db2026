@@ -9,297 +9,248 @@ MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 See the Mulan PSL v2 for more details. */
 
 #include "log_recovery.h"
+
 #include <fstream>
-#include <cstring>
-#include "index/ix.h"
+#include <vector>
 
-static const std::string CHECKPOINT_FILE = "checkpoint.meta";
+int RecoveryManager::get_checkpoint_offset() {
+    if (!disk_manager_->is_file(RESTART_FILE_NAME)) {
+        return 0;
+    }
+    std::ifstream ifs(RESTART_FILE_NAME);
+    int offset = 0;
+    ifs >> offset;
+    // 使用||而非&&：文件读取失败或offset无效时均应返回0从头恢复
+    if (!ifs.good() || offset < 0) {
+        return 0;
+    }
+    int log_size = disk_manager_->get_file_size(LOG_FILE_NAME);
+    if (offset < 0 || offset > log_size) {
+        return 0;
+    }
+    return offset;
+}
 
-// ============================================================
-// 辅助函数：检查 rid 对应的 slot 是否有记录（正确处理 unpin）
-// is_record() 原版不 unpin，批量调用会耗尽 buffer pool pin slot
-// ============================================================
-static bool is_record_safe(BufferPoolManager* bpm, RmFileHandle* fh, const Rid& rid) {
-    if (rid.page_no < RM_FIRST_RECORD_PAGE || rid.page_no >= fh->get_file_hdr().num_pages) {
+std::unique_ptr<LogRecord> RecoveryManager::parse_log_record(const char *data) {
+    auto log_type = *reinterpret_cast<const LogType *>(data + OFFSET_LOG_TYPE);
+    std::unique_ptr<LogRecord> log;
+    switch (log_type) {
+        case LogType::begin:
+            log = std::make_unique<BeginLogRecord>();
+            break;
+        case LogType::commit:
+            log = std::make_unique<CommitLogRecord>();
+            break;
+        case LogType::ABORT:
+            log = std::make_unique<AbortLogRecord>();
+            break;
+        case LogType::INSERT:
+            log = std::make_unique<InsertLogRecord>();
+            break;
+        case LogType::DELETE:
+            log = std::make_unique<DeleteLogRecord>();
+            break;
+        case LogType::UPDATE:
+            log = std::make_unique<UpdateLogRecord>();
+            break;
+        case LogType::CHECKPOINT:
+            log = std::make_unique<CheckpointLogRecord>();
+            break;
+        default:
+            return nullptr;
+    }
+    log->deserialize(data);
+    return log;
+}
+
+bool RecoveryManager::is_record(const std::string &tab_name, const Rid &rid) {
+    if (!sm_manager_->db_.is_table(tab_name)) {
         return false;
     }
-    int fd = fh->GetFd();
-    Page* page = bpm->fetch_page(PageId{fd, rid.page_no});
-    if (page == nullptr) return false;
-
-    // bitmap 起始位置与 RmPageHandle 中相同
-    char* bitmap = page->get_data() + sizeof(RmPageHdr) + Page::OFFSET_PAGE_HDR;
-    bool has_record = Bitmap::is_set(bitmap, rid.slot_no);
-    bpm->unpin_page(PageId{fd, rid.page_no}, false);
-    return has_record;
-}
-
-// ============================================================
-// 辅助函数：向索引插入 key（恢复期间无事务，幂等安全）
-// 注意：恢复后会重建所有索引，此函数保留但不再在 redo/undo 中调用
-// ============================================================
-static void insert_into_indexes(SmManager* sm_manager,
-                                const std::string& tab_name,
-                                const Rid& rid,
-                                const char* rec_data) {
-    (void)sm_manager; (void)tab_name; (void)rid; (void)rec_data;
-    // 恢复后会重建所有索引，此处无需操作
-}
-
-// ============================================================
-// 辅助函数：从索引删除 key（幂等安全，key 不存在返回 false）
-// 注意：恢复后会重建所有索引，此函数保留但不再在 redo/undo 中调用
-// ============================================================
-static void delete_from_indexes(SmManager* sm_manager,
-                                const std::string& tab_name,
-                                const char* rec_data) {
-    (void)sm_manager; (void)tab_name; (void)rec_data;
-    // 恢复后会重建所有索引，此处无需操作
-}
-
-// ============================================================
-// RecoveryManager::ensure_page_exists
-// 确保 target_page_no 对应的页面已存在，正确处理 pin/unpin
-// ============================================================
-void RecoveryManager::ensure_page_exists(RmFileHandle* fh, int target_page_no) {
-    while (target_page_no >= fh->get_file_hdr().num_pages) {
-        // create_new_page_handle 内部调用 new_page，pin_count=1，
-        // 必须手动 unpin，否则 buffer pool 耗尽后 new_page 返回 nullptr 崩溃
-        RmPageHandle ph = fh->create_new_page_handle();
-        int new_page_no = ph.page->get_page_id().page_no;
-        int fd = fh->GetFd();
-        buffer_pool_manager_->unpin_page(PageId{fd, new_page_no}, true);
+    auto fh = sm_manager_->fhs_.at(tab_name).get();
+    if (rid.page_no <= RM_FILE_HDR_PAGE || rid.page_no >= fh->get_file_hdr().num_pages ||
+        rid.slot_no < 0 || rid.slot_no >= fh->get_file_hdr().num_records_per_page) {
+        return false;
     }
-    fh->flush_file_hdr();
+    return fh->is_record(rid);
 }
 
-// ============================================================
-// analyze 阶段
-// ============================================================
-
-void RecoveryManager::analyze() {
-    redo_list_.clear();
-    undo_list_.clear();
-    log_entries_.clear();
-
-    if (disk_manager_->GetLogFd() == -1) {
+void RecoveryManager::redo_insert(const InsertLogRecord *log) {
+    if (!sm_manager_->db_.is_table(log->table_name_)) {
         return;
     }
-
-    int start_offset = 0;
-    {
-        std::ifstream ckpt_in(CHECKPOINT_FILE);
-        if (ckpt_in.is_open()) {
-            ckpt_in >> start_offset;
-            ckpt_in.close();
-            std::cerr << "[Recovery] analyze: checkpoint start_offset=" << start_offset << std::endl;
-        } else {
-            std::cerr << "[Recovery] analyze: no checkpoint, scan from 0" << std::endl;
-        }
+    auto fh = sm_manager_->fhs_.at(log->table_name_).get();
+    if (is_record(log->table_name_, log->rid_)) {
+        fh->update_record(log->rid_, log->insert_value_.data, nullptr);
+    } else {
+        fh->insert_record(log->rid_, log->insert_value_.data);
     }
+}
 
-    int offset = start_offset;
-    char header_buf[LOG_HEADER_SIZE];
+void RecoveryManager::redo_delete(const DeleteLogRecord *log) {
+    if (is_record(log->table_name_, log->rid_)) {
+        sm_manager_->fhs_.at(log->table_name_)->delete_record(log->rid_, nullptr);
+    }
+}
 
-    while (true) {
-        int bytes_read = disk_manager_->read_log(header_buf, LOG_HEADER_SIZE, offset);
-        if (bytes_read < LOG_HEADER_SIZE) break;
+void RecoveryManager::redo_update(const UpdateLogRecord *log) {
+    if (!sm_manager_->db_.is_table(log->table_name_)) {
+        return;
+    }
+    auto fh = sm_manager_->fhs_.at(log->table_name_).get();
+    if (is_record(log->table_name_, log->rid_)) {
+        fh->update_record(log->rid_, log->new_value_.data, nullptr);
+    } else {
+        fh->insert_record(log->rid_, log->new_value_.data);
+    }
+}
 
-        LogRecord header;
-        header.deserialize(header_buf);
+void RecoveryManager::undo_insert(const InsertLogRecord *log) {
+    if (is_record(log->table_name_, log->rid_)) {
+        sm_manager_->fhs_.at(log->table_name_)->delete_record(log->rid_, nullptr);
+    }
+}
 
-        if (header.log_tot_len_ < LOG_HEADER_SIZE ||
-            header.log_tot_len_ > LOG_BUFFER_SIZE) {
-            std::cerr << "[Recovery] analyze: bad log at offset=" << offset
-                      << " tot_len=" << header.log_tot_len_ << std::endl;
+void RecoveryManager::undo_delete(const DeleteLogRecord *log) {
+    if (!sm_manager_->db_.is_table(log->table_name_)) {
+        return;
+    }
+    auto fh = sm_manager_->fhs_.at(log->table_name_).get();
+    if (is_record(log->table_name_, log->rid_)) {
+        fh->update_record(log->rid_, log->delete_value_.data, nullptr);
+    } else {
+        fh->insert_record(log->rid_, log->delete_value_.data);
+    }
+}
+
+void RecoveryManager::undo_update(const UpdateLogRecord *log) {
+    if (!sm_manager_->db_.is_table(log->table_name_)) {
+        return;
+    }
+    auto fh = sm_manager_->fhs_.at(log->table_name_).get();
+    if (is_record(log->table_name_, log->rid_)) {
+        fh->update_record(log->rid_, log->old_value_.data, nullptr);
+    } else {
+        fh->insert_record(log->rid_, log->old_value_.data);
+    }
+}
+
+/**
+ * @description: analyze阶段，需要获得脏页表（DPT）和未完成的事务列表（ATT）
+ */
+void RecoveryManager::analyze() {
+    logs_.clear();
+    committed_txns_.clear();
+    active_txns_.clear();
+
+    int offset = get_checkpoint_offset();
+    int log_size = disk_manager_->get_file_size(LOG_FILE_NAME);
+    while (offset + LOG_HEADER_SIZE <= log_size) {
+        char header[LOG_HEADER_SIZE];
+        int read_size = disk_manager_->read_log(header, LOG_HEADER_SIZE, offset);
+        if (read_size < LOG_HEADER_SIZE) {
+            break;
+        }
+        auto log_tot_len = *reinterpret_cast<uint32_t *>(header + OFFSET_LOG_TOT_LEN);
+        if (log_tot_len < LOG_HEADER_SIZE || offset + static_cast<int>(log_tot_len) > log_size ||
+            log_tot_len > LOG_BUFFER_SIZE) {
+            break;
+        }
+        std::vector<char> data(log_tot_len);
+        memcpy(data.data(), header, LOG_HEADER_SIZE);
+        int body_size = static_cast<int>(log_tot_len) - LOG_HEADER_SIZE;
+        if (body_size > 0) {
+            read_size = disk_manager_->read_log(data.data() + LOG_HEADER_SIZE, body_size,
+                                                offset + LOG_HEADER_SIZE);
+            if (read_size < body_size) {
+                break;
+            }
+        }
+        auto log = parse_log_record(data.data());
+        if (log == nullptr) {
             break;
         }
 
-        switch (header.log_type_) {
+        switch (log->log_type_) {
             case LogType::begin:
-                undo_list_.insert(header.log_tid_);
+                active_txns_.insert(log->log_tid_);
+                break;
+            case LogType::INSERT:
+            case LogType::DELETE:
+            case LogType::UPDATE:
+                if (committed_txns_.count(log->log_tid_) == 0) {
+                    active_txns_.insert(log->log_tid_);
+                }
                 break;
             case LogType::commit:
-                undo_list_.erase(header.log_tid_);
-                redo_list_.insert(header.log_tid_);
+                active_txns_.erase(log->log_tid_);
+                committed_txns_.insert(log->log_tid_);
                 break;
             case LogType::ABORT:
-                undo_list_.erase(header.log_tid_);
+                active_txns_.erase(log->log_tid_);
                 break;
             case LogType::CHECKPOINT:
                 break;
-            default: {
-                LogEntry entry;
-                entry.offset      = offset;
-                entry.log_type    = header.log_type_;
-                entry.txn_id      = header.log_tid_;
-                entry.log_tot_len = header.log_tot_len_;
-                log_entries_.push_back(entry);
-                break;
-            }
         }
-        offset += header.log_tot_len_;
+        logs_.push_back(std::move(log));
+        offset += log_tot_len;
     }
-
-    std::cerr << "[Recovery] analyze done: redo=" << redo_list_.size()
-              << " undo=" << undo_list_.size()
-              << " entries=" << log_entries_.size() << std::endl;
+    // 保存有效日志末尾偏移，供undo()完成后更新检查点使用
+    analyzed_end_offset_ = offset;
 }
 
-// ============================================================
-// redo 阶段
-// ============================================================
-
+/**
+ * @description: 重做所有未落盘的操作
+ */
 void RecoveryManager::redo() {
-    for (auto& entry : log_entries_) {
-        if (redo_list_.find(entry.txn_id) == redo_list_.end()) continue;
-
-        char* log_buf = new char[entry.log_tot_len];
-        disk_manager_->read_log(log_buf, entry.log_tot_len, entry.offset);
-
-        try {
-            switch (entry.log_type) {
-                case LogType::INSERT: {
-                    InsertLogRecord log_rec;
-                    log_rec.deserialize(log_buf);
-                    std::string tab_name(log_rec.table_name_, log_rec.table_name_size_);
-                    if (!sm_manager_->db_.is_table(tab_name)) break;
-
-                    auto* fh = sm_manager_->fhs_.at(tab_name).get();
-                    ensure_page_exists(fh, log_rec.rid_.page_no);
-
-                    if (!is_record_safe(buffer_pool_manager_, fh, log_rec.rid_)) {
-                        // slot 空闲：执行数据插入
-                        fh->insert_record(log_rec.rid_, log_rec.insert_value_.data);
-                    }
-                    // 无论 slot 是否有记录，都尝试维护索引
-                    // （索引 insert_entry 在 key 重复时幂等安全，处理数据已持久化但索引丢失的情况）
-                    insert_into_indexes(sm_manager_, tab_name,
-                                        log_rec.rid_, log_rec.insert_value_.data);
-                    break;
-                }
-                case LogType::DELETE: {
-                    DeleteLogRecord log_rec;
-                    log_rec.deserialize(log_buf);
-                    std::string tab_name(log_rec.table_name_, log_rec.table_name_size_);
-                    if (!sm_manager_->db_.is_table(tab_name)) break;
-
-                    auto* fh = sm_manager_->fhs_.at(tab_name).get();
-                    // 无论 slot 是否已为空，都尝试从索引删除该 key（幂等安全）
-                    delete_from_indexes(sm_manager_, tab_name, log_rec.delete_value_.data);
-                    if (is_record_safe(buffer_pool_manager_, fh, log_rec.rid_)) {
-                        // slot 仍有记录，说明物理删除未持久化，执行删除
-                        fh->delete_record(log_rec.rid_, nullptr);
-                    }
-                    break;
-                }
-                case LogType::UPDATE: {
-                    UpdateLogRecord log_rec;
-                    log_rec.deserialize(log_buf);
-                    std::string tab_name(log_rec.table_name_, log_rec.table_name_size_);
-                    if (!sm_manager_->db_.is_table(tab_name)) break;
-
-                    auto* fh = sm_manager_->fhs_.at(tab_name).get();
-                    if (is_record_safe(buffer_pool_manager_, fh, log_rec.rid_)) {
-                        // 读出当前物理记录（可能是 old_value 也可能已经是 new_value）
-                        // 用当前值删旧索引（幂等：key 不存在时 delete_entry 返回 false）
-                        // 先尝试删除 old_value 对应的索引 key
-                        delete_from_indexes(sm_manager_, tab_name, log_rec.old_value_.data);
-                        // 再尝试删除当前物理值对应的索引 key（处理数据已是 new_value 但索引未更新的情况）
-                        delete_from_indexes(sm_manager_, tab_name, log_rec.new_value_.data);
-                        // 写入 new_value
-                        fh->update_record(log_rec.rid_, log_rec.new_value_.data, nullptr);
-                        // 插入 new_value 对应的索引 key（幂等：key 重复时 insert_entry 返回 IX_NO_PAGE）
-                        insert_into_indexes(sm_manager_, tab_name,
-                                            log_rec.rid_, log_rec.new_value_.data);
-                    }
-                    break;
-                }
-                default:
-                    break;
-            }
-        } catch (std::exception& e) {
-            std::cerr << "[Recovery] redo exception: " << e.what() << std::endl;
+    for (auto &log : logs_) {
+        if (committed_txns_.count(log->log_tid_) == 0) {
+            continue;
         }
-
-        delete[] log_buf;
+        switch (log->log_type_) {
+            case LogType::INSERT:
+                redo_insert(static_cast<InsertLogRecord *>(log.get()));
+                break;
+            case LogType::DELETE:
+                redo_delete(static_cast<DeleteLogRecord *>(log.get()));
+                break;
+            case LogType::UPDATE:
+                redo_update(static_cast<UpdateLogRecord *>(log.get()));
+                break;
+            default:
+                break;
+        }
     }
-    std::cerr << "[Recovery] redo done." << std::endl;
 }
 
-// ============================================================
-// undo 阶段
-// ============================================================
-
+/**
+ * @description: 回滚未完成的事务
+ */
 void RecoveryManager::undo() {
-    for (int i = static_cast<int>(log_entries_.size()) - 1; i >= 0; --i) {
-        auto& entry = log_entries_[i];
-        if (undo_list_.find(entry.txn_id) == undo_list_.end()) continue;
-
-        char* log_buf = new char[entry.log_tot_len];
-        disk_manager_->read_log(log_buf, entry.log_tot_len, entry.offset);
-
-        try {
-            switch (entry.log_type) {
-                case LogType::INSERT: {
-                    // undo INSERT = 删除该记录
-                    InsertLogRecord log_rec;
-                    log_rec.deserialize(log_buf);
-                    std::string tab_name(log_rec.table_name_, log_rec.table_name_size_);
-                    if (!sm_manager_->db_.is_table(tab_name)) break;
-
-                    auto* fh = sm_manager_->fhs_.at(tab_name).get();
-                    // 无论 slot 是否存在，都清理索引（幂等安全）
-                    delete_from_indexes(sm_manager_, tab_name, log_rec.insert_value_.data);
-                    if (is_record_safe(buffer_pool_manager_, fh, log_rec.rid_)) {
-                        fh->delete_record(log_rec.rid_, nullptr);
-                    }
-                    break;
-                }
-                case LogType::DELETE: {
-                    // undo DELETE = 重新插入记录
-                    DeleteLogRecord log_rec;
-                    log_rec.deserialize(log_buf);
-                    std::string tab_name(log_rec.table_name_, log_rec.table_name_size_);
-                    if (!sm_manager_->db_.is_table(tab_name)) break;
-
-                    auto* fh = sm_manager_->fhs_.at(tab_name).get();
-                    ensure_page_exists(fh, log_rec.rid_.page_no);
-                    if (!is_record_safe(buffer_pool_manager_, fh, log_rec.rid_)) {
-                        fh->insert_record(log_rec.rid_, log_rec.delete_value_.data);
-                        insert_into_indexes(sm_manager_, tab_name,
-                                            log_rec.rid_, log_rec.delete_value_.data);
-                    }
-                    break;
-                }
-                case LogType::UPDATE: {
-                    // undo UPDATE = 恢复旧值
-                    UpdateLogRecord log_rec;
-                    log_rec.deserialize(log_buf);
-                    std::string tab_name(log_rec.table_name_, log_rec.table_name_size_);
-                    if (!sm_manager_->db_.is_table(tab_name)) break;
-
-                    auto* fh = sm_manager_->fhs_.at(tab_name).get();
-                    if (is_record_safe(buffer_pool_manager_, fh, log_rec.rid_)) {
-                        delete_from_indexes(sm_manager_, tab_name, log_rec.new_value_.data);
-                        fh->update_record(log_rec.rid_, log_rec.old_value_.data, nullptr);
-                        insert_into_indexes(sm_manager_, tab_name,
-                                            log_rec.rid_, log_rec.old_value_.data);
-                    }
-                    break;
-                }
-                default:
-                    break;
-            }
-        } catch (std::exception& e) {
-            std::cerr << "[Recovery] undo exception: " << e.what() << std::endl;
+    for (auto it = logs_.rbegin(); it != logs_.rend(); ++it) {
+        auto &log = *it;
+        if (active_txns_.count(log->log_tid_) == 0) {
+            continue;
         }
-
-        delete[] log_buf;
+        switch (log->log_type_) {
+            case LogType::INSERT:
+                undo_insert(static_cast<InsertLogRecord *>(log.get()));
+                break;
+            case LogType::DELETE:
+                undo_delete(static_cast<DeleteLogRecord *>(log.get()));
+                break;
+            case LogType::UPDATE:
+                undo_update(static_cast<UpdateLogRecord *>(log.get()));
+                break;
+            default:
+                break;
+        }
     }
-
-    log_entries_.clear();
-    redo_list_.clear();
-    undo_list_.clear();
-    std::cerr << "[Recovery] undo done." << std::endl;
+    sm_manager_->rebuild_indexes();
+    sm_manager_->flush_db();
+    // 恢复完成后将RESTART_FILE更新到已分析的日志末尾，
+    // 防止下次恢复重新处理本次已处理的旧日志记录。
+    std::ofstream ofs(RESTART_FILE_NAME);
+    ofs << analyzed_end_offset_;
+    ofs.flush();
 }

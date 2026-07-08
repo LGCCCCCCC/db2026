@@ -36,12 +36,11 @@ white_space [ \t]+
 new_line "\r"|"\n"|"\r\n"
 sign "+"|"-"
 identifier {alpha}(_|{alpha}|{digit})*
-value_int {digit}+
-value_float {digit}+\.({digit}+)?
+value_int {sign}?{digit}+
+value_float {sign}?{digit}+\.({digit}+)?
 value_string '[^']*'
+value_path ([a-zA-Z0-9_./-]*"/"[a-zA-Z0-9_./-]*)|([a-zA-Z0-9_./-]*\.csv)
 single_op ";"|"("|")"|","|"*"|"="|">"|"<"|"."|"+"|"-"
-path_seg {alpha}({alpha}|{digit}|_|\.|-)*
-file_path ({path_seg}|"."|"..")("/"({path_seg}|"."|".."))+
 
 %x STATE_COMMENT
 
@@ -58,17 +57,18 @@ file_path ({path_seg}|"."|"..")("/"({path_seg}|"."|".."))+
 {new_line} { /* ignore new line */ }
     /* keywords */
 "SHOW" { return SHOW; }
-"LIMIT" { return LIMIT; }
 "BEGIN" { return TXN_BEGIN; }
 "COMMIT" { return TXN_COMMIT; }
 "ABORT" { return TXN_ABORT; }
 "ROLLBACK" { return TXN_ROLLBACK; }
 "TABLES" { return TABLES; }
 "CREATE" { return CREATE; }
+"STATIC_CHECKPOINT" { return STATIC_CHECKPOINT; }
 "TABLE" { return TABLE; }
 "DROP" { return DROP; }
 "DESC" { return DESC; }
 "INSERT" { return INSERT; }
+"LOAD" { return LOAD; }
 "INTO" { return INTO; }
 "VALUES" { return VALUES; }
 "DELETE" { return DELETE; }
@@ -76,6 +76,11 @@ file_path ({path_seg}|"."|"..")("/"({path_seg}|"."|".."))+
 "WHERE" { return WHERE; }
 "UPDATE" { return UPDATE; }
 "SET" { return SET; }
+"TRANSACTION" { return TRANSACTION; }
+"ISOLATION" { return ISOLATION; }
+"LEVEL" { return LEVEL; }
+"SNAPSHOT" { return SNAPSHOT; }
+"SERIALIZABLE" { return SERIALIZABLE; }
 "SELECT" { return SELECT; }
 "INT" { return INT; }
 "CHAR" { return CHAR; }
@@ -84,36 +89,28 @@ file_path ({path_seg}|"."|"..")("/"({path_seg}|"."|".."))+
 "AND" { return AND; }
 "JOIN" {return JOIN;}
 "ON" { return ON; }
-"EXIT" { return EXIT; }
-"HELP" { return HELP; }
-"ORDER" { return ORDER; }
-"BY" {  return BY;  }
-"ASC" { return ASC; }
+"AS" { return AS; }
 "EXPLAIN" { return EXPLAIN; }
 "ANALYZE" { return ANALYZE; }
-"ENABLE_NESTLOOP" { return ENABLE_NESTLOOP; }
-"ENABLE_SORTMERGE" { return ENABLE_SORTMERGE; }
+"GROUP" { return GROUP; }
+"HAVING" { return HAVING; }
+"LIMIT" { return LIMIT; }
 "COUNT" { return COUNT; }
 "MAX" { return MAX; }
 "MIN" { return MIN; }
 "SUM" { return SUM; }
 "AVG" { return AVG; }
-"AS" { return AS; }
-"GROUP" { return GROUP; }
-"HAVING" { return HAVING; }
 "UNION" { return UNION; }
-"TRANSACTION" { return TRANSACTION; }
-"ISOLATION" { return ISOLATION; }
-"LEVEL" { return LEVEL; }
-"SNAPSHOT" { return SNAPSHOT; }
-"SERIALIZABLE" { return SERIALIZABLE; }
-"STATIC_CHECKPOINT" { return STATIC_CHECKPOINT; }
-"LOAD" { return LOAD; }
-"OUTPUT_FILE" { return OUTPUT_FILE; }
-"OFF" { return OFF; }
-"TRUE" { 
+"EXIT" { return EXIT; }
+"HELP" { return HELP; }
+"ORDER" { return ORDER; }
+"BY" {  return BY;  }
+"ASC" { return ASC; }
+"ENABLE_NESTLOOP" { return ENABLE_NESTLOOP; }
+"ENABLE_SORTMERGE" { return ENABLE_SORTMERGE; }
+"TRUE" {
     yylval->sv_bool = true;
-    return VALUE_BOOL; 
+    return VALUE_BOOL;
 }
 "FALSE" {
     yylval->sv_bool = false;
@@ -123,10 +120,9 @@ file_path ({path_seg}|"."|"..")("/"({path_seg}|"."|".."))+
 ">=" { return GEQ; }
 "<=" { return LEQ; }
 "<>" { return NEQ; }
-    /* file path (for LOAD statement): must precede single_op and identifier to win */
-{file_path} {
+{value_path} {
     yylval->sv_str = yytext;
-    return FILE_PATH;
+    return VALUE_STRING;
 }
 {single_op} { return yytext[0]; }
     /* id */
@@ -136,11 +132,11 @@ file_path ({path_seg}|"."|"..")("/"({path_seg}|"."|".."))+
 }
     /* literals */
 {value_int} {
-    yylval->sv_int = atoi(yytext);
+    yylval->sv_str = yytext;
     return VALUE_INT;
 }
 {value_float} {
-    yylval->sv_float = atof(yytext);
+    yylval->sv_str = yytext;
     return VALUE_FLOAT;
 }
 {value_string} {

@@ -19,6 +19,9 @@ target_link_libraries(parser execution pthread)
 
 add_executable(rmdb rmdb.cpp)
 target_link_libraries(rmdb parser execution readline pthread planner analyze)
+add_custom_command(TARGET rmdb POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_SOURCE_DIR}/bin
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_FILE:rmdb> ${CMAKE_SOURCE_DIR}/bin/rmdb)
 
 # unit_test
 add_executable(unit_test unit_test.cpp)

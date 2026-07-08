@@ -23,55 +23,45 @@ See the Mulan PSL v2 for more details. */
 #include "replacer/lru_replacer.h"
 #include "replacer/replacer.h"
 
+// 前向声明，避免头文件循环依赖
+class LogManager;
+
 class BufferPoolManager {
    private:
-    // 分片数量，必须是 2 的幂（用位与做取模）。
-    // 将缓冲池拆成 NUM_SHARDS 个互相独立的分片，每个分片有自己的
-    // page_table_ / free_list_ / replacer_ / latch_。页面按 PageIdHash 路由到固定分片，
-    // 不同分片的操作（含磁盘 I/O）可完全并发，从而消除单一全局 latch_ 的串行瓶颈。
-    // 由于已改用 pread/pwrite（线程安全的定位读写），不同分片同时做 I/O 是安全的。
-    static constexpr size_t NUM_SHARDS = 16;
-
-    // 单个分片：持有一部分帧的元数据与并发控制。
-    struct Shard {
-        std::unordered_map<PageId, frame_id_t, PageIdHash> page_table_;  // 该分片内 PageId -> 帧号
-        std::list<frame_id_t> free_list_;                                // 该分片的空闲帧链表
-        Replacer *replacer_ = nullptr;                                   // 该分片独立的置换器
-        std::mutex latch_;                                               // 该分片的并发控制
-    };
-
     size_t pool_size_;      // buffer_pool中可容纳页面的个数，即帧的个数
     Page *pages_;           // buffer_pool中的Page对象数组，在构造空间中申请内存空间，在析构函数中释放，大小为BUFFER_POOL_SIZE
+    std::unordered_map<PageId, frame_id_t, PageIdHash> page_table_; // 帧号和页面号的映射哈希表，用于根据页面的PageId定位该页面的帧编号
+    std::list<frame_id_t> free_list_;   // 空闲帧编号的链表
     DiskManager *disk_manager_;
-    Shard shards_[NUM_SHARDS];  // 分片数组
-
-    // 根据 PageId 计算其所属分片下标。
-    static inline size_t shard_index(const PageId &page_id) {
-        return PageIdHash{}(page_id) & (NUM_SHARDS - 1);
-    }
+    Replacer *replacer_;    // buffer_pool的置换策略，当前赛题中为LRU置换策略
+    std::mutex latch_;      // 用于共享数据结构的并发控制
+    // WAL协议：淘汰脏页前需先刷日志，通过此指针调用日志刷盘接口
+    LogManager *log_mgr_ = nullptr;
 
    public:
+    // 注册日志管理器，用于在淘汰脏页前保证WAL协议
+    void set_log_manager(LogManager *log_mgr) { log_mgr_ = log_mgr; }
     BufferPoolManager(size_t pool_size, DiskManager *disk_manager)
         : pool_size_(pool_size), disk_manager_(disk_manager) {
         // 为buffer pool分配一块连续的内存空间
         pages_ = new Page[pool_size_];
-        // 每个分片一个独立的置换器；帧号 i 归属分片 (i % NUM_SHARDS)。
-        // 该归属关系是固定的：某帧被分配后，其承载页面的 PageId 也会路由到同一分片，
-        // 因此帧永远只在其所属分片内流转，元数据不会跨分片。
-        for (size_t s = 0; s < NUM_SHARDS; ++s) {
-            shards_[s].replacer_ = new LRUReplacer(pool_size_);
+        // 可以被Replacer改变
+        if (REPLACER_TYPE.compare("LRU"))
+            replacer_ = new LRUReplacer(pool_size_);
+        else if (REPLACER_TYPE.compare("CLOCK"))
+            replacer_ = new LRUReplacer(pool_size_);
+        else {
+            replacer_ = new LRUReplacer(pool_size_);
         }
-        // 初始化时，所有的page都在各自分片的free_list_中
+        // 初始化时，所有的page都在free_list_中
         for (size_t i = 0; i < pool_size_; ++i) {
-            shards_[i % NUM_SHARDS].free_list_.emplace_back(static_cast<frame_id_t>(i));
+            free_list_.emplace_back(static_cast<frame_id_t>(i));  // static_cast转换数据类型
         }
     }
 
     ~BufferPoolManager() {
         delete[] pages_;
-        for (size_t s = 0; s < NUM_SHARDS; ++s) {
-            delete shards_[s].replacer_;
-        }
+        delete replacer_;
     }
 
     /**
@@ -94,7 +84,7 @@ class BufferPoolManager {
     void flush_all_pages(int fd);
 
    private:
-    bool find_victim_page(Shard& shard, frame_id_t* frame_id);
+    bool find_victim_page(frame_id_t* frame_id);
 
-    void update_page(Shard& shard, Page* page, PageId new_page_id, frame_id_t new_frame_id);
+    void update_page(Page* page, PageId new_page_id, frame_id_t new_frame_id);
 };
