@@ -17,22 +17,27 @@ See the Mulan PSL v2 for more details. */
  */
 void IxScan::next() {
     assert(!is_end());
-    std::lock_guard<std::recursive_mutex> guard(ih_->root_latch_);
     IxNodeHandle *node = ih_->fetch_node(iid_.page_no);
     assert(node->is_leaf_page());
     assert(iid_.slot_no < node->get_size());
-    // increment slot no
     iid_.slot_no++;
-    if (iid_.page_no != ih_->file_hdr_->last_leaf_ && iid_.slot_no == node->get_size()) {
-        // go to next leaf
+    while (iid_ != end_ && iid_.slot_no >= node->get_size()) {
+        if (node->get_next_leaf() == IX_LEAF_HEADER_PAGE) {
+            iid_ = end_;
+            break;
+        }
+        page_id_t next_page_no = node->get_next_leaf();
+        ih_->buffer_pool_manager_->unpin_page(node->get_page_id(), false);
+        delete node;
+        node = ih_->fetch_node(next_page_no);
+        assert(node->is_leaf_page());
+        iid_.page_no = next_page_no;
         iid_.slot_no = 0;
-        iid_.page_no = node->get_next_leaf();
     }
     ih_->buffer_pool_manager_->unpin_page(node->get_page_id(), false);
     delete node;
 }
 
 Rid IxScan::rid() const {
-    std::lock_guard<std::recursive_mutex> guard(ih_->root_latch_);
     return ih_->get_rid(iid_);
 }
