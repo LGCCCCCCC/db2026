@@ -107,10 +107,6 @@ file_path ({path_seg}|"."|"..")("/"({path_seg}|"."|".."))+
 "LEVEL" { return LEVEL; }
 "SNAPSHOT" { return SNAPSHOT; }
 "SERIALIZABLE" { return SERIALIZABLE; }
-"READ" { return READ; }
-"UNCOMMITTED" { return UNCOMMITTED; }
-"COMMITTED" { return COMMITTED; }
-"REPEATABLE" { return REPEATABLE; }
 "STATIC_CHECKPOINT" { return STATIC_CHECKPOINT; }
 "LOAD" { return LOAD; }
 "OUTPUT_FILE" { return OUTPUT_FILE; }

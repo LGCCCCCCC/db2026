@@ -212,12 +212,6 @@ void QlManager::run_cmd_utility(std::shared_ptr<Plan> plan, txn_id_t *txn_id, Co
             context->session_isolation_level_ = IsolationLevel::SNAPSHOT_ISOLATION;  // SI
         } else if (x->isolation_level_ == ast::SV_ISOLATION_SERIALIZABLE) {
             context->session_isolation_level_ = IsolationLevel::SERIALIZABLE;
-        } else if (x->isolation_level_ == ast::SV_ISOLATION_READ_UNCOMMITTED) {
-            context->session_isolation_level_ = IsolationLevel::READ_UNCOMMITTED;
-        } else if (x->isolation_level_ == ast::SV_ISOLATION_READ_COMMITTED) {
-            context->session_isolation_level_ = IsolationLevel::READ_COMMITTED;
-        } else if (x->isolation_level_ == ast::SV_ISOLATION_REPEATABLE_READ) {
-            context->session_isolation_level_ = IsolationLevel::REPEATABLE_READ;
         }
     } else if(auto x = std::dynamic_pointer_cast<LoadPlan>(plan)) {
         // LOAD file INTO table
