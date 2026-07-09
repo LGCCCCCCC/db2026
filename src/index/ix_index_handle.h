@@ -68,12 +68,6 @@ class IxNodeHandle {
         rids = reinterpret_cast<Rid *>(keys + file_hdr->keys_size_);
     }
 
-    // 用定长内存池接管该类型的new/delete，绕开通用堆分配器，不改变任何调用点的写法。
-    // B+树每次 fetch_node/create_node 都会 new 一个 IxNodeHandle，用完 delete，
-    // 池化复用这块固定大小内存，消除频繁 malloc/free 的抖动。
-    static void *operator new(size_t size);
-    static void operator delete(void *ptr) noexcept;
-
     int get_size() { return page_hdr->num_key; }
 
     void set_size(int size) { page_hdr->num_key = size; }

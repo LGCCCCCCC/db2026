@@ -10,35 +10,7 @@ See the Mulan PSL v2 for more details. */
 
 #include "ix_index_handle.h"
 
-#include <mutex>
-#include <vector>
-
 #include "ix_scan.h"
-
-namespace {
-// IxNodeHandle 定长内存池：所有 IxNodeHandle 大小相同，回收后放入空闲链表复用，
-// 避免每次 B+树遍历都向通用堆分配器申请/释放小对象。
-std::mutex ix_node_pool_mutex;
-std::vector<void *> ix_node_pool;
-}  // namespace
-
-void *IxNodeHandle::operator new(size_t size) {
-    std::scoped_lock lock(ix_node_pool_mutex);
-    if (!ix_node_pool.empty()) {
-        void *ptr = ix_node_pool.back();
-        ix_node_pool.pop_back();
-        return ptr;
-    }
-    return ::operator new(size);
-}
-
-void IxNodeHandle::operator delete(void *ptr) noexcept {
-    if (ptr == nullptr) {
-        return;
-    }
-    std::scoped_lock lock(ix_node_pool_mutex);
-    ix_node_pool.push_back(ptr);
-}
 
 /**
  * @brief 在当前node中查找第一个>=target的key_idx
