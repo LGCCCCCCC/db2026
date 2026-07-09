@@ -168,7 +168,7 @@ class IxIndexHandle {
     BufferPoolManager *buffer_pool_manager_;
     int fd_;                                    // 存储B+树的文件
     IxFileHdr* file_hdr_;                       // 存了root_page，但其初始化为2（第0页存FILE_HDR_PAGE，第1页存LEAF_HEADER_PAGE）
-    mutable std::mutex root_latch_;   // 保护 B+ 树并发读写
+    mutable std::recursive_mutex root_latch_;   // 保护 B+ 树并发读写（mutable 允许 const 方法加锁）
 
    public:
     IxIndexHandle(DiskManager *disk_manager, BufferPoolManager *buffer_pool_manager, int fd);
