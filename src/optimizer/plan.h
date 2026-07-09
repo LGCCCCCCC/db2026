@@ -49,7 +49,6 @@ typedef enum PlanTag{
     T_Union,        // 新增：Union集合算子
     T_SetIsolationLevel,  // 新增：设置隔离级别
     T_StaticCheckpoint,   // 新增：静态检查点
-    T_Load,               // 新增：LOAD 数据装载
     T_Explain
 } PlanTag;
 
@@ -298,19 +297,6 @@ class SetIsolationLevelPlan : public Plan
             isolation_level_ = level;
         }
     ast::SvIsolationLevel isolation_level_;
-};
-
-// LOAD 数据装载计划
-class LoadPlan : public Plan
-{
-    public:
-        LoadPlan(std::string file_name, std::string tab_name) {
-            Plan::tag = T_Load;
-            file_name_ = std::move(file_name);
-            tab_name_ = std::move(tab_name);
-        }
-    std::string file_name_;
-    std::string tab_name_;
 };
 
 class ExplainPlan : public Plan

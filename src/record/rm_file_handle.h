@@ -13,7 +13,6 @@ See the Mulan PSL v2 for more details. */
 #include <assert.h>
 
 #include <memory>
-#include <mutex>
 
 #include "bitmap.h"
 #include "common/context.h"
@@ -51,7 +50,6 @@ class RmFileHandle {
     BufferPoolManager *buffer_pool_manager_;
     int fd_;        // 打开文件后产生的文件句柄
     RmFileHdr file_hdr_;    // 文件头，维护当前表文件的元数据
-    mutable std::mutex latch_;      // 保护并发 insert/delete/update 对 file_hdr_ 和页面的修改
 
    public:
     RmFileHandle(DiskManager *disk_manager, BufferPoolManager *buffer_pool_manager, int fd)
@@ -74,7 +72,6 @@ class RmFileHandle {
 
     /* 判断指定位置上是否已经存在一条记录，通过Bitmap来判断 */
     bool is_record(const Rid &rid) const {
-        std::lock_guard<std::mutex> guard(latch_);
         RmPageHandle page_handle = fetch_page_handle(rid.page_no);
         bool result = Bitmap::is_set(page_handle.bitmap, rid.slot_no);
         buffer_pool_manager_->unpin_page(PageId{fd_, rid.page_no}, false);

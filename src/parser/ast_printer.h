@@ -169,10 +169,6 @@ private:
             std::cout << "ABORT\n";
         } else if (auto x = std::dynamic_pointer_cast<TxnRollback>(node)) {
             std::cout << "ROLLBACK\n";
-        } else if (auto x = std::dynamic_pointer_cast<LoadStmt>(node)) {
-            std::cout << "LOAD\n";
-            print_val(x->file_name, offset + 2);
-            print_val(x->tab_name, offset + 2);
         } else {
             assert(0);
         }

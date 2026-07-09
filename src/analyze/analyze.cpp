@@ -282,11 +282,6 @@ std::shared_ptr<Query> Analyze::do_analyze(std::shared_ptr<ast::TreeNode> parse)
         // SET TRANSACTION ISOLATION LEVEL：直接传递
     } else if (auto x = std::dynamic_pointer_cast<ast::CreateStaticCheckpoint>(parse)) {
         // CREATE STATIC_CHECKPOINT：直接传递
-    } else if (auto x = std::dynamic_pointer_cast<ast::LoadStmt>(parse)) {
-        // LOAD file INTO table：校验表存在后直接传递
-        if (!sm_manager_->db_.is_table(x->tab_name)) {
-            throw TableNotFoundError(x->tab_name);
-        }
     } else {
         // do nothing
     }

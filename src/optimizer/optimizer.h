@@ -62,9 +62,6 @@ class Optimizer {
         } else if (auto x = std::dynamic_pointer_cast<ast::CreateStaticCheckpoint>(query->parse)) {
             // Static Checkpoint
             return std::make_shared<OtherPlan>(T_StaticCheckpoint, std::string());
-        } else if (auto x = std::dynamic_pointer_cast<ast::LoadStmt>(query->parse)) {
-            // LOAD file INTO table
-            return std::make_shared<LoadPlan>(x->file_name, x->tab_name);
         } else {
             return planner_->do_planner(query, context);
         }

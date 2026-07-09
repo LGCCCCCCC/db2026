@@ -40,13 +40,6 @@ class InsertExecutor : public AbstractExecutor {
     };
 
     std::unique_ptr<RmRecord> Next() override {
-        // 2PL: 对表加意向排他锁（非 MVCC 模式下的并发控制）
-        if (context_ != nullptr && context_->txn_ != nullptr && context_->lock_mgr_ != nullptr &&
-            !is_mvcc_level(context_->txn_->get_isolation_level())) {
-            int tab_fd = fh_->GetFd();
-            context_->lock_mgr_->lock_IX_on_table(context_->txn_, tab_fd);
-        }
-
         // Make record buffer
         RmRecord rec(fh_->get_file_hdr().record_size);
         for (size_t i = 0; i < values_.size(); i++) {

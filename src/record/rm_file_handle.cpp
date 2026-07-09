@@ -20,8 +20,6 @@ std::unique_ptr<RmRecord> RmFileHandle::get_record(const Rid& rid, Context* cont
     // Todo:
     // 1. 获取指定记录所在的page handle
     // 2. 初始化一个指向RmRecord的指针（赋值其内部的data和size）
-    std::lock_guard<std::mutex> guard(latch_);
-    
     RmPageHandle page_handle = fetch_page_handle(rid.page_no);
     
     // 检查记录是否存在
@@ -53,8 +51,6 @@ Rid RmFileHandle::insert_record(char* buf, Context* context) {
     // 3. 将buf复制到空闲slot位置
     // 4. 更新page_handle.page_hdr中的数据结构
     // 注意考虑插入一条记录后页面已满的情况，需要更新file_hdr_.first_free_page_no
-    std::lock_guard<std::mutex> guard(latch_);
-    
     RmPageHandle page_handle = create_page_handle();
     
     // 2. 在page handle中找到空闲slot位置
@@ -85,8 +81,6 @@ Rid RmFileHandle::insert_record(char* buf, Context* context) {
  * @param {char*} buf 要插入记录的数据
  */
 void RmFileHandle::insert_record(const Rid& rid, char* buf) {
-    std::lock_guard<std::mutex> guard(latch_);
-    
     RmPageHandle page_handle = fetch_page_handle(rid.page_no);
     
     // 检查该位置是否已有记录
@@ -116,8 +110,6 @@ void RmFileHandle::delete_record(const Rid& rid, Context* context) {
     // 1. 获取指定记录所在的page handle
     // 2. 更新page_handle.page_hdr中的数据结构
     // 注意考虑删除一条记录后页面未满的情况，需要调用release_page_handle()
-    std::lock_guard<std::mutex> guard(latch_);
-    
     RmPageHandle page_handle = fetch_page_handle(rid.page_no);
     
     // 检查记录是否存在
@@ -153,8 +145,6 @@ void RmFileHandle::update_record(const Rid& rid, char* buf, Context* context) {
     // Todo:
     // 1. 获取指定记录所在的page handle
     // 2. 更新记录
-    std::lock_guard<std::mutex> guard(latch_);
-    
     RmPageHandle page_handle = fetch_page_handle(rid.page_no);
     
     // 检查记录是否存在

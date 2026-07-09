@@ -97,19 +97,15 @@ extern int yydebug;
     SNAPSHOT = 307,
     SERIALIZABLE = 308,
     STATIC_CHECKPOINT = 309,
-    LOAD = 310,
-    OUTPUT_FILE = 311,
-    OFF = 312,
-    LEQ = 313,
-    NEQ = 314,
-    GEQ = 315,
-    T_EOF = 316,
-    IDENTIFIER = 317,
-    VALUE_STRING = 318,
-    FILE_PATH = 319,
-    VALUE_INT = 320,
-    VALUE_FLOAT = 321,
-    VALUE_BOOL = 322
+    LEQ = 310,
+    NEQ = 311,
+    GEQ = 312,
+    T_EOF = 313,
+    IDENTIFIER = 314,
+    VALUE_STRING = 315,
+    VALUE_INT = 316,
+    VALUE_FLOAT = 317,
+    VALUE_BOOL = 318
   };
 #endif
 
