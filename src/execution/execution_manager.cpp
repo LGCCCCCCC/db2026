@@ -212,6 +212,176 @@ void QlManager::run_cmd_utility(std::shared_ptr<Plan> plan, txn_id_t *txn_id, Co
             context->session_isolation_level_ = IsolationLevel::SNAPSHOT_ISOLATION;  // SI
         } else if (x->isolation_level_ == ast::SV_ISOLATION_SERIALIZABLE) {
             context->session_isolation_level_ = IsolationLevel::SERIALIZABLE;
+        } else if (x->isolation_level_ == ast::SV_ISOLATION_READ_UNCOMMITTED) {
+            context->session_isolation_level_ = IsolationLevel::READ_UNCOMMITTED;
+        } else if (x->isolation_level_ == ast::SV_ISOLATION_READ_COMMITTED) {
+            context->session_isolation_level_ = IsolationLevel::READ_COMMITTED;
+        } else if (x->isolation_level_ == ast::SV_ISOLATION_REPEATABLE_READ) {
+            context->session_isolation_level_ = IsolationLevel::REPEATABLE_READ;
+        }
+    } else if(auto x = std::dynamic_pointer_cast<LoadPlan>(plan)) {
+        // LOAD file INTO table
+        run_load(x, context);
+    }
+}
+
+// 执行 LOAD file_name INTO table_name
+// CSV 格式：第一行为表头（列名），后续行为数据，字段以逗号分隔。
+// 根据目标表的列元数据类型进行转换并批量插入。
+void QlManager::run_load(std::shared_ptr<LoadPlan> plan, Context *context) {
+    const std::string &file_name = plan->file_name_;
+    const std::string &tab_name = plan->tab_name_;
+
+    TabMeta &tab = sm_manager_->db_.get_table(tab_name);
+    RmFileHandle *fh = sm_manager_->fhs_.at(tab_name).get();
+    const auto &cols = tab.cols;
+    int record_size = fh->get_file_hdr().record_size;
+
+    std::ifstream ifs(file_name);
+    if (!ifs.is_open()) {
+        throw RMDBError("LOAD: cannot open file " + file_name);
+    }
+
+    std::string line;
+    // 跳过表头行
+    if (!std::getline(ifs, line)) {
+        return;  // 空文件
+    }
+
+    // 预构建索引句柄列表，避免每行重复查找
+    std::vector<std::pair<IxIndexHandle*, const IndexMeta*>> index_handles;
+    for (const auto &index : tab.indexes) {
+        std::string ix_name = sm_manager_->get_ix_manager()->get_index_name(tab_name, index.cols);
+        index_handles.emplace_back(sm_manager_->ihs_.at(ix_name).get(), &index);
+    }
+
+    size_t line_no = 1;  // 数据行从 1 开始计数（表头已跳过）
+    while (std::getline(ifs, line)) {
+        line_no++;
+        if (line.empty()) {
+            continue;  // 跳过空行
+        }
+
+        // 按逗号切分字段
+        std::vector<std::string> fields;
+        fields.reserve(cols.size());
+        std::string field;
+        std::istringstream iss(line);
+        while (std::getline(iss, field, ',')) {
+            fields.push_back(field);
+        }
+
+        if (fields.size() != cols.size()) {
+            throw RMDBError("LOAD: field count mismatch at line " + std::to_string(line_no) +
+                            " in file " + file_name);
+        }
+
+        // 构造记录
+        RmRecord rec(record_size);
+        for (size_t i = 0; i < cols.size(); i++) {
+            const auto &col = cols[i];
+            const std::string &f = fields[i];
+            if (col.type == TYPE_INT) {
+                int val = std::stoi(f);
+                memcpy(rec.data + col.offset, &val, sizeof(int));
+            } else if (col.type == TYPE_FLOAT) {
+                float val = std::stof(f);
+                memcpy(rec.data + col.offset, &val, sizeof(float));
+            } else if (col.type == TYPE_STRING) {
+                // 字符串按 col.len 截断或补 0
+                memset(rec.data + col.offset, 0, col.len);
+                size_t copy_len = f.size() < (size_t)col.len ? f.size() : (size_t)col.len;
+                memcpy(rec.data + col.offset, f.data(), copy_len);
+            } else {
+                throw RMDBError("LOAD: unsupported column type at line " + std::to_string(line_no));
+            }
+        }
+
+        // 插入记录文件
+        Rid rid = fh->insert_record(rec.data, context);
+
+        // 插入索引
+        for (const auto &ih_pair : index_handles) {
+            IxIndexHandle *ih = ih_pair.first;
+            const IndexMeta *index = ih_pair.second;
+            char *key = new char[index->col_tot_len];
+            int offset = 0;
+            for (size_t j = 0; j < (size_t)index->col_num; j++) {
+                memcpy(key + offset, rec.data + index->cols[j].offset, index->cols[j].len);
+                offset += index->cols[j].len;
+            }
+            page_id_t insert_result = ih->insert_entry(key, rid, context->txn_);
+            delete[] key;
+            if (insert_result == IX_NO_PAGE) {
+                // 唯一性冲突：回滚已插入的记录和前面已插入的索引
+                fh->delete_record(rid, context);
+                for (const auto &rollback_pair : index_handles) {
+                    if (rollback_pair.first == ih) break;
+                    IxIndexHandle *rb_ih = rollback_pair.first;
+                    const IndexMeta *rb_index = rollback_pair.second;
+                    char *rb_key = new char[rb_index->col_tot_len];
+                    int rb_offset = 0;
+                    for (size_t m = 0; m < (size_t)rb_index->col_num; m++) {
+                        memcpy(rb_key + rb_offset, rec.data + rb_index->cols[m].offset, rb_index->cols[m].len);
+                        rb_offset += rb_index->cols[m].len;
+                    }
+                    rb_ih->delete_entry(rb_key, context->txn_);
+                    delete[] rb_key;
+                }
+                throw InternalError("LOAD: duplicate key violates unique index constraint at line " +
+                                    std::to_string(line_no));
+            }
+        }
+
+        // MVCC: 写写冲突检测与新版本创建
+        if (context->mvcc_mgr_ != nullptr && context->txn_ != nullptr &&
+            is_mvcc_level(context->txn_->get_isolation_level())) {
+            bool ok = context->mvcc_mgr_->check_insert_conflict(
+                tab_name, rid,
+                context->txn_->get_transaction_id(),
+                context->txn_->get_start_ts(),
+                context->txn_->get_active_at_begin());
+            if (!ok) {
+                // 回滚
+                for (const auto &ih_pair : index_handles) {
+                    IxIndexHandle *ih = ih_pair.first;
+                    const IndexMeta *index = ih_pair.second;
+                    char *key = new char[index->col_tot_len];
+                    int offset = 0;
+                    for (size_t j = 0; j < (size_t)index->col_num; j++) {
+                        memcpy(key + offset, rec.data + index->cols[j].offset, index->cols[j].len);
+                        offset += index->cols[j].len;
+                    }
+                    ih->delete_entry(key, context->txn_);
+                    delete[] key;
+                }
+                fh->delete_record(rid, context);
+                throw TransactionAbortException(context->txn_->get_transaction_id(),
+                                                AbortReason::WRITE_WRITE_CONFLICT);
+            }
+            context->mvcc_mgr_->create_version(tab_name, rid, rec,
+                                               context->txn_->get_transaction_id());
+        }
+
+        // 记录写操作到事务（用于回滚）
+        if (context->txn_ != nullptr) {
+            WriteRecord *wr = new WriteRecord(WType::INSERT_TUPLE, tab_name, rid);
+            context->txn_->append_write_record(wr);
+        }
+
+        // SSI 写记录（仅 SER 级别）
+        if (context->ssi_mgr_ != nullptr && context->txn_ != nullptr &&
+            is_ssi_level(context->txn_->get_isolation_level())) {
+            context->ssi_mgr_->add_write_record(
+                context->txn_->get_transaction_id(), tab_name, rid);
+        }
+
+        // WAL: 写 INSERT 日志
+        if (context->log_mgr_ != nullptr && context->txn_ != nullptr) {
+            InsertLogRecord log_rec(context->txn_->get_transaction_id(), rec, rid, tab_name);
+            log_rec.prev_lsn_ = context->txn_->get_prev_lsn();
+            lsn_t lsn = context->log_mgr_->add_log_to_buffer(&log_rec);
+            context->txn_->set_prev_lsn(lsn);
         }
     }
 }
@@ -292,10 +462,12 @@ void QlManager::select_from(std::unique_ptr<AbstractExecutor> executorTreeRoot, 
     }
 
     // 扫描成功完成（未抛出 abort），此时才写入 output.txt
-    std::fstream outfile;
-    outfile.open("output.txt", std::ios::out | std::ios::app);
-    outfile << file_buffer.str();
-    outfile.close();
+    if (context->output_file_on_) {
+        std::fstream outfile;
+        outfile.open("output.txt", std::ios::out | std::ios::app);
+        outfile << file_buffer.str();
+        outfile.close();
+    }
 
     // Print footer into buffer
     rec_printer.print_separator(context);
@@ -352,10 +524,12 @@ void QlManager::run_explain(std::shared_ptr<Plan> plan, Context *context) {
     }
     
     // Write to output.txt
-    std::fstream outfile;
-    outfile.open("output.txt", std::ios::out | std::ios::app);
-    outfile << output;
-    outfile.close();
+    if (context->output_file_on_) {
+        std::fstream outfile;
+        outfile.open("output.txt", std::ios::out | std::ios::app);
+        outfile << output;
+        outfile.close();
+    }
 }
 
 // 执行计划并收集统计信息

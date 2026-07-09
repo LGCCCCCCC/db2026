@@ -25,17 +25,19 @@ using namespace ast;
 WHERE UPDATE SET SELECT INT CHAR FLOAT INDEX AND JOIN ON EXIT HELP TXN_BEGIN TXN_COMMIT TXN_ABORT TXN_ROLLBACK ORDER_BY ENABLE_NESTLOOP ENABLE_SORTMERGE EXPLAIN ANALYZE
 COUNT MAX MIN SUM AVG AS GROUP HAVING UNION LIMIT
 TRANSACTION ISOLATION LEVEL SNAPSHOT SERIALIZABLE STATIC_CHECKPOINT
+READ UNCOMMITTED COMMITTED REPEATABLE
+LOAD OUTPUT_FILE OFF
 // non-keywords
 %token LEQ NEQ GEQ T_EOF
 
 // type-specific tokens
-%token <sv_str> IDENTIFIER VALUE_STRING
+%token <sv_str> IDENTIFIER VALUE_STRING FILE_PATH
 %token <sv_int> VALUE_INT
 %token <sv_float> VALUE_FLOAT
 %token <sv_bool> VALUE_BOOL
 
 // specify types for non-terminal symbol
-%type <sv_node> stmt dbStmt ddl dml txnStmt setStmt
+%type <sv_node> stmt dbStmt ddl dml txnStmt setStmt loadStmt
 %type <sv_field> field
 %type <sv_fields> fieldList
 %type <sv_type_len> type
@@ -99,6 +101,14 @@ stmt:
     |   dml
     |   txnStmt
     |   setStmt
+    |   loadStmt
+    ;
+
+loadStmt:
+        LOAD FILE_PATH INTO tbName
+    {
+        $$ = std::make_shared<LoadStmt>($2, $4);
+    }
     ;
 
 txnStmt:
@@ -143,6 +153,18 @@ setStmt:
     |   SET TRANSACTION ISOLATION LEVEL SERIALIZABLE
     {
         $$ = std::make_shared<SetIsolationLevelStmt>(SV_ISOLATION_SERIALIZABLE);
+    }
+    |   SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED
+    {
+        $$ = std::make_shared<SetIsolationLevelStmt>(SV_ISOLATION_READ_UNCOMMITTED);
+    }
+    |   SET TRANSACTION ISOLATION LEVEL READ COMMITTED
+    {
+        $$ = std::make_shared<SetIsolationLevelStmt>(SV_ISOLATION_READ_COMMITTED);
+    }
+    |   SET TRANSACTION ISOLATION LEVEL REPEATABLE READ
+    {
+        $$ = std::make_shared<SetIsolationLevelStmt>(SV_ISOLATION_REPEATABLE_READ);
     }
     ;
 

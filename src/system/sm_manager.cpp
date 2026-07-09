@@ -152,8 +152,10 @@ void SmManager::close_db() {
  */
 void SmManager::show_tables(Context* context) {
     std::fstream outfile;
-    outfile.open("output.txt", std::ios::out | std::ios::app);
-    outfile << "| Tables |\n";
+    if (context->output_file_on_) {
+        outfile.open("output.txt", std::ios::out | std::ios::app);
+        outfile << "| Tables |\n";
+    }
     RecordPrinter printer(1);
     printer.print_separator(context);
     printer.print_record({"Tables"}, context);
@@ -161,10 +163,14 @@ void SmManager::show_tables(Context* context) {
     for (auto &entry : db_.tabs_) {
         auto &tab = entry.second;
         printer.print_record({tab.name}, context);
-        outfile << "| " << tab.name << " |\n";
+        if (context->output_file_on_) {
+            outfile << "| " << tab.name << " |\n";
+        }
     }
     printer.print_separator(context);
-    outfile.close();
+    if (context->output_file_on_) {
+        outfile.close();
+    }
 }
 
 /**
@@ -445,16 +451,20 @@ void SmManager::show_index(const std::string& tab_name, Context* context) {
     
     // 打印索引信息到 output.txt
     std::fstream outfile;
-    outfile.open("output.txt", std::ios::out | std::ios::app);
+    if (context->output_file_on_) {
+        outfile.open("output.txt", std::ios::out | std::ios::app);
+    }
     
     for (const auto &index : tab.indexes) {
         // 输出格式: | table_name | unique | (col1,col2,...) |
-        outfile << "| " << tab_name << " | unique | (";
-        for (size_t i = 0; i < index.cols.size(); ++i) {
-            if (i > 0) outfile << ",";
-            outfile << index.cols[i].name;
+        if (context->output_file_on_) {
+            outfile << "| " << tab_name << " | unique | (";
+            for (size_t i = 0; i < index.cols.size(); ++i) {
+                if (i > 0) outfile << ",";
+                outfile << index.cols[i].name;
+            }
+            outfile << ") |\n";
         }
-        outfile << ") |\n";
         
         // 同时输出到客户端
         std::string output = "| " + tab_name + " | unique | (";
@@ -468,5 +478,7 @@ void SmManager::show_index(const std::string& tab_name, Context* context) {
         *(context->offset_) += output.length();
     }
     
-    outfile.close();
+    if (context->output_file_on_) {
+        outfile.close();
+    }
 }

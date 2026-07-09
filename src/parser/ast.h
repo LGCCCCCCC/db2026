@@ -49,7 +49,10 @@ enum SetKnobType {
 
 enum SvIsolationLevel {
     SV_ISOLATION_SNAPSHOT,
-    SV_ISOLATION_SERIALIZABLE
+    SV_ISOLATION_SERIALIZABLE,
+    SV_ISOLATION_READ_UNCOMMITTED,
+    SV_ISOLATION_READ_COMMITTED,
+    SV_ISOLATION_REPEATABLE_READ
 };
 
 // Base class for tree nodes
@@ -344,6 +347,15 @@ struct SetIsolationLevelStmt : public TreeNode {
     SvIsolationLevel isolation_level_;
 
     SetIsolationLevelStmt(SvIsolationLevel level) : isolation_level_(level) {}
+};
+
+// LOAD file_name INTO table_name
+struct LoadStmt : public TreeNode {
+    std::string file_name;
+    std::string tab_name;
+
+    LoadStmt(std::string file_name_, std::string tab_name_) :
+            file_name(std::move(file_name_)), tab_name(std::move(tab_name_)) {}
 };
 
 // Semantic value
