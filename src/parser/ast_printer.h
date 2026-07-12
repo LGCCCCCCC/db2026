@@ -13,6 +13,7 @@ See the Mulan PSL v2 for more details. */
 #include <cassert>
 #include <iostream>
 #include <map>
+#include <string>
 
 namespace ast {
 

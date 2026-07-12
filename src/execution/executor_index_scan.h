@@ -12,6 +12,7 @@ See the Mulan PSL v2 for more details. */
 
 #include <limits.h>
 #include <float.h>
+#include <string>
 
 #include "execution_defs.h"
 #include "execution_manager.h"

@@ -10,6 +10,7 @@ See the Mulan PSL v2 for more details. */
 
 #pragma once
 
+#include <string>
 #include "execution_defs.h"
 #include "common/common.h"
 #include "index/ix.h"

@@ -17,6 +17,7 @@ See the Mulan PSL v2 for more details. */
 #include "index/ix.h"
 #include "system/sm.h"
 #include <unordered_map>
+#include <string>
 
 /**
  * @brief 聚合键：用于 GROUP BY 的分组键

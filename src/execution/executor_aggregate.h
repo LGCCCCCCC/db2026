@@ -16,6 +16,7 @@ See the Mulan PSL v2 for more details. */
 #include "index/ix.h"
 #include "system/sm.h"
 #include <unordered_map>
+#include <string>
 
 struct AggregateKey {
     std::vector<Value> group_bys;
