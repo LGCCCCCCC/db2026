@@ -16,6 +16,8 @@ See the Mulan PSL v2 for more details. */
 #include "index/ix.h"
 #include "system/sm.h"
 #include <unordered_map>
+#include <unordered_set>
+#include <string>
 
 struct AggregateKey {
     std::vector<Value> group_bys;
@@ -58,8 +60,25 @@ struct AggregateKeyEqual {
 class AggregateHashTable {
 public:
     AggregateHashTable(const std::vector<AggType>& agg_types,
-                      const std::vector<Condition>& having_conds)
-        : agg_types_(agg_types), having_conds_(having_conds) {}
+                      const std::vector<Condition>& having_conds,
+                      const std::vector<bool>& is_distinct)
+        : agg_types_(agg_types), having_conds_(having_conds), is_distinct_(is_distinct) {}
+
+    // 根据 Value 的原始字节构造去重键（同一列类型固定，raw 字节唯一标识取值）
+    static std::string value_key(const Value& v) {
+        std::string key;
+        key.push_back(static_cast<char>(v.type));
+        if (v.raw != nullptr) {
+            key.append(v.raw->data, v.raw->size);
+        } else if (v.type == TYPE_INT) {
+            key.append(reinterpret_cast<const char*>(&v.int_val), sizeof(int));
+        } else if (v.type == TYPE_FLOAT) {
+            key.append(reinterpret_cast<const char*>(&v.float_val), sizeof(float));
+        } else if (v.type == TYPE_STRING) {
+            key.append(v.str_val);
+        }
+        return key;
+    }
 
     auto generateInitialAggregateValue(const AggregateValue& input) -> AggregateValue {
         std::vector<Value> values;
@@ -126,10 +145,31 @@ public:
         return {values, having_values};
     }
 
-    void combineAggregateValues(AggregateValue* result, const AggregateValue& input) {
+    // 判断 HAVING 的 distinct 聚合列在本分组内是否首次出现该值
+    bool having_distinct_admit(const AggregateKey& agg_key, size_t having_idx, const Value& v) {
+        if (having_idx >= having_conds_.size() || !having_conds_[having_idx].is_distinct) {
+            return true;
+        }
+        auto& seen = having_distinct_seen_[agg_key][having_idx];
+        std::string key = value_key(v);
+        if (seen.count(key)) {
+            return false;
+        }
+        seen.insert(std::move(key));
+        return true;
+    }
+
+    void combineAggregateValues(AggregateValue* result, const AggregateValue& input,
+                                const AggregateKey& agg_key) {
         for (std::size_t i = 0; i < agg_types_.size(); i++) {
             switch (agg_types_[i]) {
                 case AGG_COUNT:
+                    // DISTINCT COUNT：仅当该值在本分组内首次出现时才计数
+                    if (i < is_distinct_.size() && is_distinct_[i]) {
+                        if (!distinct_admit(agg_key, i, input.values[i])) {
+                            break;
+                        }
+                    }
                     result->values[i].int_val += 1;
                     memcpy(result->values[i].raw->data, &result->values[i].int_val, sizeof(int));
                     break;
@@ -177,22 +217,21 @@ public:
                 }
                 case AGG_SUM:
                 case AGG_AVG: {
+                    // 用 binary64（double）累加，避免 binary32 多次舍入误差
                     auto& lhs = result->values[i];
                     const auto& rhs = input.values[i];
-                    if (lhs.type == TYPE_INT && rhs.type == TYPE_INT) {
-                        lhs.int_val += rhs.int_val;
-                        memcpy(lhs.raw->data, &lhs.int_val, sizeof(int));
-                    } else {
-                        float lhs_val = (lhs.type == TYPE_INT) ? (float)lhs.int_val : lhs.float_val;
-                        float rhs_val = (rhs.type == TYPE_INT) ? (float)rhs.int_val : rhs.float_val;
-                        lhs_val += rhs_val;
-                        lhs.set_float(lhs_val);
-                        lhs.type = TYPE_FLOAT;
-                        if (lhs.raw == nullptr || lhs.raw->size != sizeof(float)) {
-                            lhs.raw = std::make_shared<RmRecord>(sizeof(float));
-                        }
-                        memcpy(lhs.raw->data, &lhs_val, sizeof(float));
+                    double dsum = double_sums_[agg_key][i] +
+                                  ((rhs.type == TYPE_INT) ? static_cast<double>(rhs.int_val)
+                                                          : static_cast<double>(rhs.float_val));
+                    double_sums_[agg_key][i] = dsum;
+                    // 中间写入 result->values[i]：binary32 近似表示，最终输出时用 double 再舍入
+                    float tmp = static_cast<float>(dsum);
+                    lhs.set_float(tmp);
+                    lhs.type = TYPE_FLOAT;
+                    if (lhs.raw == nullptr || lhs.raw->size != sizeof(float)) {
+                        lhs.raw = std::make_shared<RmRecord>(sizeof(float));
                     }
+                    memcpy(lhs.raw->data, &tmp, sizeof(float));
                     break;
                 }
                 case AGG_COL:
@@ -203,6 +242,10 @@ public:
         for (std::size_t i = 0; i < having_conds_.size(); i++) {
             switch (having_conds_[i].agg_type) {
                 case AGG_COUNT:
+                    // HAVING 中 COUNT(DISTINCT ...)：仅首次出现才计数
+                    if (!having_distinct_admit(agg_key, i, input.having_values[i])) {
+                        break;
+                    }
                     result->having_values[i].int_val += 1;
                     memcpy(result->having_values[i].raw->data, &result->having_values[i].int_val, sizeof(int));
                     break;
@@ -277,8 +320,45 @@ public:
         }
     }
 
+    // 判断某个 distinct 聚合列在该分组内是否首次出现该值；首次出现返回 true 并登记。
+    // 非 distinct 聚合恒返回 true。
+    bool distinct_admit(const AggregateKey& agg_key, size_t agg_idx, const Value& v) {
+        if (agg_idx >= is_distinct_.size() || !is_distinct_[agg_idx]) {
+            return true;
+        }
+        auto& seen = distinct_seen_[agg_key][agg_idx];
+        std::string key = value_key(v);
+        if (seen.count(key)) {
+            return false;
+        }
+        seen.insert(std::move(key));
+        return true;
+    }
+
     void insertCombine(const AggregateKey& agg_key, const AggregateValue& agg_val) {
         if (hash_table_.count(agg_key) == 0) {
+            // 登记 SELECT distinct 值（首行）
+            for (size_t i = 0; i < agg_types_.size(); ++i) {
+                if (i < is_distinct_.size() && is_distinct_[i]) {
+                    distinct_seen_[agg_key][i].insert(value_key(agg_val.values[i]));
+                }
+            }
+            // 登记 HAVING distinct 值（首行）
+            for (size_t i = 0; i < having_conds_.size(); ++i) {
+                if (having_conds_[i].is_distinct) {
+                    having_distinct_seen_[agg_key][i].insert(value_key(agg_val.having_values[i]));
+                }
+            }
+            // 初始化 SUM/AVG 的 binary64 累加和
+            std::vector<double> dsum(agg_types_.size(), 0.0);
+            for (size_t i = 0; i < agg_types_.size(); ++i) {
+                if (agg_types_[i] == AGG_SUM || agg_types_[i] == AGG_AVG) {
+                    const auto& v = agg_val.values[i];
+                    dsum[i] = (v.type == TYPE_INT) ? static_cast<double>(v.int_val)
+                                                  : static_cast<double>(v.float_val);
+                }
+            }
+            double_sums_[agg_key] = std::move(dsum);
             hash_table_.emplace(agg_key, generateInitialAggregateValue(agg_val));
             insertion_order_.push_back(agg_key);  // 记录插入顺序
             
@@ -291,7 +371,7 @@ public:
             }
             avg_counts_[agg_key] = counts;
         } else {
-            combineAggregateValues(&hash_table_[agg_key], agg_val);
+            combineAggregateValues(&hash_table_[agg_key], agg_val, agg_key);
             
             // 更新 AVG 计数
             for (size_t i = 0; i < agg_types_.size(); ++i) {
@@ -306,8 +386,17 @@ public:
     std::unordered_map<AggregateKey, AggregateValue, AggregateKeyHash, AggregateKeyEqual> hash_table_;
     std::unordered_map<AggregateKey, std::vector<int>, AggregateKeyHash, AggregateKeyEqual> avg_counts_;  // AVG 的计数
     std::vector<AggregateKey> insertion_order_;  // 保持插入顺序
+    // SUM / AVG 的 binary64 中间累加和（每个 key 一个 vector，与 agg_types_ 对齐）
+    std::unordered_map<AggregateKey, std::vector<double>, AggregateKeyHash, AggregateKeyEqual> double_sums_;
+    // 每个分组、每个 distinct 聚合列已见过的取值集合（用于 COUNT(DISTINCT)）
+    std::unordered_map<AggregateKey, std::unordered_map<int, std::unordered_set<std::string>>,
+                       AggregateKeyHash, AggregateKeyEqual> distinct_seen_;
+    // HAVING 中 distinct 聚合列已见过的取值集合
+    std::unordered_map<AggregateKey, std::unordered_map<int, std::unordered_set<std::string>>,
+                       AggregateKeyHash, AggregateKeyEqual> having_distinct_seen_;
     const std::vector<AggType>& agg_types_;
     const std::vector<Condition>& having_conds_;
+    const std::vector<bool>& is_distinct_;
 };
 
 class AggregateExecutor : public AbstractExecutor {
@@ -320,6 +409,7 @@ private:
     std::vector<int> having_col_indices_;     // having条件使用的列索引
     std::vector<AggType> agg_types_;
     std::vector<Condition> having_conds_;
+    std::vector<bool> is_distinct_;           // 每个聚合列是否 DISTINCT
     std::vector<int> group_by_indices_;       // group by列的索引
     size_t len_;
     Rid rid_;
@@ -336,12 +426,18 @@ public:
                      const std::vector<TabCol>& group_bys,
                      std::vector<Condition> having_conds,
                      const std::vector<std::string>& col_aliases,
+                     std::vector<bool> is_distinct,
                      Context* context)
         : prev_(std::move(prev)),
           agg_types_(std::move(agg_types)),
           having_conds_(std::move(having_conds)),
-          ht_(agg_types_, having_conds_)
+          is_distinct_(std::move(is_distinct)),
+          ht_(agg_types_, having_conds_, is_distinct_)
     {
+        // 保证 is_distinct_ 与 agg_types_ 对齐
+        if (is_distinct_.size() != agg_types_.size()) {
+            is_distinct_.assign(agg_types_.size(), false);
+        }
         cols_ = prev_->cols();
         
         len_ = 0;
@@ -722,18 +818,21 @@ public:
                     memcpy(record->data + offset, &value.int_val, sel_cols_[i].len);
                 } else if (agg_types_[i] == AGG_AVG) {
                     int count = ht_.avg_counts_[current_key][i];
-                    float avg_value;
-                    if (value.type == TYPE_INT) {
-                        avg_value = (float)value.int_val / count;
-                    } else {
-                        avg_value = value.float_val / count;
-                    }
-                    memcpy(record->data + offset, &avg_value, sizeof(float));
+                    double avg_value = ht_.double_sums_[current_key][i] / count;
+                    float avg_f = static_cast<float>(avg_value);
+                    memcpy(record->data + offset, &avg_f, sizeof(float));
                 } else {
                     if (value.type == TYPE_INT) {
                         memcpy(record->data + offset, value.raw->data, sel_cols_[i].len);
                     } else if (value.type == TYPE_FLOAT) {
-                        memcpy(record->data + offset, value.raw->data, sel_cols_[i].len);
+                        // SUM(FLOAT)：用 binary64 累加和，最后在输出时舍入为 binary32
+                        if (agg_types_[i] == AGG_SUM) {
+                            double dsum = ht_.double_sums_[current_key][i];
+                            float sum_f = static_cast<float>(dsum);
+                            memcpy(record->data + offset, &sum_f, sizeof(float));
+                        } else {
+                            memcpy(record->data + offset, value.raw->data, sel_cols_[i].len);
+                        }
                     } else if (value.type == TYPE_STRING) {
                         memcpy(record->data + offset, value.raw->data, sel_cols_[i].len);
                     }

@@ -44,7 +44,7 @@ class QlManager {
     void run_explain(std::shared_ptr<Plan> plan, Context *context);
     void select_from(std::unique_ptr<AbstractExecutor> executorTreeRoot, std::vector<TabCol> sel_cols,
                         Context *context);
-    void run_load(std::shared_ptr<LoadPlan> plan, Context *context);
+    void run_load(std::shared_ptr<LoadPlan> plan, Context *context, txn_id_t *txn_id = nullptr);
 
     void run_dml(std::unique_ptr<AbstractExecutor> exec);
 

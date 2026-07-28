@@ -159,6 +159,7 @@ struct Condition {
     AggType agg_type;    // 聚合类型
     TabCol lhs_col;      // left-hand side column
     CompOp op;           // comparison operator
+    bool is_distinct = false;  // 聚合是否 DISTINCT（HAVING 中 COUNT(DISTINCT ...) 时使用）
     bool is_rhs_val;     // true if right-hand side is a value (not a column)
     TabCol rhs_col;      // right-hand side column
     Value rhs_val;       // right-hand side value

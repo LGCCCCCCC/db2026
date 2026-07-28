@@ -189,7 +189,8 @@ class AggregatePlan : public Plan
                      std::vector<AggType> agg_types,
                      std::vector<TabCol> group_bys,
                      std::vector<Condition> havings,
-                     std::vector<std::string> col_aliases = {})
+                     std::vector<std::string> col_aliases = {},
+                     std::vector<bool> is_distinct = {})
         {
             Plan::tag = tag;
             subplan_ = std::move(subplan);
@@ -198,6 +199,11 @@ class AggregatePlan : public Plan
             group_bys_ = std::move(group_bys);
             havings_ = std::move(havings);
             col_aliases_ = std::move(col_aliases);
+            is_distinct_ = std::move(is_distinct);
+            // 若未提供 distinct 信息，默认全部为非 distinct
+            if (is_distinct_.empty()) {
+                is_distinct_.assign(agg_types_.size(), false);
+            }
         }
         ~AggregatePlan(){}
         std::shared_ptr<Plan> subplan_;
@@ -206,6 +212,7 @@ class AggregatePlan : public Plan
         std::vector<TabCol> group_bys_;
         std::vector<Condition> havings_;
         std::vector<std::string> col_aliases_;
+        std::vector<bool> is_distinct_;
 };
 
 // LIMIT 计划节点

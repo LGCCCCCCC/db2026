@@ -32,6 +32,8 @@ class Query{
     std::vector<std::string> col_aliases;
     // 聚合类型（对应每个投影列）
     std::vector<AggType> agg_types;
+    // 聚合是否为 DISTINCT（对应每个投影列，与 agg_types 一一对应）
+    std::vector<bool> agg_is_distinct;
     // GROUP BY列
     std::vector<TabCol> group_by_cols;
     // HAVING条件

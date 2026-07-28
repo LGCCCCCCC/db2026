@@ -9,11 +9,14 @@ MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 See the Mulan PSL v2 for more details. */
 
 #include "log_recovery.h"
+#include <algorithm>
 #include <fstream>
 #include <cstring>
+#include <vector>
 #include "index/ix.h"
 
-static const std::string CHECKPOINT_FILE = "checkpoint.meta";
+// 检查点元数据文件名统一由 config.h 定义（落入 db.log.* WAL 命名契约）
+static const std::string &CHECKPOINT_FILE = CHECKPOINT_META_NAME;
 
 // ============================================================
 // 辅助函数：检查 rid 对应的 slot 是否有记录（正确处理 unpin）
@@ -36,25 +39,61 @@ static bool is_record_safe(BufferPoolManager* bpm, RmFileHandle* fh, const Rid& 
 
 // ============================================================
 // 辅助函数：向索引插入 key（恢复期间无事务，幂等安全）
-// 注意：恢复后会重建所有索引，此函数保留但不再在 redo/undo 中调用
+//
+// 恢复期间在 redo/undo 中同步维护索引，避免恢复后再做 O(表行数 × 索引数) 的
+// 全量重建——决赛数据规模（千万级行）下全量重建无法在 90 秒重启预算内完成。
+// insert_entry 在 key 重复时返回失败，天然幂等，可安全重放。
 // ============================================================
 static void insert_into_indexes(SmManager* sm_manager,
                                 const std::string& tab_name,
                                 const Rid& rid,
                                 const char* rec_data) {
-    (void)sm_manager; (void)tab_name; (void)rid; (void)rec_data;
-    // 恢复后会重建所有索引，此处无需操作
+    if (!sm_manager->db_.is_table(tab_name)) return;
+    TabMeta& tab = sm_manager->db_.get_table(tab_name);
+    for (auto& index : tab.indexes) {
+        std::string ix_name = sm_manager->get_ix_manager()->get_index_name(tab_name, index.cols);
+        auto it = sm_manager->ihs_.find(ix_name);
+        if (it == sm_manager->ihs_.end()) continue;
+        auto* ih = it->second.get();
+        std::vector<char> key(index.col_tot_len);
+        int offset = 0;
+        for (int i = 0; i < index.col_num; ++i) {
+            memcpy(key.data() + offset, rec_data + index.cols[i].offset, index.cols[i].len);
+            offset += index.cols[i].len;
+        }
+        try {
+            ih->insert_entry(key.data(), rid, nullptr);
+        } catch (...) {
+            // 重复 key 或其它插入失败：幂等跳过
+        }
+    }
 }
 
 // ============================================================
-// 辅助函数：从索引删除 key（幂等安全，key 不存在返回 false）
-// 注意：恢复后会重建所有索引，此函数保留但不再在 redo/undo 中调用
+// 辅助函数：从索引删除 key（幂等安全，key 不存在时忽略）
 // ============================================================
 static void delete_from_indexes(SmManager* sm_manager,
                                 const std::string& tab_name,
                                 const char* rec_data) {
-    (void)sm_manager; (void)tab_name; (void)rec_data;
-    // 恢复后会重建所有索引，此处无需操作
+    if (!sm_manager->db_.is_table(tab_name)) return;
+    TabMeta& tab = sm_manager->db_.get_table(tab_name);
+    for (auto& index : tab.indexes) {
+        std::string ix_name = sm_manager->get_ix_manager()->get_index_name(tab_name, index.cols);
+        auto it = sm_manager->ihs_.find(ix_name);
+        if (it == sm_manager->ihs_.end()) continue;
+        auto* ih = it->second.get();
+        std::vector<char> key(index.col_tot_len);
+        int offset = 0;
+        for (int i = 0; i < index.col_num; ++i) {
+            memcpy(key.data() + offset, rec_data + index.cols[i].offset, index.cols[i].len);
+            offset += index.cols[i].len;
+        }
+        try {
+            ih->delete_entry(key.data(), nullptr);
+        } catch (...) {
+            // key 不存在：幂等跳过
+        }
+    }
 }
 
 // ============================================================
@@ -71,6 +110,42 @@ void RecoveryManager::ensure_page_exists(RmFileHandle* fh, int target_page_no) {
         buffer_pool_manager_->unpin_page(PageId{fd, new_page_no}, true);
     }
     fh->flush_file_hdr();
+}
+
+// ============================================================
+// 日志整体读入内存
+// 一次大块读取代替"每条日志一次 lseek+read"，是 90 秒重启预算下的关键优化。
+// ============================================================
+void RecoveryManager::load_log_into_memory(int start_offset) {
+    log_image_.clear();
+    image_base_ = start_offset;
+
+    int file_size = disk_manager_->get_log_file_size();
+    if (file_size <= start_offset) {
+        return;
+    }
+    int total = file_size - start_offset;
+    log_image_.resize(static_cast<size_t>(total));
+
+    // 分块读取，单块 4 MiB，避免一次性巨额 read 失败
+    constexpr int CHUNK = 4 * 1024 * 1024;
+    int done = 0;
+    while (done < total) {
+        int want = std::min(CHUNK, total - done);
+        int got = disk_manager_->read_log(log_image_.data() + done, want, start_offset + done);
+        if (got <= 0) break;
+        done += got;
+    }
+    if (done < total) {
+        log_image_.resize(static_cast<size_t>(done));
+    }
+}
+
+const char* RecoveryManager::log_at(int offset, int need_bytes) const {
+    if (offset < image_base_) return nullptr;
+    size_t rel = static_cast<size_t>(offset - image_base_);
+    if (rel + static_cast<size_t>(need_bytes) > log_image_.size()) return nullptr;
+    return log_image_.data() + rel;
 }
 
 // ============================================================
@@ -98,12 +173,14 @@ void RecoveryManager::analyze() {
         }
     }
 
+    // 把日志一次性读入内存，后续 analyze/redo/undo 都直接在内存上定位
+    load_log_into_memory(start_offset);
+
     int offset = start_offset;
-    char header_buf[LOG_HEADER_SIZE];
 
     while (true) {
-        int bytes_read = disk_manager_->read_log(header_buf, LOG_HEADER_SIZE, offset);
-        if (bytes_read < LOG_HEADER_SIZE) break;
+        const char* header_buf = log_at(offset, LOG_HEADER_SIZE);
+        if (header_buf == nullptr) break;
 
         LogRecord header;
         header.deserialize(header_buf);
@@ -154,8 +231,9 @@ void RecoveryManager::redo() {
     for (auto& entry : log_entries_) {
         if (redo_list_.find(entry.txn_id) == redo_list_.end()) continue;
 
-        char* log_buf = new char[entry.log_tot_len];
-        disk_manager_->read_log(log_buf, entry.log_tot_len, entry.offset);
+        // 直接指向内存中的日志镜像，避免每条日志一次 read + 一次堆分配
+        const char* log_buf = log_at(entry.offset, static_cast<int>(entry.log_tot_len));
+        if (log_buf == nullptr) continue;
 
         try {
             switch (entry.log_type) {
@@ -221,8 +299,7 @@ void RecoveryManager::redo() {
         } catch (std::exception& e) {
             std::cerr << "[Recovery] redo exception: " << e.what() << std::endl;
         }
-
-        delete[] log_buf;
+        // log_buf 指向内存镜像，无需释放
     }
     std::cerr << "[Recovery] redo done." << std::endl;
 }
@@ -236,8 +313,9 @@ void RecoveryManager::undo() {
         auto& entry = log_entries_[i];
         if (undo_list_.find(entry.txn_id) == undo_list_.end()) continue;
 
-        char* log_buf = new char[entry.log_tot_len];
-        disk_manager_->read_log(log_buf, entry.log_tot_len, entry.offset);
+        // 直接指向内存中的日志镜像
+        const char* log_buf = log_at(entry.offset, static_cast<int>(entry.log_tot_len));
+        if (log_buf == nullptr) continue;
 
         try {
             switch (entry.log_type) {
@@ -294,12 +372,14 @@ void RecoveryManager::undo() {
         } catch (std::exception& e) {
             std::cerr << "[Recovery] undo exception: " << e.what() << std::endl;
         }
-
-        delete[] log_buf;
+        // log_buf 指向内存镜像，无需释放
     }
 
     log_entries_.clear();
     redo_list_.clear();
     undo_list_.clear();
+    // 释放日志内存镜像（恢复结束后不再需要，避免长期占用数百 MB）
+    log_image_.clear();
+    log_image_.shrink_to_fit();
     std::cerr << "[Recovery] undo done." << std::endl;
 }

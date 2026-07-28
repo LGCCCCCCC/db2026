@@ -11,9 +11,10 @@ See the Mulan PSL v2 for more details. */
 #include "storage/disk_manager.h"
 
 #include <assert.h>    // for assert
+#include <errno.h>     // for errno / EINTR
 #include <string.h>    // for memset
 #include <sys/stat.h>  // for stat
-#include <unistd.h>    // for lseek
+#include <unistd.h>    // for lseek / fdatasync
 
 #include "defs.h"
 
@@ -258,11 +259,35 @@ void DiskManager::write_log(char *log_data, int size) {
     if (log_fd_ == -1) {
         log_fd_ = open_file(LOG_FILE_NAME);
     }
-
-    // write from the file_end
-    lseek(log_fd_, 0, SEEK_END);
-    ssize_t bytes_write = write(log_fd_, log_data, size);
-    if (bytes_write != size) {
-        throw UnixError();
+    if (size <= 0) {
+        return;   // 零字节写入不构成有效稳定化证据，直接跳过
     }
+
+    // write from the file_end；必须循环写出，防止短写
+    lseek(log_fd_, 0, SEEK_END);
+    ssize_t written = 0;
+    while (written < size) {
+        ssize_t w = write(log_fd_, log_data + written, size - written);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            throw UnixError();
+        }
+        written += w;
+    }
+}
+
+/**
+ * @description: 对 WAL 文件执行 fdatasync，把此前的正字节写入稳定化到磁盘。
+ * 决赛审计契约要求：同一 ACK 窗口内先在 WAL 上产生返回值 > 0 的新写入，
+ * 再由作用于同一存储对象的可核验同步操作覆盖该写入。
+ */
+bool DiskManager::sync_log() {
+    if (log_fd_ == -1) {
+        return false;
+    }
+    while (fdatasync(log_fd_) != 0) {
+        if (errno == EINTR) continue;
+        return false;
+    }
+    return true;
 }

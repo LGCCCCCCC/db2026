@@ -279,6 +279,7 @@ class Portal
                 x->group_bys_,
                 x->havings_,
                 x->col_aliases_,
+                x->is_distinct_,
                 context
             );
         } else if(auto x = std::dynamic_pointer_cast<UnionPlan>(plan)) {

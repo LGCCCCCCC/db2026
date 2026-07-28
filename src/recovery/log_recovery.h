@@ -49,10 +49,21 @@ public:
 private:
     // 确保记录文件中 target_page_no 对应的页面存在，正确处理 pin/unpin
     void ensure_page_exists(RmFileHandle* fh, int target_page_no);
+
+    // 一次性把日志文件从 start_offset 起读入内存，避免 analyze/redo/undo
+    // 对每条日志各做一次 lseek+read 系统调用（千万级日志下是主要瓶颈）。
+    void load_log_into_memory(int start_offset);
+    // 返回文件偏移 offset 处的日志起始指针；越界返回 nullptr。
+    const char* log_at(int offset, int need_bytes) const;
+
     LogBuffer buffer_;
     DiskManager* disk_manager_;
     BufferPoolManager* buffer_pool_manager_;
     SmManager* sm_manager_;
+
+    // 内存中的日志镜像：log_image_ 对应文件区间 [image_base_, image_base_+size)
+    std::vector<char> log_image_;
+    int image_base_ = 0;
     
     // 恢复过程中的状态
     std::set<txn_id_t> redo_list_;       // 已提交事务（需要redo）

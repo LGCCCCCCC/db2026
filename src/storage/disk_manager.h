@@ -69,6 +69,11 @@ class DiskManager {
 
     void write_log(char *log_data, int size);
 
+    // 对 WAL 文件执行可核验的稳定化操作（fdatasync）。
+    // 决赛强制要求：COMMIT 成功应答前，对应 commit record 必须已被同一 ACK 窗口内的
+    // 稳定化操作覆盖。返回 true 表示同步成功。
+    bool sync_log();
+
     void SetLogFd(int log_fd) { log_fd_ = log_fd; }
 
     int GetLogFd() { return log_fd_; }

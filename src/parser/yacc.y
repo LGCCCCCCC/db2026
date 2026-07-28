@@ -23,7 +23,7 @@ using namespace ast;
 // keywords
 %token SHOW TABLES CREATE TABLE DROP DESC INSERT INTO VALUES DELETE FROM ASC ORDER BY
 WHERE UPDATE SET SELECT INT CHAR FLOAT INDEX AND JOIN ON EXIT HELP TXN_BEGIN TXN_COMMIT TXN_ABORT TXN_ROLLBACK ORDER_BY ENABLE_NESTLOOP ENABLE_SORTMERGE EXPLAIN ANALYZE
-COUNT MAX MIN SUM AVG AS GROUP HAVING UNION LIMIT
+COUNT MAX MIN SUM AVG AS GROUP HAVING UNION LIMIT DISTINCT
 TRANSACTION ISOLATION LEVEL SNAPSHOT SERIALIZABLE STATIC_CHECKPOINT
 READ UNCOMMITTED COMMITTED REPEATABLE
 LOAD OUTPUT_FILE OFF
@@ -630,6 +630,14 @@ select_item:
     |   COUNT '(' col ')' asClause
     {
         $$ = std::make_shared<BoundExpr>(std::move($3), AGG_COUNT, std::move($5));
+    }
+    |   COUNT '(' DISTINCT col ')' asClause
+    {
+        $$ = std::make_shared<BoundExpr>(std::move($4), AGG_COUNT, std::move($6), true);
+    }
+    |   COUNT '(' DISTINCT '(' col ')' ')' asClause
+    {
+        $$ = std::make_shared<BoundExpr>(std::move($5), AGG_COUNT, std::move($8), true);
     }
     |   MAX '(' col ')' asClause
     {

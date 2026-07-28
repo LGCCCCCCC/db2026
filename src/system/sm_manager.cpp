@@ -15,9 +15,12 @@ See the Mulan PSL v2 for more details. */
 
 #include <fstream>
 
+#include <algorithm>
+
 #include "index/ix.h"
 #include "record/rm.h"
 #include "record_printer.h"
+#include "net/wire_response.h"
 
 /**
  * @description: 判断是否为一个文件夹
@@ -151,6 +154,30 @@ void SmManager::close_db() {
  * @param {Context*} context 
  */
 void SmManager::show_tables(Context* context) {
+    // Wire Protocol 路径：以 META -> ROW* -> RESULT_END 返回类型化结果。
+    // 启动/重启测活会精确执行 "show tables"，空库返回 0 行是有效结果。
+    if (context->wire_stream_ != nullptr) {
+        std::vector<ColMeta> cols(1);
+        cols[0].tab_name = "";
+        cols[0].name = "Tables";
+        cols[0].type = TYPE_STRING;
+        cols[0].len = 64;
+        cols[0].offset = 0;
+        cols[0].index = false;
+        context->wire_stream_->send_meta(cols);
+        uint64_t n = 0;
+        for (auto &entry : db_.tabs_) {
+            char row[64];
+            memset(row, 0, sizeof(row));
+            const std::string &nm = entry.second.name;
+            memcpy(row, nm.data(), std::min(nm.size(), sizeof(row) - 1));
+            context->wire_stream_->send_row(cols, row);
+            n++;
+        }
+        context->wire_stream_->send_result_end(n);
+        return;
+    }
+
     std::fstream outfile;
     if (context->output_file_on_) {
         outfile.open("output.txt", std::ios::out | std::ios::app);

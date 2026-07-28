@@ -62,7 +62,8 @@ class IndexScanExecutor : public AbstractExecutor {
     
     constexpr static int int_min_ = INT32_MIN;
     constexpr static int int_max_ = INT32_MAX;
-    constexpr static float float_min_ = FLT_MIN;
+    // 下界必须是最负的浮点值：FLT_MIN 是最小正规格化正数，会漏掉负值/0，需用 -FLT_MAX
+    constexpr static float float_min_ = -FLT_MAX;
     constexpr static float float_max_ = FLT_MAX;
     
     // 根据不同的列值类型设置不同的最大值
@@ -113,16 +114,25 @@ class IndexScanExecutor : public AbstractExecutor {
         }
         
         // 类型兼容性检查（支持INT和FLOAT互转）
+        int cmp;
         if (lhs_col->type != rhs_type) {
             if ((lhs_col->type == TYPE_INT || lhs_col->type == TYPE_FLOAT) &&
                 (rhs_type == TYPE_INT || rhs_type == TYPE_FLOAT)) {
-                // INT和FLOAT可以互相比较
+                // INT/FLOAT 混合比较：统一按 float 数值比较，
+                // 不能用同一 ColType 去解释两边不同类型的原始字节。
+                float lv = (lhs_col->type == TYPE_INT)
+                               ? static_cast<float>(*reinterpret_cast<const int*>(lhs_data))
+                               : *reinterpret_cast<const float*>(lhs_data);
+                float rv = (rhs_type == TYPE_INT)
+                               ? static_cast<float>(*reinterpret_cast<const int*>(rhs_data))
+                               : *reinterpret_cast<const float*>(rhs_data);
+                cmp = (lv < rv) ? -1 : ((lv > rv) ? 1 : 0);
             } else {
                 throw IncompatibleTypeError(coltype2str(lhs_col->type), coltype2str(rhs_type));
             }
+        } else {
+            cmp = ix_compare(lhs_data, rhs_data, lhs_col->type, lhs_col->len);
         }
-        
-        int cmp = ix_compare(lhs_data, rhs_data, lhs_col->type, lhs_col->len);
         switch (cond.op) {
             case OP_EQ: return cmp == 0;
             case OP_NE: return cmp != 0;

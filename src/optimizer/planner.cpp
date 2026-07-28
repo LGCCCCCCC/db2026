@@ -266,7 +266,8 @@ std::shared_ptr<Plan> Planner::physical_optimization(std::shared_ptr<Query> quer
             query->agg_types,
             query->group_by_cols,
             query->having_conds,
-            query->col_aliases
+            query->col_aliases,
+            query->agg_is_distinct
         );
     }
     

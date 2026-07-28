@@ -434,6 +434,9 @@ public:
     
     lsn_t add_log_to_buffer(LogRecord* log_record);
     void flush_log_to_disk();
+    // 把日志缓冲区写出并对 WAL 执行 fdatasync（COMMIT 应答前必须调用）。
+    // 决赛持久化审计契约：先正字节写入，再同步同一存储对象。
+    void flush_and_sync();
 
     LogBuffer* get_log_buffer() { return &log_buffer_; }
     

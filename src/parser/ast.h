@@ -219,9 +219,10 @@ struct BoundExpr : public TreeNode {
     std::shared_ptr<Col> col;
     AggType type;
     std::string alias;  // 别名
+    bool is_distinct;   // 是否为 DISTINCT 聚合（如 COUNT(DISTINCT col)）
 
-    BoundExpr(std::shared_ptr<Col> col_, AggType type_, std::string alias_ = "")
-        : col(std::move(col_)), type(type_), alias(std::move(alias_)) {}
+    BoundExpr(std::shared_ptr<Col> col_, AggType type_, std::string alias_ = "", bool is_distinct_ = false)
+        : col(std::move(col_)), type(type_), alias(std::move(alias_)), is_distinct(is_distinct_) {}
 };
 
 struct HavingExpr : public TreeNode {

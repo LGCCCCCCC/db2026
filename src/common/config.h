@@ -13,6 +13,7 @@ See the Mulan PSL v2 for more details. */
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <string>
 
 #define BUFFER_LENGTH 8192
 
@@ -49,6 +50,12 @@ using timestamp_t = int64_t;  // timestamp type, used for transaction concurrenc
 
 // log file
 static const std::string LOG_FILE_NAME = "db.log";
+
+// 检查点元数据文件。
+// 决赛 WAL 命名契约只承认数据库目录下的 db.log、具有非空后缀的 db.log.* 分片，
+// 以及 wal/ 子目录中的普通文件；其它同级文件不属于 WAL 命名空间。
+// 因此检查点元信息使用 db.log.ckpt 这一 db.log.* 形式的名字。
+static const std::string CHECKPOINT_META_NAME = "db.log.ckpt";
 
 // replacer
 static const std::string REPLACER_TYPE = "LRU";

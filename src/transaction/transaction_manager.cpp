@@ -65,17 +65,21 @@ void TransactionManager::commit(Transaction* txn, LogManager* log_manager) {
         return;
     }
     
-    // WAL: 写COMMIT日志（组提交：不在每次 commit 时刷盘）
-    // 性能关键：百万级单条 insert 自动提交时，逐条 flush_log_to_disk() 会产生百万次
-    // write() 系统调用，是装载阶段超时的主要原因之一。改为组提交——日志在缓冲区写满时
-    // 自动刷盘（add_log_to_buffer 内），并在受控的 crash/关机路径（rmdb.cpp 的 "crash"
-    // 命令、SIGINT/SIGTERM、静态检查点）统一刷盘，从而保证本测试 crash 模型下已提交事务
-    // 的日志在退出前已落盘，恢复正确性不受影响。
+    // WAL: 写 COMMIT 日志，并在返回前完成可核验的稳定化。
+    //
+    // 决赛强制要求（持久化审计契约）：COMMIT 成功应答前，对应 WAL commit record
+    // 必须已被同一 ACK 窗口内的稳定化操作覆盖——先在 WAL 上产生返回值 > 0 的新写入，
+    // 再由作用于同一存储对象的 fdatasync 覆盖该写入。
+    // 不能延后到 checkpoint、正常关库或后台同步，否则功能测试直接失败且不进入性能评分。
+    //
+    // 组提交由 flush_and_sync() 内部实现：多个并发事务的 commit record 可能被同一次
+    // write + fdatasync 覆盖，但每个事务在自己 ACK 之前都已确认同步完成。
     if (log_manager != nullptr) {
         CommitLogRecord log_rec(txn->get_transaction_id());
         log_rec.prev_lsn_ = txn->get_prev_lsn();
         lsn_t lsn = log_manager->add_log_to_buffer(&log_rec);
         txn->set_prev_lsn(lsn);
+        log_manager->flush_and_sync();
     }
     
     // MVCC: 分配提交时间戳并提交所有版本

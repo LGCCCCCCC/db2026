@@ -14,6 +14,8 @@
 #include "ast.h"
 #include "yacc.tab.h"
 #include <iostream>
+#include <cstdlib>
+#include <cstring>
 
 // automatically update location
 #define YY_USER_ACTION \
@@ -94,6 +96,7 @@ file_path ({path_seg}|"."|"..")("/"({path_seg}|"."|".."))+
 "ENABLE_NESTLOOP" { return ENABLE_NESTLOOP; }
 "ENABLE_SORTMERGE" { return ENABLE_SORTMERGE; }
 "COUNT" { return COUNT; }
+"DISTINCT" { return DISTINCT; }
 "MAX" { return MAX; }
 "MIN" { return MIN; }
 "SUM" { return SUM; }
@@ -144,7 +147,10 @@ file_path ({path_seg}|"."|"..")("/"({path_seg}|"."|".."))+
     return VALUE_INT;
 }
 {value_float} {
-    yylval->sv_float = atof(yytext);
+    /* 必须用 strtof 直接解析为 IEEE-754 binary32（一次 round-to-nearest, ties-to-even）。
+       atof 返回 double，再赋给 float 会发生 decimal->double->float 的二次舍入，
+       在个别边界金额上与题面规定的单次舍入结果不同。 */
+    yylval->sv_float = strtof(yytext, nullptr);
     return VALUE_FLOAT;
 }
 {value_string} {

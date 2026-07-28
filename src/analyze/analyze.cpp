@@ -86,10 +86,20 @@ std::shared_ptr<Query> Analyze::do_analyze(std::shared_ptr<ast::TreeNode> parse)
                 has_aggregation = true;
             }
             
+            // DISTINCT 仅对 COUNT 聚合有意义
+            if (bound_expr->is_distinct && bound_expr->type != AGG_COUNT) {
+                throw AnalysisError("DISTINCT is only supported with COUNT aggregate");
+            }
+            // DISTINCT 必须作用于具体列，不能是 COUNT(DISTINCT *)
+            if (bound_expr->is_distinct && sel_col.col_name.empty()) {
+                throw AnalysisError("COUNT(DISTINCT *) is not supported");
+            }
+
             // 对于COUNT(*)，col_name为空，不需要检查列
             if (bound_expr->type == AGG_COUNT && sel_col.col_name.empty()) {
                 query->cols.push_back(sel_col);
                 query->agg_types.push_back(bound_expr->type);
+                query->agg_is_distinct.push_back(false);
                 // 提取别名
                 query->col_aliases.push_back(bound_expr->alias);
             } else {
@@ -97,6 +107,7 @@ std::shared_ptr<Query> Analyze::do_analyze(std::shared_ptr<ast::TreeNode> parse)
                 sel_col = check_column(all_cols, sel_col);
                 query->cols.push_back(sel_col);
                 query->agg_types.push_back(bound_expr->type);
+                query->agg_is_distinct.push_back(bound_expr->is_distinct);
                 // 提取别名
                 query->col_aliases.push_back(bound_expr->alias);
             }
@@ -110,6 +121,7 @@ std::shared_ptr<Query> Analyze::do_analyze(std::shared_ptr<ast::TreeNode> parse)
                 TabCol sel_col = {.tab_name = col.tab_name, .col_name = col.name};
                 query->cols.push_back(sel_col);
                 query->agg_types.push_back(AGG_COL);
+                query->agg_is_distinct.push_back(false);
                 // SELECT * 没有别名
                 query->col_aliases.push_back("");
             }
@@ -163,6 +175,7 @@ std::shared_ptr<Query> Analyze::do_analyze(std::shared_ptr<ast::TreeNode> parse)
             
             having_cond.lhs_col = lhs_col;
             having_cond.agg_type = having_expr->lhs->type;
+            having_cond.is_distinct = having_expr->lhs->is_distinct;
             having_cond.op = convert_sv_comp_op(having_expr->op);
             
             // 右侧可以是值或列

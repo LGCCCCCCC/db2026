@@ -24,6 +24,7 @@ See the Mulan PSL v2 for more details. */
 #include "index/ix.h"
 #include "record_printer.h"
 #include "../portal.h"
+#include "net/wire_response.h"
 #include <sstream>
 #include <set>
 #include <algorithm>
@@ -172,9 +173,9 @@ void QlManager::run_cmd_utility(std::shared_ptr<Plan> plan, txn_id_t *txn_id, Co
                     // (4) 将所有缓冲池中的脏页刷入磁盘
                     sm_manager_->flush_all_pages();
                     
-                    // (5) 把检查点日志的起始偏移写入重启文件（checkpoint.meta）
+                    // (5) 把检查点日志的起始偏移写入重启文件（db.log.ckpt）
                     //     恢复时从此偏移开始扫描，跳过 CHECKPOINT 记录本身后继续
-                    std::ofstream ckpt_file("checkpoint.meta", std::ios::trunc);
+                    std::ofstream ckpt_file(CHECKPOINT_META_NAME, std::ios::trunc);
                     if (ckpt_file.is_open()) {
                         // 保存 CHECKPOINT 日志之后的偏移（即下一条日志的起始位置）
                         // 因为静态检查点时无活跃事务，从该点之后开始扫描即可
@@ -220,15 +221,15 @@ void QlManager::run_cmd_utility(std::shared_ptr<Plan> plan, txn_id_t *txn_id, Co
             context->session_isolation_level_ = IsolationLevel::REPEATABLE_READ;
         }
     } else if(auto x = std::dynamic_pointer_cast<LoadPlan>(plan)) {
-        // LOAD file INTO table
-        run_load(x, context);
+        // LOAD file INTO table（传入 txn_id 以便分批提交时同步更新会话事务号）
+        run_load(x, context, txn_id);
     }
 }
 
 // 执行 LOAD file_name INTO table_name
 // CSV 格式：第一行为表头（列名），后续行为数据，字段以逗号分隔。
 // 根据目标表的列元数据类型进行转换并批量插入。
-void QlManager::run_load(std::shared_ptr<LoadPlan> plan, Context *context) {
+void QlManager::run_load(std::shared_ptr<LoadPlan> plan, Context *context, txn_id_t *txn_id) {
     const std::string &file_name = plan->file_name_;
     const std::string &tab_name = plan->tab_name_;
 
@@ -383,12 +384,58 @@ void QlManager::run_load(std::shared_ptr<LoadPlan> plan, Context *context) {
             lsn_t lsn = context->log_mgr_->add_log_to_buffer(&log_rec);
             context->txn_->set_prev_lsn(lsn);
         }
+
+        // 分批提交：装载千万级行时，若整个 LOAD 只用一个事务，write_set 与 MVCC 版本链
+        // 会累积到内存耗尽（决赛 order_line/stock 各数百万至千万行）。题面明确建议
+        // "限制缓冲池及事务写集容量并分批COMMIT"。
+        // 每 LOAD_BATCH_ROWS 行提交一次并开启新事务，释放写集与版本链。
+        static constexpr size_t LOAD_BATCH_ROWS = 20000;
+        if (context->txn_ != nullptr && (line_no % LOAD_BATCH_ROWS) == 0) {
+            txn_mgr_->commit(context->txn_, context->log_mgr_);
+            txn_id_t done_id = context->txn_->get_transaction_id();
+            txn_mgr_->cleanup_txn(done_id);
+            // 开启新事务承接后续行，保持与原会话相同的隔离级别
+            context->txn_ = txn_mgr_->begin(nullptr, context->log_mgr_);
+            context->txn_->set_txn_mode(false);
+            context->txn_->set_isolation_level(context->session_isolation_level_);
+            if (txn_id != nullptr) {
+                *txn_id = context->txn_->get_transaction_id();
+            }
+        }
     }
 }
 
 // 执行select语句，select语句的输出除了需要返回客户端外，还需要写入output.txt文件中
 void QlManager::select_from(std::unique_ptr<AbstractExecutor> executorTreeRoot, std::vector<TabCol> sel_cols, 
                             Context *context) {
+    // ===== Wire Protocol EXEC_BATCH 路径 =====
+    // 把查询结果行收集到 BatchResultCollector（不发送独立 frame）。
+    if (context->wire_batch_ != nullptr) {
+        const auto &out_cols = executorTreeRoot->cols();
+        for (executorTreeRoot->beginTuple(); !executorTreeRoot->is_end(); executorTreeRoot->nextTuple()) {
+            auto Tuple = executorTreeRoot->Next();
+            if (Tuple == nullptr) break;
+            context->wire_batch_->add_row(out_cols, Tuple->data);
+        }
+        return;
+    }
+
+    // ===== Wire Protocol (EXEC_STREAM) 路径 =====
+    // 输出 META -> ROW* -> RESULT_END，全部类型化 frame，不写 output.txt。
+    if (context->wire_stream_ != nullptr) {
+        const auto &out_cols = executorTreeRoot->cols();
+        context->wire_stream_->send_meta(out_cols);
+        uint64_t num_rec = 0;
+        for (executorTreeRoot->beginTuple(); !executorTreeRoot->is_end(); executorTreeRoot->nextTuple()) {
+            auto Tuple = executorTreeRoot->Next();
+            if (Tuple == nullptr) break;
+            context->wire_stream_->send_row(out_cols, Tuple->data);
+            num_rec++;
+        }
+        context->wire_stream_->send_result_end(num_rec);
+        return;
+    }
+
     std::vector<std::string> captions;
     captions.reserve(sel_cols.size());
     for (auto &sel_col : sel_cols) {

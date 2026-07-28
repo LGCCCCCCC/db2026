@@ -16,6 +16,7 @@ See the Mulan PSL v2 for more details. */
 
 class MvccManager;  // 前向声明
 class SsiManager;   // 前向声明
+namespace wire { class StreamResponse; class BatchResultCollector; }  // 前向声明（Wire Protocol 输出）
 
 // class TransactionManager;
 
@@ -44,4 +45,11 @@ public:
     SsiManager *ssi_mgr_;                    // SSI 依赖管理器指针
     bool ssi_no_read_track_ = false;         // 为 true 时扫描不记录 SSI 读集合（用于 UPDATE/DELETE 的 rid 收集扫描）
     bool output_file_on_ = true;             // 是否向 output.txt 写入结果（受 "set output_file off" 控制）
+
+    // ===== Wire Protocol (决赛) 输出通道 =====
+    // 当 wire_stream_ 非空时，SELECT/DML 结果以类型化 frame 输出（EXEC_STREAM），
+    // 而不是旧的文本表格；同时不写 output.txt。为空时保持旧文本协议（调试客户端）。
+    wire::StreamResponse *wire_stream_ = nullptr;
+    // EXEC_BATCH 模式下，query 结果收集到此处而不是逐个 frame 发送（由批执行器管理）。
+    wire::BatchResultCollector *wire_batch_ = nullptr;
 };

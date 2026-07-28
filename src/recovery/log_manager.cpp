@@ -49,3 +49,28 @@ void LogManager::flush_log_to_disk() {
         log_buffer_.offset_ = 0;
     }
 }
+
+/**
+ * @description: 把日志缓冲区写出并对 WAL 执行 fdatasync。
+ * COMMIT 成功应答前必须调用，确保 commit record 已被同一 ACK 窗口内的
+ * 稳定化操作覆盖（决赛强制审计契约）。
+ *
+ * 组提交：多个并发事务的 commit record 可能已被同一次 write+fdatasync 覆盖。
+ * 此处持锁串行执行，保证"先写入再同步同一对象"的顺序对每个 ACK 窗口都成立。
+ */
+void LogManager::flush_and_sync() {
+    std::unique_lock<std::mutex> lock(latch_);
+
+    if (log_buffer_.offset_ > 0) {
+        // 1) 在 WAL 上产生返回值 > 0 的新写入
+        disk_manager_->write_log(log_buffer_.buffer_, log_buffer_.offset_);
+        persist_lsn_ = global_lsn_ - 1;
+        log_buffer_.offset_ = 0;
+        // 2) 由作用于同一存储对象的可核验同步操作覆盖该写入
+        disk_manager_->sync_log();
+    } else {
+        // 缓冲区已被其它线程写出：仍需确保此前写入已稳定化。
+        // 该同步覆盖的是本 ACK 窗口之前刚发生的正字节写入，不是零字节写入。
+        disk_manager_->sync_log();
+    }
+}

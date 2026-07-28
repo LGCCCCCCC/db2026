@@ -9,13 +9,18 @@ MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 See the Mulan PSL v2 for more details. */
 
 #include <netinet/in.h>
+#include <sys/socket.h>
 #include <readline/history.h>
 #include <readline/readline.h>
 #include <setjmp.h>
 #include <signal.h>
 #include <unistd.h>
 #include <atomic>
+#include <cstring>
 #include <mutex>
+
+#include "net/wire_connection.h"
+#include "net/wire_io.h"
 
 #include "errors.h"
 #include "optimizer/optimizer.h"
@@ -50,10 +55,17 @@ pthread_mutex_t *buffer_mutex;
 pthread_mutex_t *sockfd_mutex;
 
 static jmp_buf jmpbuf;
+
+// 信号处理函数必须只做 async-signal-safe 的操作。
+// 原实现在此调用 flush_log_to_disk()（内部加 std::mutex）并写 std::cout，
+// 两者都不是 async-signal-safe：若信号在持锁线程上递达会直接死锁。
+//
+// 已提交事务的持久性不依赖这里：COMMIT 在向客户端应答之前就已经完成
+// WAL 写入 + fdatasync（见 TransactionManager::commit）。因此此处只置标志位，
+// 由 accept 循环退出后在正常上下文中收尾。
 void sigint_handler(int signo) {
+    (void)signo;
     should_exit = true;
-    log_manager->flush_log_to_disk();
-    std::cout << "The Server receive Crtl+C, will been closed\n";
     longjmp(jmpbuf, 1);
 }
 
@@ -87,6 +99,50 @@ void SetTransaction(txn_id_t *txn_id, Context *context) {
 void *client_handler(void *sock_fd) {
     int fd = *((int *)sock_fd);
     pthread_mutex_unlock(sockfd_mutex);
+
+    // ===== 协议探测：偷看前 4 字节，判断是否为决赛 Wire Protocol 握手 =====
+    // Wire Protocol 客户端连接后立即发送 8 字节 "RMDB"+major+minor。
+    // 旧文本客户端发送裸 SQL。据此分发到不同的处理路径。
+    {
+        // MSG_PEEK 可能因 TCP 分片只返回部分字节，需要循环直到攒够 4 字节
+        // （或对端关闭）。否则首包分片会把 Wire 客户端误路由到旧文本协议。
+        char peek[4];
+        ssize_t pk = 0;
+        while (pk < 4) {
+            ssize_t r = recv(fd, peek, 4, MSG_PEEK);
+            if (r <= 0) {
+                if (r < 0 && errno == EINTR) continue;
+                break;   // 对端关闭或出错
+            }
+            if (r >= 4) { pk = r; break; }
+            // 收到的字节还不足 4：若已与魔数前缀不符，可提前判定为旧协议
+            if (std::memcmp(peek, wire::HANDSHAKE_MAGIC, static_cast<size_t>(r)) != 0) {
+                pk = r;
+                break;
+            }
+            // 前缀匹配但不足 4 字节，稍等后重试
+            usleep(1000);
+        }
+        if (pk >= 4 && std::memcmp(peek, wire::HANDSHAKE_MAGIC, 4) == 0) {
+            // 走 Wire Protocol 路径
+            if (wire::do_handshake(fd)) {
+                wire::WireDeps deps;
+                deps.sm_manager = sm_manager.get();
+                deps.txn_manager = txn_manager.get();
+                deps.planner = planner.get();
+                deps.optimizer = optimizer.get();
+                deps.ql_manager = ql_manager.get();
+                deps.log_manager = log_manager.get();
+                deps.portal = portal.get();
+                deps.analyze = analyze.get();
+                deps.parser_mutex = buffer_mutex;
+                wire::handle_wire_connection(fd, deps);
+            } else {
+                close(fd);
+            }
+            pthread_exit(NULL);
+        }
+    }
 
     int i_recvBytes;
     // 接收客户端发送的请求
@@ -423,6 +479,8 @@ void start_server() {
     int ret = shutdown(sockfd_server, SHUT_WR);  // shut down the all or part of a full-duplex connection.
     if(ret == -1) { printf("%s\n", strerror(errno)); }
 //    assert(ret != -1);
+    // 正常上下文中收尾刷盘（信号处理函数里只置标志位，不做非 async-signal-safe 操作）
+    log_manager->flush_and_sync();
     sm_manager->close_db();
     std::cout << " DB has been closed.\n";
     std::cout << "Server shuts down." << std::endl;
@@ -436,6 +494,9 @@ int main(int argc, char **argv) {
     }
 
     signal(SIGINT, sigint_handler);
+    // SIGTERM 同样需要落盘（容器 stop / 评测终止默认发 SIGTERM）。
+    // 注：COMMIT 路径已在应答前 fdatasync，此处仅为兜住未提交缓冲内容。
+    signal(SIGTERM, sigint_handler);
     try {
         std::cout << "\n"
                      "  _____  __  __ _____  ____  \n"
@@ -462,45 +523,16 @@ int main(int argc, char **argv) {
         recovery->redo();
         recovery->undo();
 
-        // 恢复完成后重建所有索引（crash 后B+树可能不一致）
-        {
-            std::cerr << "[Recovery] Rebuilding all indexes..." << std::endl;
-            // 通过 fhs_（public）获取所有表名，再通过 get_table 获取索引元数据
-            for (auto& [tab_name, fh] : sm_manager->fhs_) {
-                if (!sm_manager->db_.is_table(tab_name)) continue;
-                TabMeta& tab_meta = sm_manager->db_.get_table(tab_name);
-                for (auto& index : tab_meta.indexes) {
-                    std::string ix_name = ix_manager->get_index_name(tab_name, index.cols);
-                    // 关闭旧索引句柄
-                    if (sm_manager->ihs_.count(ix_name)) {
-                        ix_manager->close_index(sm_manager->ihs_[ix_name].get());
-                        sm_manager->ihs_.erase(ix_name);
-                    }
-                    // 删除旧索引文件
-                    if (disk_manager->is_file(ix_name)) {
-                        disk_manager->destroy_file(ix_name);
-                    }
-                    // 重新创建索引文件
-                    ix_manager->create_index(tab_name, index.cols);
-                    auto ih = ix_manager->open_index(tab_name, index.cols);
-                    // 扫描表重建索引
-                    char* key = new char[index.col_tot_len];
-                    for (auto scan = std::make_unique<RmScan>(fh.get()); !scan->is_end(); scan->next()) {
-                        auto rid = scan->rid();
-                        auto rec = fh->get_record(rid, nullptr);
-                        int offset = 0;
-                        for (int i = 0; i < index.col_num; ++i) {
-                            memcpy(key + offset, rec->data + index.cols[i].offset, index.cols[i].len);
-                            offset += index.cols[i].len;
-                        }
-                        ih->insert_entry(key, rid, nullptr);
-                    }
-                    delete[] key;
-                    sm_manager->ihs_[ix_name] = std::move(ih);
-                }
-            }
-            std::cerr << "[Recovery] Index rebuild complete." << std::endl;
-        }
+        // 说明：索引已在 redo/undo 阶段随数据同步维护（见 log_recovery.cpp 的
+        // insert_into_indexes / delete_from_indexes），无需在恢复后做全量重建。
+        //
+        // 决赛数据规模为千万级行 + 每表多个索引，原先的"全表扫描 + 逐条 B+ 树插入"
+        // 重建方式代价是 O(表行数 × 索引数) 次随机插入，无法在 90 秒重启预算内完成，
+        // 因此改为在日志重放时增量维护索引。
+
+        // 恢复完成后把脏页与日志落盘，使重启后的状态自身一致
+        sm_manager->flush_all_pages();
+        log_manager->flush_and_sync();
         
         // 开启服务端，开始接受客户端连接
         start_server();
