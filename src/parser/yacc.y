@@ -537,6 +537,11 @@ setClause:
     {
         $$ = std::make_shared<SetClause>($1, $3);
     }
+    |   colName '=' col
+    {
+        /* SET col = other_col  或  SET col = col （自赋值）— 纯列引用，无算术 */
+        $$ = std::make_shared<SetClause>($1, $3, SV_ARITH_NONE, std::shared_ptr<ast::Value>(nullptr));
+    }
     |   colName '=' col '+' value
     {
         $$ = std::make_shared<SetClause>($1, $3, SV_ARITH_ADD, $5);

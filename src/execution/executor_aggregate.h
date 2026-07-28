@@ -596,11 +596,40 @@ public:
             for (std::size_t i = 0; i < agg_types_.size(); ++i) {
                 switch (agg_types_[i]) {
                     case AGG_COUNT: {
-                        Value v;
-                        v.set_int(1);
-                        v.init_raw(sizeof(int));
-                        memcpy(v.raw->data, &v.int_val, sizeof(int));
-                        values.emplace_back(v);
+                        // COUNT(DISTINCT col)：需提取真实列值用于去重；
+                        // COUNT(*) 或普通 COUNT(col) 则用 1 占位（只计行数，不去重）。
+                        bool need_real_val = (i < is_distinct_.size() && is_distinct_[i])
+                                             && (input_col_indices_[i] != -1);
+                        if (need_real_val) {
+                            int col_idx = input_col_indices_[i];
+                            const ColMeta& col = cols_[col_idx];
+                            Value v;
+                            if (col.type == TYPE_INT) {
+                                const int a = *reinterpret_cast<const int*>(rm_record->data + col.offset);
+                                v.set_int(a);
+                                v.init_raw(sizeof(int));
+                                memcpy(v.raw->data, &v.int_val, sizeof(int));
+                            } else if (col.type == TYPE_FLOAT) {
+                                const float a = *reinterpret_cast<const float*>(rm_record->data + col.offset);
+                                v.set_float(a);
+                                v.init_raw(sizeof(float));
+                                memcpy(v.raw->data, &v.float_val, sizeof(float));
+                            } else if (col.type == TYPE_STRING) {
+                                const char* ptr = rm_record->data + col.offset;
+                                std::string s(ptr, strnlen(ptr, col.len));
+                                v.set_str(s);
+                                v.init_raw(col.len);
+                                memset(v.raw->data, 0, col.len);
+                                memcpy(v.raw->data, s.c_str(), s.size());
+                            }
+                            values.emplace_back(v);
+                        } else {
+                            Value v;
+                            v.set_int(1);
+                            v.init_raw(sizeof(int));
+                            memcpy(v.raw->data, &v.int_val, sizeof(int));
+                            values.emplace_back(v);
+                        }
                         break;
                     }
                     case AGG_MAX:
@@ -821,20 +850,24 @@ public:
                     double avg_value = ht_.double_sums_[current_key][i] / count;
                     float avg_f = static_cast<float>(avg_value);
                     memcpy(record->data + offset, &avg_f, sizeof(float));
+                } else if (agg_types_[i] == AGG_SUM) {
+                    // SUM：double 累加和，按输出列原始类型决定写入格式
+                    double dsum = ht_.double_sums_[current_key][i];
+                    if (sel_cols_[i].type == TYPE_INT) {
+                        // SUM(INT) → INT32
+                        int32_t ival = static_cast<int32_t>(static_cast<int64_t>(dsum));
+                        memcpy(record->data + offset, &ival, sizeof(int32_t));
+                    } else {
+                        // SUM(FLOAT) → binary32，最后一次舍入
+                        float sum_f = static_cast<float>(dsum);
+                        memcpy(record->data + offset, &sum_f, sizeof(float));
+                    }
                 } else {
-                    if (value.type == TYPE_INT) {
+                    // MAX / MIN：直接输出累积的原始字节
+                    if (value.raw != nullptr) {
                         memcpy(record->data + offset, value.raw->data, sel_cols_[i].len);
-                    } else if (value.type == TYPE_FLOAT) {
-                        // SUM(FLOAT)：用 binary64 累加和，最后在输出时舍入为 binary32
-                        if (agg_types_[i] == AGG_SUM) {
-                            double dsum = ht_.double_sums_[current_key][i];
-                            float sum_f = static_cast<float>(dsum);
-                            memcpy(record->data + offset, &sum_f, sizeof(float));
-                        } else {
-                            memcpy(record->data + offset, value.raw->data, sel_cols_[i].len);
-                        }
-                    } else if (value.type == TYPE_STRING) {
-                        memcpy(record->data + offset, value.raw->data, sel_cols_[i].len);
+                    } else {
+                        memset(record->data + offset, 0, sel_cols_[i].len);
                     }
                 }
             }

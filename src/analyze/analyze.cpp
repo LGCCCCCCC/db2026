@@ -245,8 +245,8 @@ std::shared_ptr<Query> Analyze::do_analyze(std::shared_ptr<ast::TreeNode> parse)
             set_clause.lhs = {.tab_name = x->tab_name, .col_name = sv_set->col_name};
             set_clause.lhs = check_column(all_cols, set_clause.lhs);
             
-            if (sv_set->arith_op != ast::SV_ARITH_NONE && sv_set->ref_col != nullptr) {
-                // 自引用表达式: col = ref_col op val
+            if (sv_set->ref_col != nullptr) {
+                // 自引用表达式: col = ref_col  或  col = ref_col op val
                 set_clause.is_self_ref = true;
                 set_clause.ref_col = {.tab_name = sv_set->ref_col->tab_name.empty() ? x->tab_name : sv_set->ref_col->tab_name,
                                       .col_name = sv_set->ref_col->col_name};
@@ -255,9 +255,12 @@ std::shared_ptr<Query> Analyze::do_analyze(std::shared_ptr<ast::TreeNode> parse)
                     case ast::SV_ARITH_ADD: set_clause.arith_op = ARITH_ADD; break;
                     case ast::SV_ARITH_SUB: set_clause.arith_op = ARITH_SUB; break;
                     case ast::SV_ARITH_MUL: set_clause.arith_op = ARITH_MUL; break;
-                    default: set_clause.arith_op = ARITH_NONE; break;
+                    default: set_clause.arith_op = ARITH_NONE; break;  // 纯列拷贝：col = ref_col
                 }
-                set_clause.rhs = convert_sv_value(sv_set->arith_val);
+                // 纯列拷贝（ARITH_NONE）时 arith_val 为 nullptr，不需要 rhs
+                if (sv_set->arith_val != nullptr) {
+                    set_clause.rhs = convert_sv_value(sv_set->arith_val);
+                }
             } else {
                 // 直接赋值: col = value
                 set_clause.is_self_ref = false;

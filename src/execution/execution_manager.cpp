@@ -423,7 +423,15 @@ void QlManager::select_from(std::unique_ptr<AbstractExecutor> executorTreeRoot, 
     // ===== Wire Protocol (EXEC_STREAM) 路径 =====
     // 输出 META -> ROW* -> RESULT_END，全部类型化 frame，不写 output.txt。
     if (context->wire_stream_ != nullptr) {
-        const auto &out_cols = executorTreeRoot->cols();
+        // 复制输出列并应用别名（sel_cols 与 out_cols 1:1 对应）
+        std::vector<ColMeta> out_cols = executorTreeRoot->cols();
+        if (out_cols.size() == sel_cols.size()) {
+            for (size_t i = 0; i < sel_cols.size(); ++i) {
+                if (!sel_cols[i].alias.empty()) {
+                    out_cols[i].name = sel_cols[i].alias;
+                }
+            }
+        }
         context->wire_stream_->send_meta(out_cols);
         uint64_t num_rec = 0;
         for (executorTreeRoot->beginTuple(); !executorTreeRoot->is_end(); executorTreeRoot->nextTuple()) {
