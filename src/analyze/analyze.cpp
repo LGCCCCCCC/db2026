@@ -97,14 +97,19 @@ std::shared_ptr<Query> Analyze::do_analyze(std::shared_ptr<ast::TreeNode> parse)
 
             // 对于COUNT(*)，col_name为空，不需要检查列
             if (bound_expr->type == AGG_COUNT && sel_col.col_name.empty()) {
+                // 别名必须写进 TabCol 本身：ProjectionPlan 只携带 query->cols，
+                // 若只放在平行数组 col_aliases 里，普通投影（非聚合）的 AS 别名会丢失，
+                // 导致 Wire META 回送原始列名而非别名。
+                sel_col.alias = bound_expr->alias;
                 query->cols.push_back(sel_col);
                 query->agg_types.push_back(bound_expr->type);
                 query->agg_is_distinct.push_back(false);
                 // 提取别名
                 query->col_aliases.push_back(bound_expr->alias);
             } else {
-                // 检查列是否存在
+                // 检查列是否存在（check_column 会重建 TabCol，因此别名要在其之后再赋值）
                 sel_col = check_column(all_cols, sel_col);
+                sel_col.alias = bound_expr->alias;
                 query->cols.push_back(sel_col);
                 query->agg_types.push_back(bound_expr->type);
                 query->agg_is_distinct.push_back(bound_expr->is_distinct);
@@ -260,6 +265,20 @@ std::shared_ptr<Query> Analyze::do_analyze(std::shared_ptr<ast::TreeNode> parse)
                 // 纯列拷贝（ARITH_NONE）时 arith_val 为 nullptr，不需要 rhs
                 if (sv_set->arith_val != nullptr) {
                     set_clause.rhs = convert_sv_value(sv_set->arith_val);
+                }
+                // 转换完整算术项链，支持 col = ref_col - v1 + v2 ...
+                for (const auto &t : sv_set->arith_terms) {
+                    ArithStep step;
+                    switch (t.op) {
+                        case ast::SV_ARITH_ADD: step.op = ARITH_ADD; break;
+                        case ast::SV_ARITH_SUB: step.op = ARITH_SUB; break;
+                        case ast::SV_ARITH_MUL: step.op = ARITH_MUL; break;
+                        default: step.op = ARITH_NONE; break;
+                    }
+                    if (t.val != nullptr) {
+                        step.val = convert_sv_value(t.val);
+                    }
+                    set_clause.arith_steps.push_back(step);
                 }
             } else {
                 // 直接赋值: col = value

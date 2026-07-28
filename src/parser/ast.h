@@ -186,24 +186,51 @@ enum SvArithOp {
     SV_ARITH_MUL,    // *
 };
 
+// 算术项：一个运算符 + 一个操作数，用于表达链式算术
+// 例如 col = col - v1 + v2 会产生两个 ArithTerm: (SUB, v1)、(ADD, v2)
+struct ArithTerm {
+    SvArithOp op;
+    std::shared_ptr<Value> val;
+    ArithTerm(SvArithOp op_, std::shared_ptr<Value> val_) : op(op_), val(std::move(val_)) {}
+};
+
 struct SetClause : public TreeNode {
     std::string col_name;
     std::shared_ptr<Value> val;          // 直接赋值时使用
-    // 自引用表达式: col_name = ref_col op arith_val
+    // 自引用表达式: col_name = ref_col [op val]...
     std::shared_ptr<Col> ref_col;        // 引用的列（如 col_score）
-    SvArithOp arith_op;                  // 算术操作符
-    std::shared_ptr<Value> arith_val;    // 算术操作数
+    SvArithOp arith_op;                  // 首个算术操作符（兼容旧代码；无算术时为 NONE）
+    std::shared_ptr<Value> arith_val;    // 首个算术操作数（兼容旧代码）
+    std::vector<ArithTerm> arith_terms;  // 完整算术项链（支持 col - v1 + v2 ...）
 
     // 直接赋值构造
     SetClause(std::string col_name_, std::shared_ptr<Value> val_) :
             col_name(std::move(col_name_)), val(std::move(val_)),
             arith_op(SV_ARITH_NONE) {}
 
-    // 自引用表达式构造: col_name = ref_col arith_op arith_val
+    // 自引用表达式构造: col_name = ref_col arith_op arith_val（单个运算符）
     SetClause(std::string col_name_, std::shared_ptr<Col> ref_col_,
               SvArithOp arith_op_, std::shared_ptr<Value> arith_val_) :
-            col_name(std::move(col_name_)), arith_op(arith_op_),
-            ref_col(std::move(ref_col_)), arith_val(std::move(arith_val_)) {}
+            col_name(std::move(col_name_)),
+            ref_col(std::move(ref_col_)),
+            arith_op(arith_op_), arith_val(std::move(arith_val_)) {
+        if (arith_op != SV_ARITH_NONE && arith_val != nullptr) {
+            arith_terms.emplace_back(arith_op, arith_val);
+        }
+    }
+
+    // 自引用表达式构造: col_name = ref_col 后接任意长度算术项链
+    SetClause(std::string col_name_, std::shared_ptr<Col> ref_col_,
+              std::vector<ArithTerm> terms) :
+            col_name(std::move(col_name_)),
+            ref_col(std::move(ref_col_)),
+            arith_op(SV_ARITH_NONE),
+            arith_terms(std::move(terms)) {
+        if (!arith_terms.empty()) {
+            arith_op = arith_terms[0].op;
+            arith_val = arith_terms[0].val;
+        }
+    }
 };
 
 struct BinaryExpr : public TreeNode {
@@ -398,6 +425,9 @@ struct SemValue {
 
     std::shared_ptr<SetClause> sv_set_clause;
     std::vector<std::shared_ptr<SetClause>> sv_set_clauses;
+
+    ArithTerm sv_arith_term{SV_ARITH_NONE, nullptr};   // 单个算术项
+    std::vector<ArithTerm> sv_arith_terms;             // 算术项链
 
     std::shared_ptr<BinaryExpr> sv_cond;
     std::vector<std::shared_ptr<BinaryExpr>> sv_conds;

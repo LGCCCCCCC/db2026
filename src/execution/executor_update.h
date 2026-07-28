@@ -120,48 +120,59 @@ class UpdateExecutor : public AbstractExecutor {
                 auto col = tab_.get_col(set_clause.lhs.col_name);
                 
                 if (set_clause.is_self_ref) {
-                    // 自引用表达式: lhs = ref_col arith_op rhs
+                    // 自引用表达式: lhs = ref_col [op val]...
+                    // 支持链式算术（如 c1 = c1 - 5 + 3），按从左到右顺序依次求值。
                     auto ref_col_meta = tab_.get_col(set_clause.ref_col.col_name);
-                    
-                    // 从旧记录中读取引用列的值
+
+                    // 构造算术项链：优先使用 arith_steps；为兼容旧路径，
+                    // 若为空但存在单个 arith_op，则退化为单项链。
+                    std::vector<ArithStep> steps = set_clause.arith_steps;
+                    if (steps.empty() && set_clause.arith_op != ARITH_NONE) {
+                        ArithStep s;
+                        s.op = set_clause.arith_op;
+                        s.val = set_clause.rhs;
+                        steps.push_back(s);
+                    }
+
                     if (ref_col_meta->type == TYPE_INT) {
-                        int old_val;
-                        memcpy(&old_val, rec->data + ref_col_meta->offset, sizeof(int));
-                        int operand = set_clause.rhs.int_val;
-                        if (set_clause.rhs.type == TYPE_FLOAT) {
-                            operand = static_cast<int>(set_clause.rhs.float_val);
-                        }
-                        int new_val;
-                        switch (set_clause.arith_op) {
-                            case ARITH_ADD: new_val = old_val + operand; break;
-                            case ARITH_SUB: new_val = old_val - operand; break;
-                            case ARITH_MUL: new_val = old_val * operand; break;
-                            default: new_val = old_val; break;
+                        int acc;
+                        memcpy(&acc, rec->data + ref_col_meta->offset, sizeof(int));
+                        for (const auto &s : steps) {
+                            int operand = (s.val.type == TYPE_FLOAT)
+                                              ? static_cast<int>(s.val.float_val)
+                                              : s.val.int_val;
+                            switch (s.op) {
+                                case ARITH_ADD: acc = acc + operand; break;
+                                case ARITH_SUB: acc = acc - operand; break;
+                                case ARITH_MUL: acc = acc * operand; break;
+                                default: break;   // ARITH_NONE：纯列拷贝，值不变
+                            }
                         }
                         if (col->type == TYPE_INT) {
-                            memcpy(new_rec.data + col->offset, &new_val, sizeof(int));
+                            memcpy(new_rec.data + col->offset, &acc, sizeof(int));
                         } else if (col->type == TYPE_FLOAT) {
-                            float fval = static_cast<float>(new_val);
+                            float fval = static_cast<float>(acc);
                             memcpy(new_rec.data + col->offset, &fval, sizeof(float));
                         }
                     } else if (ref_col_meta->type == TYPE_FLOAT) {
-                        float old_val;
-                        memcpy(&old_val, rec->data + ref_col_meta->offset, sizeof(float));
-                        float operand = set_clause.rhs.float_val;
-                        if (set_clause.rhs.type == TYPE_INT) {
-                            operand = static_cast<float>(set_clause.rhs.int_val);
-                        }
-                        float new_val;
-                        switch (set_clause.arith_op) {
-                            case ARITH_ADD: new_val = old_val + operand; break;
-                            case ARITH_SUB: new_val = old_val - operand; break;
-                            case ARITH_MUL: new_val = old_val * operand; break;
-                            default: new_val = old_val; break;
+                        // FLOAT 语义：每一步相对加减都在 binary32 中执行并舍入一次
+                        float acc;
+                        memcpy(&acc, rec->data + ref_col_meta->offset, sizeof(float));
+                        for (const auto &s : steps) {
+                            float operand = (s.val.type == TYPE_INT)
+                                                ? static_cast<float>(s.val.int_val)
+                                                : s.val.float_val;
+                            switch (s.op) {
+                                case ARITH_ADD: acc = acc + operand; break;
+                                case ARITH_SUB: acc = acc - operand; break;
+                                case ARITH_MUL: acc = acc * operand; break;
+                                default: break;
+                            }
                         }
                         if (col->type == TYPE_FLOAT) {
-                            memcpy(new_rec.data + col->offset, &new_val, sizeof(float));
+                            memcpy(new_rec.data + col->offset, &acc, sizeof(float));
                         } else if (col->type == TYPE_INT) {
-                            int ival = static_cast<int>(new_val);
+                            int ival = static_cast<int>(acc);
                             memcpy(new_rec.data + col->offset, &ival, sizeof(int));
                         }
                     }

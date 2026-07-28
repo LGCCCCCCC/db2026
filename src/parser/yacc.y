@@ -61,6 +61,8 @@ LOAD OUTPUT_FILE OFF
 %type <sv_havings> having_clauses
 %type <sv_set_clause> setClause
 %type <sv_set_clauses> setClauses
+%type <sv_arith_term> arithTerm
+%type <sv_arith_terms> arithTerms
 %type <sv_cond> condition
 %type <sv_conds> whereClause optWhereClause
 %type <sv_orderby>  order_clause opt_order_clause
@@ -542,17 +544,36 @@ setClause:
         /* SET col = other_col  或  SET col = col （自赋值）— 纯列引用，无算术 */
         $$ = std::make_shared<SetClause>($1, $3, SV_ARITH_NONE, std::shared_ptr<ast::Value>(nullptr));
     }
-    |   colName '=' col '+' value
+    |   colName '=' col arithTerms
     {
-        $$ = std::make_shared<SetClause>($1, $3, SV_ARITH_ADD, $5);
+        /* col = ref_col op v [op v]...  支持链式算术，如 c1 = c1 - 5 + 3 */
+        $$ = std::make_shared<SetClause>($1, $3, $4);
     }
-    |   colName '=' col '-' value
+    ;
+
+arithTerms:
+        arithTerm
     {
-        $$ = std::make_shared<SetClause>($1, $3, SV_ARITH_SUB, $5);
+        $$ = std::vector<ast::ArithTerm>{$1};
     }
-    |   colName '=' col '*' value
+    |   arithTerms arithTerm
     {
-        $$ = std::make_shared<SetClause>($1, $3, SV_ARITH_MUL, $5);
+        $$.push_back($2);
+    }
+    ;
+
+arithTerm:
+        '+' value
+    {
+        $$ = ast::ArithTerm(SV_ARITH_ADD, $2);
+    }
+    |   '-' value
+    {
+        $$ = ast::ArithTerm(SV_ARITH_SUB, $2);
+    }
+    |   '*' value
+    {
+        $$ = ast::ArithTerm(SV_ARITH_MUL, $2);
     }
     ;
 

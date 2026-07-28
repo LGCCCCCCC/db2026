@@ -165,11 +165,18 @@ struct Condition {
     Value rhs_val;       // right-hand side value
 };
 
+// 算术项：一个运算符 + 一个操作数（用于链式算术 col = col - v1 + v2）
+struct ArithStep {
+    ArithOp op = ARITH_NONE;
+    Value val;
+};
+
 struct SetClause {
     TabCol lhs;
     Value rhs;
-    // 自引用表达式支持: lhs = ref_col arith_op rhs
+    // 自引用表达式支持: lhs = ref_col [arith_op rhs]...
     bool is_self_ref = false;   // 是否为自引用表达式
     TabCol ref_col;             // 引用的列
-    ArithOp arith_op = ARITH_NONE;  // 算术操作符
+    ArithOp arith_op = ARITH_NONE;  // 首个算术操作符（兼容单运算符路径）
+    std::vector<ArithStep> arith_steps;  // 完整算术项链；为空表示纯列拷贝
 };
