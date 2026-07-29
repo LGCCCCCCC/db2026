@@ -772,7 +772,11 @@ tableRefSimple:
     }
     |   tbName IDENTIFIER
     {
-        $$ = std::make_pair($1, $2);  // 表名，别名
+        $$ = std::make_pair($1, $2);  // 表名，隐式别名（FROM stock s）
+    }
+    |   tbName AS IDENTIFIER
+    {
+        $$ = std::make_pair($1, $3);  // 表名，显式别名（FROM stock AS s）
     }
     ;
 
