@@ -385,23 +385,47 @@ static bool resolve_query_schema(const std::string &tmpl,
     yy_delete_buffer(buf);
     pthread_mutex_unlock(deps.parser_mutex);
 
-    if (!parsed) return false;
+    if (!parsed) {
+        std::cerr << "[PREPARE][schema] parse FAILED for sql=<" << sql << ">" << std::endl;
+        return false;
+    }
 
     try {
         std::shared_ptr<Query> query = deps.analyze->do_analyze(tree);
         std::shared_ptr<Plan> plan = deps.optimizer->plan_query(query, &context);
         auto dml = std::dynamic_pointer_cast<DMLPlan>(plan);
         if (!dml || dml->tag != T_select) {
+            std::cerr << "[PREPARE][schema] not a T_select plan for sql=<" << sql
+                      << "> dml=" << (dml ? 1 : 0)
+                      << " tag=" << (dml ? (int)dml->tag : -1) << std::endl;
             return false;  // 不是查询
         }
         std::unique_ptr<AbstractExecutor> root = deps.portal->convert_plan_executor(dml->subplan_, &context);
-        if (root == nullptr) return false;
+        if (root == nullptr) {
+            std::cerr << "[PREPARE][schema] convert_plan_executor returned null for sql=<"
+                      << sql << ">" << std::endl;
+            return false;
+        }
         for (const auto &c : root->cols()) {
             out_types.push_back(c.type);
             out_names.push_back(c.name.empty() ? std::string(" ") : c.name);
         }
+        if (out_types.empty()) {
+            std::cerr << "[PREPARE][schema] EMPTY column list for sql=<" << sql << ">" << std::endl;
+        } else {
+            std::cerr << "[PREPARE][schema] OK sql=<" << sql << "> cols=" << out_types.size()
+                      << " types=[";
+            for (size_t i = 0; i < out_types.size(); ++i) {
+                std::cerr << (i ? "," : "") << (int)out_types[i];
+            }
+            std::cerr << "]" << std::endl;
+        }
         result = true;
+    } catch (std::exception &e) {
+        std::cerr << "[PREPARE][schema] EXCEPTION (" << e.what() << ") for sql=<" << sql << ">" << std::endl;
+        result = false;
     } catch (...) {
+        std::cerr << "[PREPARE][schema] UNKNOWN EXCEPTION for sql=<" << sql << ">" << std::endl;
         result = false;
     }
     return result;
@@ -448,10 +472,17 @@ static bool handle_prepare_set(int fd, const std::string &payload, WireSession &
             if (ps.result_kind == ResultKind::QUERY) {
                 if (!resolve_query_schema(ps.sql_template, ps.param_types, deps,
                                           ps.query_col_types, ps.query_col_names)) {
+                    std::cerr << "[PREPARE] REJECT: schema resolve failed for stmt_id="
+                              << ps.statement_id << " tmpl=<" << ps.sql_template << ">"
+                              << std::endl;
                     resp.send_error("PREPARE_SET: failed to resolve query schema");
                     return resp.ok();
                 }
                 ps.schema_ready = true;
+            } else {
+                std::cerr << "[PREPARE] stmt_id=" << ps.statement_id
+                          << " kind=COMMAND params=" << ps.param_types.size()
+                          << " tmpl=<" << ps.sql_template << ">" << std::endl;
             }
             order.push_back(ps.statement_id);
             new_dict.emplace(ps.statement_id, std::move(ps));
@@ -462,9 +493,12 @@ static bool handle_prepare_set(int fd, const std::string &payload, WireSession &
             return resp.ok();
         }
     } catch (std::exception &e) {
+        std::cerr << "[PREPARE] REJECT: decode error: " << e.what() << std::endl;
         resp.send_error(std::string("PREPARE_SET decode error: ") + e.what());
         return resp.ok();
     }
+
+    std::cerr << "[PREPARE] OK: installed " << order.size() << " statements" << std::endl;
 
     // 全部验证成功后原子替换字典
     sess.dict.install(std::move(new_dict), std::vector<uint16_t>(order));
@@ -533,11 +567,14 @@ static bool handle_exec_batch(int fd, const std::string &payload, uint8_t flags,
             ops.push_back(std::move(op));
         }
         if (!cur.eof()) {
+            std::cerr << "[BATCH] REJECT: trailing bytes" << std::endl;
             return send_batch_error(fd, "EXEC_BATCH: trailing bytes");
         }
     } catch (std::exception &e) {
+        std::cerr << "[BATCH] REJECT: decode error: " << e.what() << std::endl;
         return send_batch_error(fd, std::string("EXEC_BATCH decode error: ") + e.what());
     }
+    std::cerr << "[BATCH] decoded " << ops.size() << " operations" << std::endl;
 
     // 顺序执行所有 operation，收集 query 结果。
     // query 结果编码：operation_index(u16) + row_count(u32) + rows(typed cells)。
@@ -564,11 +601,22 @@ static bool handle_exec_batch(int fd, const std::string &payload, uint8_t flags,
             failed_op = static_cast<uint8_t>(i);
             status = (oc == ExecOutcome::TXN_ABORT) ? BatchStatus::TRANSACTION_ABORT
                                                      : BatchStatus::ERROR;
+            std::cerr << "[BATCH] op#" << i << " FAILED status="
+                      << (oc == ExecOutcome::TXN_ABORT ? "TXN_ABORT" : "ERROR")
+                      << " stmt_id=" << op.statement_id
+                      << " is_query=" << op.is_query
+                      << " diag=<" << diagnostic << ">"
+                      << " sql=<" << op.bound_sql << ">" << std::endl;
             result_count = 0;      // 失败 batch 不返回任何部分查询结果
             results_body.clear();
             break;
         }
     }
+
+    std::cerr << "[BATCH] result: status=" << (int)status
+              << " executed=" << executed << " op_count=" << ops.size()
+              << " failed_op=" << (int)failed_op
+              << " result_count=" << result_count << std::endl;
 
     // 构造 BATCH_RESULT
     std::string body;
