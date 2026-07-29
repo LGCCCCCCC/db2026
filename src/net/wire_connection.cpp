@@ -156,12 +156,18 @@ static void prepare_txn(WireSession &sess, Context *context, const WireDeps &dep
 // 执行一条 SQL 文本。stream 非空时查询结果走 EXEC_STREAM frame；
 // batch 非空时查询结果收集到 BatchResultCollector（EXEC_BATCH）。
 // 返回执行结果分类。
-// auto_commit = true : 单条 EXEC_STREAM，末尾隐式提交（镜像 rmdb.cpp）。
-// auto_commit = false: EXEC_BATCH，每笔 operation 不提交，由调用方整批 commit/abort。
+//
+// 事务生命周期（EXEC_STREAM 与 EXEC_BATCH 统一）：
+//   - 显式事务（由 prepared/文本 BEGIN 打开，txn_mode=true）不在此自动提交，
+//     跨多条语句、跨多个 EXEC_BATCH 保持活动，直到显式 COMMIT/ABORT。
+//   - 隐式事务（未显式 BEGIN，txn_mode=false）在本条语句执行完成后自动提交。
+// 这与附件 A 第 7 节“BEGIN/.../COMMIT 分布在多个 batch 往返”的要求一致：
+// 单个 TPC-C 事务的 BEGIN 与 COMMIT 可能落在不同的 EXEC_BATCH 请求里，
+// 因此绝不能在每个 batch 边界强制提交或回滚会话事务。
 static ExecOutcome execute_core(const std::string &sql, WireSession &sess,
                                 const WireDeps &deps, StreamResponse *stream,
                                 BatchResultCollector *batch, bool send_command_ok,
-                                bool auto_commit, std::string *diagnostic) {
+                                std::string *diagnostic) {
     Context context(deps.txn_manager->get_lock_manager(), deps.log_manager, nullptr);
     context.mvcc_mgr_ = deps.txn_manager->get_mvcc_manager();
     context.ssi_mgr_ = deps.txn_manager->get_ssi_manager();
@@ -278,11 +284,11 @@ static ExecOutcome execute_core(const std::string &sql, WireSession &sess,
         return ExecOutcome::ERROR;
     }
 
-    // EXEC_STREAM：隐式事务自动提交（镜像 rmdb.cpp）。
-    // EXEC_BATCH：auto_commit=false，每笔 operation 不提交，
-    //   由 handle_exec_batch 在整批成功后统一 COMMIT，
-    //   任一失败时事务已在 catch 中 ABORT，整批返回失败 BATCH_RESULT。
-    if (auto_commit && context.txn_ != nullptr && context.txn_->get_txn_mode() == false) {
+    // 隐式事务自动提交（镜像 rmdb.cpp）：仅当当前事务不是显式 BEGIN 打开的
+    // （txn_mode==false）时，才在本条语句结束后提交并清理。
+    // 显式事务（txn_mode==true）保持活动，跨语句/跨 EXEC_BATCH 持续，
+    // 直到显式 COMMIT/ABORT。因此这里绝不能提交显式事务。
+    if (context.txn_ != nullptr && context.txn_->get_txn_mode() == false) {
         TransactionState st = context.txn_->get_state();
         Transaction *ftxn = context.txn_;
         if (st != TransactionState::COMMITTED && st != TransactionState::ABORTED) {
@@ -292,8 +298,6 @@ static ExecOutcome execute_core(const std::string &sql, WireSession &sess,
         context.txn_ = nullptr;
         sess.txn_id = INVALID_TXN_ID;
     }
-    // 注意：auto_commit=false 时不清理 sess.txn_id，让下一笔 operation
-    // 通过 prepare_txn 复用同一事务（前提是事务仍为 ACTIVE 状态）。
 
     // 非查询成功：EXEC_STREAM 发送 COMMAND_OK（查询已由 select_from 发送 RESULT_END）
     if (!is_query && stream != nullptr && send_command_ok) {
@@ -311,8 +315,7 @@ static bool handle_exec_stream(int fd, const std::string &payload, WireSession &
     // payload 是一条非空 UTF-8 SQL（不含 NUL）
     std::string sql(payload.begin(), payload.end());
     StreamResponse resp(fd);
-    ExecOutcome oc = execute_core(sql, sess, deps, &resp, nullptr, /*send_command_ok=*/true,
-                                  /*auto_commit=*/true, nullptr);
+    ExecOutcome oc = execute_core(sql, sess, deps, &resp, nullptr, /*send_command_ok=*/true, nullptr);
     if (oc == ExecOutcome::TXN_ABORT) {
         resp.send_txn_abort();
     }
@@ -349,14 +352,14 @@ static ExecOutcome execute_batch_op(const std::string &sql, bool is_query,
         BatchResultCollector collector;
         collector.begin_query(op_index);
         ExecOutcome oc = execute_core(sql, sess, deps, nullptr, &collector,
-                                      /*send_command_ok=*/false, /*auto_commit=*/false, &diagnostic);
+                                      /*send_command_ok=*/false, &diagnostic);
         if (oc == ExecOutcome::OK) {
             one_result = collector.finish();
         }
         return oc;
     } else {
         return execute_core(sql, sess, deps, nullptr, nullptr,
-                            /*send_command_ok=*/false, /*auto_commit=*/false, &diagnostic);
+                            /*send_command_ok=*/false, &diagnostic);
     }
 }
 
@@ -419,15 +422,17 @@ static bool resolve_query_schema(const std::string &tmpl,
             out_names.push_back(c.name.empty() ? std::string(" ") : c.name);
         }
         if (out_types.empty()) {
+            // query 的 column_count 必须 > 0（附件 A 第 5 节）；空投影是非法 schema，
+            // 若放行会让 PREPARE_OK 对 query 回送 column_count=0，触发协议契约失败。
             std::cerr << "[PREPARE][schema] EMPTY column list for sql=<" << sql << ">" << std::endl;
-        } else {
-            std::cerr << "[PREPARE][schema] OK sql=<" << sql << "> cols=" << out_types.size()
-                      << " types=[";
-            for (size_t i = 0; i < out_types.size(); ++i) {
-                std::cerr << (i ? "," : "") << (int)out_types[i];
-            }
-            std::cerr << "]" << std::endl;
+            return false;
         }
+        std::cerr << "[PREPARE][schema] OK sql=<" << sql << "> cols=" << out_types.size()
+                  << " types=[";
+        for (size_t i = 0; i < out_types.size(); ++i) {
+            std::cerr << (i ? "," : "") << (int)out_types[i];
+        }
+        std::cerr << "]" << std::endl;
         result = true;
     } catch (std::exception &e) {
         std::cerr << "[PREPARE][schema] EXCEPTION (" << e.what() << ") for sql=<" << sql << ">" << std::endl;
@@ -584,23 +589,12 @@ static bool handle_exec_batch(int fd, const std::string &payload, uint8_t flags,
     }
     std::cerr << "[BATCH] decoded " << ops.size() << " operations" << std::endl;
 
-    // === 为整批 operation 开启单一事务 ===
-    // 先确保任何旧事务已清理
-    if (sess.txn_id != INVALID_TXN_ID) {
-        Transaction *old_txn = deps.txn_manager->get_transaction(sess.txn_id);
-        if (old_txn != nullptr &&
-            old_txn->get_state() != TransactionState::COMMITTED &&
-            old_txn->get_state() != TransactionState::ABORTED) {
-            deps.txn_manager->abort(old_txn, deps.log_manager);
-        }
-        deps.txn_manager->cleanup_txn(sess.txn_id);
-        sess.txn_id = INVALID_TXN_ID;
-    }
-    Transaction *batch_txn = deps.txn_manager->begin(nullptr,
-                                                      deps.log_manager);
-    sess.txn_id = batch_txn->get_transaction_id();
-    batch_txn->set_txn_mode(false);          // auto_commit=false，由本函数管理提交/回滚
-    batch_txn->set_isolation_level(sess.isolation_level);
+    // 事务生命周期由 batch 内的 prepared BEGIN/COMMIT operation 显式驱动，
+    // 并通过 sess.txn_id 跨多个 EXEC_BATCH 请求保持（附件 A 第 7 节：
+    // 单个 TPC-C 事务的 BEGIN 与 COMMIT 可能分布在不同 batch 往返中）。
+    // 因此这里【不】创建或提交事务：BEGIN operation 打开事务，后续 operation
+    // 经 prepare_txn 复用 sess.txn_id，COMMIT/ABORT operation 结束事务；
+    // 任一 operation 失败时 execute_core 已回滚活动事务并清空 sess.txn_id。
 
     // 顺序执行所有 operation，收集 query 结果。
     // query 结果编码：operation_index(u16) + row_count(u32) + rows(typed cells)。
@@ -608,7 +602,7 @@ static bool handle_exec_batch(int fd, const std::string &payload, uint8_t flags,
     uint16_t result_count = 0;
     uint16_t executed = 0;
     BatchStatus status = BatchStatus::OK;
-    uint8_t failed_op = 0;        // 成功 batch 时 failed_operation = 0
+    uint8_t failed_op = 0xff;     // 成功 batch 时 failed_operation 必须为 0xff（附件 A 6.2）
     std::string diagnostic;
 
     for (uint16_t i = 0; i < ops.size(); ++i) {
@@ -623,7 +617,9 @@ static bool handle_exec_batch(int fd, const std::string &payload, uint8_t flags,
                 result_count++;
             }
         } else {
-            // 失败：活动事务已在 execute_batch_op 内 ABORT
+            // 失败：活动事务已在 execute_core 内 ABORT 并清空 sess.txn_id。
+            // executed_operations = 失败前已尝试执行的 operation 数（即 i），
+            // failed_operation = 触发失败的位置 i（附件 A 6.2 status 1/2 约束）。
             failed_op = static_cast<uint8_t>(i);
             status = (oc == ExecOutcome::TXN_ABORT) ? BatchStatus::TRANSACTION_ABORT
                                                      : BatchStatus::ERROR;
@@ -635,22 +631,8 @@ static bool handle_exec_batch(int fd, const std::string &payload, uint8_t flags,
                       << " sql=<" << op.bound_sql << ">" << std::endl;
             result_count = 0;      // 失败 batch 不返回任何部分查询结果
             results_body.clear();
-            // 活动事务已在 execute_core 的 catch 中回滚，此处只清理 session 状态
-            sess.txn_id = INVALID_TXN_ID;
             break;
         }
-    }
-
-    // 全部成功 -> 整批 COMMIT；任一失败 -> 事务已 ABORT，不额外操作
-    if (status == BatchStatus::OK && sess.txn_id != INVALID_TXN_ID) {
-        Transaction *ctxn = deps.txn_manager->get_transaction(sess.txn_id);
-        if (ctxn != nullptr &&
-            ctxn->get_state() != TransactionState::COMMITTED &&
-            ctxn->get_state() != TransactionState::ABORTED) {
-            deps.txn_manager->commit(ctxn, deps.log_manager);
-        }
-        deps.txn_manager->cleanup_txn(sess.txn_id);
-        sess.txn_id = INVALID_TXN_ID;
     }
 
     std::cerr << "[BATCH] result: status=" << (int)status
