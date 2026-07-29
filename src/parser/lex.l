@@ -42,13 +42,13 @@ value_int {digit}+
 value_float {digit}+\.({digit}+)?
 value_string '[^']*'
 single_op ";"|"("|")"|","|"*"|"="|">"|"<"|"."|"+"|"-"
-path_seg ({alpha}|{digit}|_)({alpha}|{digit}|_|\.|-)*
-    /* LOAD 的文件路径：在 STATE_LOAD 词法状态下识别，覆盖
-         绝对路径  /data/tpcc/warehouse.csv
-         相对路径  ./data/x.csv   ../y/z.csv   data/x.csv
-         裸文件名  warehouse.csv
-       用独立状态而非全局规则，避免与限定列引用 tbl.col 冲突。 */
-file_path ("/")?({path_seg}|"."|"..")("/"({path_seg}|"."|".."))*
+    /* LOAD 的文件路径：只在 STATE_LOAD 词法状态下识别。
+       不去建模目录层级结构（此前按 path_seg + '/' 拼正则，无法覆盖
+       /a/./b、/.hidden、绝对路径等形式，导致整条路径被切成 '/'、id、'.' 碎片）。
+       路径在 SQL 里就是一段连续的非空白字符，因此直接用排除法：
+       排除空白、换行、分号、逗号、引号和括号即可；遇空白自然终止，
+       所以不会吞掉后面的 INTO。 */
+file_path [^ \t\r\n;,'"()]+
 
 %x STATE_COMMENT
 %x STATE_LOAD
@@ -138,23 +138,25 @@ file_path ("/")?({path_seg}|"."|"..")("/"({path_seg}|"."|".."))*
 ">=" { return GEQ; }
 "<=" { return LEQ; }
 "<>" { return NEQ; }
-    /* ===== STATE_LOAD：仅 LOAD 语句内识别文件路径 ===== */
-<STATE_LOAD>{white_space} { /* ignore */ }
-<STATE_LOAD>{new_line} { /* ignore */ }
+    /* ===== STATE_LOAD：仅 LOAD 语句内识别文件路径 =====
+       该状态只负责取出紧跟 LOAD 的那一个路径 token，
+       取到后立即回到 INITIAL，让 INTO / 表名走常规规则。 */
+<STATE_LOAD>{white_space} { /* 跳过路径前的空白 */ }
+<STATE_LOAD>{new_line} { /* 跳过换行 */ }
     /* 允许用单引号包裹路径：LOAD 'a/b.csv' INTO t */
 <STATE_LOAD>'[^']*' {
-    std::string s(yytext + 1, yyleng - 2);
-    yylval->sv_str = s;
+    yylval->sv_str = std::string(yytext + 1, yyleng - 2);
+    BEGIN(INITIAL);
     return FILE_PATH;
 }
-    /* INTO 之后离开该状态，后面的表名按普通标识符处理 */
-<STATE_LOAD>"INTO" { BEGIN(INITIAL); return INTO; }
-<STATE_LOAD>"into" { BEGIN(INITIAL); return INTO; }
+    /* 未加引号的路径：一段连续非空白字符 */
 <STATE_LOAD>{file_path} {
     yylval->sv_str = yytext;
+    BEGIN(INITIAL);
     return FILE_PATH;
 }
-    /* 兜底：STATE_LOAD 下遇到其它字符，回到初始状态重新处理，避免卡死 */
+    /* 该状态下不应出现其它字符；回退到 INITIAL 让常规规则处理，
+       从而产生真实的语法错误而不是静默降级。 */
 <STATE_LOAD>. { BEGIN(INITIAL); yyless(0); }
 
 {single_op} { return yytext[0]; }
