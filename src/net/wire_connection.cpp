@@ -588,8 +588,13 @@ static bool handle_exec_batch(int fd, const std::string &payload, uint8_t flags,
     for (uint16_t i = 0; i < ops.size(); ++i) {
         Op &op = ops[i];
         std::string one_result;   // 若为 query，收集本 op 的结果集
+        // operation_index 采用「query 结果的稠密序号」：只对产生结果的 query
+        // 从 0 开始连续编号，跳过 command。规范要求 operation_index 从 0 开始、
+        // 严格递增；若用 batch 内绝对位置，以 BEGIN 开头的 batch 第一个结果就会是 1，
+        // 违反「从 0 开始」。这里用 result_count（下一个 query 结果的序号）作为编号。
+        uint16_t op_result_index = result_count;
         ExecOutcome oc = execute_batch_op(op.bound_sql, op.is_query, op.ps, sess, deps,
-                                          i, one_result, diagnostic);
+                                          op_result_index, one_result, diagnostic);
         if (oc == ExecOutcome::OK) {
             executed++;
             if (op.is_query) {
