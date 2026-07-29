@@ -568,7 +568,6 @@ static bool handle_prepare_set(int fd, const std::string &payload, WireSession &
 // ---------------------------------------------------------------------------
 static bool handle_exec_batch(int fd, const std::string &payload, uint8_t flags,
                               WireSession &sess, const WireDeps &deps) {
-    StreamResponse resp(fd);
     bool auto_abort = (flags & FLAG_AUTO_ABORT) != 0;
     (void)auto_abort;  // 本实现始终原子回滚失败 batch
 
@@ -624,28 +623,34 @@ static bool handle_exec_batch(int fd, const std::string &payload, uint8_t flags,
 
     // 顺序执行所有 operation，收集 query 结果。
     // query 结果编码：operation_index(u16) + row_count(u32) + rows(typed cells)。
+    // 附件 A 6.2：operation_index "从 0 开始，严格递增"——使用 query 的相对索引，
+    // 而非全局 operation 索引，确保首个 query 的 operation_index == 0。
     std::string results_body;   // 拼接所有 query 结果
     uint16_t result_count = 0;
     uint16_t executed = 0;
     BatchStatus status = BatchStatus::OK;
     uint8_t failed_op = 0xff;     // 成功 batch 时 failed_operation 必须为 0xff（附件 A 6.2）
     std::string diagnostic;
+    uint16_t query_result_index = 0;  // query 的 0-based 索引（严格递增）
 
     for (uint16_t i = 0; i < ops.size(); ++i) {
         Op &op = ops[i];
         std::string one_result;   // 若为 query，收集本 op 的结果集
         ExecOutcome oc = execute_batch_op(op.bound_sql, op.is_query, op.ps, sess, deps,
-                                          i, one_result, diagnostic);
+                                          query_result_index, one_result, diagnostic);
         if (oc == ExecOutcome::OK) {
             executed++;
             if (op.is_query) {
                 results_body.append(one_result);
                 result_count++;
+                ++query_result_index;
             }
         } else {
             // 失败：活动事务已在 execute_core 内 ABORT 并清空 sess.txn_id。
             // executed_operations = 失败前已尝试执行的 operation 数（即 i），
             // failed_operation = 触发失败的位置 i（附件 A 6.2 status 1/2 约束）。
+            // diagnostic 在 execute_core 的异常分支写入；失败时不额外修改，
+            // 保持 execute_core 捕获的诊断文本。
             failed_op = static_cast<uint8_t>(i);
             status = (oc == ExecOutcome::TXN_ABORT) ? BatchStatus::TRANSACTION_ABORT
                                                      : BatchStatus::ERROR;
