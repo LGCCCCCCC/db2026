@@ -99,8 +99,11 @@ void QlManager::run_cmd_utility(std::shared_ptr<Plan> plan, txn_id_t *txn_id, Co
         switch(x->tag) {
             case T_Help:
             {
-                memcpy(context->data_send_ + *(context->offset_), help_info, strlen(help_info));
-                *(context->offset_) = strlen(help_info);
+                // Wire Protocol 路径没有文本缓冲区，跳过写入（否则 nullptr-1 越界写）
+                if (context->text_buffer_writable()) {
+                    memcpy(context->data_send_ + *(context->offset_), help_info, strlen(help_info));
+                    *(context->offset_) = strlen(help_info);
+                }
                 break;
             }
             case T_ShowTable:
@@ -578,7 +581,8 @@ void QlManager::run_explain(std::shared_ptr<Plan> plan, Context *context) {
     
     // Write to context buffer
     size_t output_len = output.length();
-    if (output_len > 0) {
+    if (output_len > 0 && context->text_buffer_writable() &&
+        *(context->offset_) + output_len < BUFFER_LENGTH) {
         memcpy(context->data_send_ + *(context->offset_), output.c_str(), output_len);
         *(context->offset_) += output_len;
     }

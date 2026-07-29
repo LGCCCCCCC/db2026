@@ -501,8 +501,12 @@ void SmManager::show_index(const std::string& tab_name, Context* context) {
         }
         output += ") |\n";
         
-        memcpy(context->data_send_ + *(context->offset_), output.c_str(), output.length());
-        *(context->offset_) += output.length();
+        // Wire Protocol 路径没有文本缓冲区，跳过写入（否则 nullptr-1 越界写）
+        if (context->text_buffer_writable() &&
+            *(context->offset_) + output.length() < BUFFER_LENGTH) {
+            memcpy(context->data_send_ + *(context->offset_), output.c_str(), output.length());
+            *(context->offset_) += output.length();
+        }
     }
     
     if (context->output_file_on_) {

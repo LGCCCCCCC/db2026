@@ -29,6 +29,7 @@ public:
     }
 
     void print_separator(Context *context) const {
+        if (!context->text_buffer_writable()) return;   // Wire Protocol 路径无文本缓冲
         for (size_t i = 0; i < num_cols; i++) {
             // std::cout << '+' << std::string(COL_WIDTH + 2, '-');
             std::string str = "+" + std::string(COL_WIDTH + 2, '-');
@@ -52,6 +53,7 @@ public:
 
     void print_record(const std::vector<std::string> &rec_str, Context *context) const {
         assert(rec_str.size() == num_cols);
+        if (!context->text_buffer_writable()) return;   // Wire Protocol 路径无文本缓冲
         for (auto col: rec_str) {
             if (col.size() > COL_WIDTH) {
                 col = col.substr(0, COL_WIDTH - 3) + "...";
@@ -77,11 +79,14 @@ public:
 
     static void print_record_count(size_t num_rec, Context *context) {
         // std::cout << "Total record(s): " << num_rec << '\n';
+        if (!context->text_buffer_writable()) return;   // Wire Protocol 路径无文本缓冲
         std::string str = "";
         if(context->ellipsis_ == true) {
             str = "... ...\n";
         }
         str += "Total record(s): " + std::to_string(num_rec) + '\n';
+        // 仍需边界检查：本函数原先无任何上界保护
+        if (*context->offset_ + str.length() >= BUFFER_LENGTH) return;
         memcpy(context->data_send_ + *(context->offset_), str.c_str(), str.length());
         *(context->offset_) = *(context->offset_) + str.length();
     }

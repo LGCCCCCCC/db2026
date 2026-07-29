@@ -323,8 +323,33 @@ static bool handle_exec_stream(int fd, const std::string &payload, WireSession &
     return resp.ok();
 }
 
-// 发送一个失败 BATCH_RESULT（顶层解码错误，尚未执行任何 operation）
-static bool send_batch_error(int fd, const std::string &msg) {
+// AUTO_ABORT 约束：在返回失败响应之前，必须回滚并结束连接上的活动事务。
+// 附件 A 第 6.2 节：“若请求在执行任何 operation 前即无法解码，服务器也可返回顶层
+// ERROR；在 AUTO_ABORT 下仍必须先清理已有活动事务。”
+// 跨 batch 事务（BEGIN 落在上一个 batch）时，若不在此处回滚，上一个 batch 打开的
+// 事务会一直悬挂，并被后续 batch 的 prepare_txn 复用，破坏原子性契约。
+static void abort_active_txn(WireSession &sess, const WireDeps &deps) {
+    Transaction *txn = deps.txn_manager->get_transaction(sess.txn_id);
+    if (txn != nullptr) {
+        TransactionState st = txn->get_state();
+        try {
+            if (st != TransactionState::COMMITTED && st != TransactionState::ABORTED) {
+                deps.txn_manager->abort(txn, deps.log_manager);
+            }
+            deps.txn_manager->cleanup_txn(txn->get_transaction_id());
+        } catch (...) {
+            // 回滚失败也不能让异常逃逸出连接线程
+        }
+    }
+    sess.txn_id = INVALID_TXN_ID;
+}
+
+// 发送一个失败 BATCH_RESULT（顶层解码错误，尚未执行任何 operation）。
+// 按 AUTO_ABORT 约束，发送前先回滚活动事务。
+static bool send_batch_error(int fd, const std::string &msg, WireSession &sess,
+                            const WireDeps &deps) {
+    abort_active_txn(sess, deps);
+
     std::string body;
     put_u16(body, 0);                                    // executed_operations = 0
     body.push_back(static_cast<char>(BatchStatus::ERROR));
@@ -560,13 +585,13 @@ static bool handle_exec_batch(int fd, const std::string &payload, uint8_t flags,
         ReadCursor cur(payload.data(), payload.size());
         uint16_t op_count = cur.u16();
         if (op_count < 1 || op_count > 256) {
-            return send_batch_error(fd, "EXEC_BATCH: operation_count out of range");
+            return send_batch_error(fd, "EXEC_BATCH: operation_count out of range", sess, deps);
         }
         for (uint16_t i = 0; i < op_count; ++i) {
             uint16_t sid = cur.u16();
             PreparedStatement *ps = sess.dict.find(sid);
             if (ps == nullptr) {
-                return send_batch_error(fd, "EXEC_BATCH: unknown statement_id");
+                return send_batch_error(fd, "EXEC_BATCH: unknown statement_id", sess, deps);
             }
             std::vector<std::string> literals;
             for (SqlType t : ps->param_types) {
@@ -581,11 +606,12 @@ static bool handle_exec_batch(int fd, const std::string &payload, uint8_t flags,
         }
         if (!cur.eof()) {
             std::cerr << "[BATCH] REJECT: trailing bytes" << std::endl;
-            return send_batch_error(fd, "EXEC_BATCH: trailing bytes");
+            return send_batch_error(fd, "EXEC_BATCH: trailing bytes", sess, deps);
         }
     } catch (std::exception &e) {
         std::cerr << "[BATCH] REJECT: decode error: " << e.what() << std::endl;
-        return send_batch_error(fd, std::string("EXEC_BATCH decode error: ") + e.what());
+        return send_batch_error(fd, std::string("EXEC_BATCH decode error: ") + e.what(),
+                                sess, deps);
     }
     std::cerr << "[BATCH] decoded " << ops.size() << " operations" << std::endl;
 

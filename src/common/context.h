@@ -52,4 +52,14 @@ public:
     wire::StreamResponse *wire_stream_ = nullptr;
     // EXEC_BATCH 模式下，query 结果收集到此处而不是逐个 frame 发送（由批执行器管理）。
     wire::BatchResultCollector *wire_batch_ = nullptr;
+
+    // 旧文本协议缓冲区是否可写。
+    // Wire Protocol 路径（EXEC_STREAM / EXEC_BATCH）构造 Context 时 data_send_ 为
+    // nullptr、offset_ 指向 const_offset(-1)。此时任何 memcpy(data_send_ + *offset_)
+    // 都是对 nullptr-1 的越界写。record_printer / show_tables / desc_table / help /
+    // explain 等文本输出点必须先检查本函数，否则 EXEC_BATCH 里的 command 类语句会
+    // 直接段错误。
+    bool text_buffer_writable() const {
+        return data_send_ != nullptr && offset_ != nullptr && *offset_ >= 0;
+    }
 };
