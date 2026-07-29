@@ -20,6 +20,8 @@ See the Mulan PSL v2 for more details. */
 #include "executor_update.h"
 #include "executor_filter.h"
 #include <cstdio>
+#include <cstdlib>
+#include <cerrno>
 #include <fstream>
 #include "index/ix.h"
 #include "record_printer.h"
@@ -263,13 +265,27 @@ void QlManager::run_load(std::shared_ptr<LoadPlan> plan, Context *context, txn_i
             continue;  // 跳过空行
         }
 
-        // 按逗号切分字段
+        // 去掉行尾的 \r（CRLF 文件）
+        if (!line.empty() && line.back() == '\r') {
+            line.pop_back();
+        }
+
+        // 按逗号切分字段。
+        // 注意：不能用 while(getline(iss, f, ',')) —— 该写法会丢掉行尾空字段
+        // （如 "1,2," 只切出 2 个），造成 field count 误判。这里手工扫描。
         std::vector<std::string> fields;
         fields.reserve(cols.size());
-        std::string field;
-        std::istringstream iss(line);
-        while (std::getline(iss, field, ',')) {
-            fields.push_back(field);
+        {
+            size_t start = 0;
+            while (true) {
+                size_t comma = line.find(',', start);
+                if (comma == std::string::npos) {
+                    fields.push_back(line.substr(start));
+                    break;
+                }
+                fields.push_back(line.substr(start, comma - start));
+                start = comma + 1;
+            }
         }
 
         if (fields.size() != cols.size()) {
@@ -277,16 +293,41 @@ void QlManager::run_load(std::shared_ptr<LoadPlan> plan, Context *context, txn_i
                             " in file " + file_name);
         }
 
+        // 字段清洗：去首尾空白与可选的成对双引号
+        auto clean_field = [](const std::string &raw) -> std::string {
+            size_t b = 0, e = raw.size();
+            while (b < e && (raw[b] == ' ' || raw[b] == '\t')) ++b;
+            while (e > b && (raw[e - 1] == ' ' || raw[e - 1] == '\t')) --e;
+            if (e - b >= 2 && raw[b] == '"' && raw[e - 1] == '"') { ++b; --e; }
+            return raw.substr(b, e - b);
+        };
+
         // 构造记录
         RmRecord rec(record_size);
         for (size_t i = 0; i < cols.size(); i++) {
             const auto &col = cols[i];
-            const std::string &f = fields[i];
+            const std::string f = clean_field(fields[i]);
             if (col.type == TYPE_INT) {
-                int val = std::stoi(f);
+                // 用 strtol 而非 std::stoi：后者对非法输入抛 std::invalid_argument /
+                // std::out_of_range，这些非 RMDBError 异常会逃逸出执行栈。
+                errno = 0;
+                char *endp = nullptr;
+                long v = std::strtol(f.c_str(), &endp, 10);
+                if (endp == f.c_str()) {
+                    throw RMDBError("LOAD: invalid INT at line " + std::to_string(line_no) +
+                                    " column " + col.name);
+                }
+                int val = static_cast<int>(v);
                 memcpy(rec.data + col.offset, &val, sizeof(int));
             } else if (col.type == TYPE_FLOAT) {
-                float val = std::stof(f);
+                // strtof 直接得到 IEEE-754 binary32（单次舍入），且不抛异常
+                errno = 0;
+                char *endp = nullptr;
+                float val = std::strtof(f.c_str(), &endp);
+                if (endp == f.c_str()) {
+                    throw RMDBError("LOAD: invalid FLOAT at line " + std::to_string(line_no) +
+                                    " column " + col.name);
+                }
                 memcpy(rec.data + col.offset, &val, sizeof(float));
             } else if (col.type == TYPE_STRING) {
                 // 字符串按 col.len 截断或补 0
@@ -334,50 +375,13 @@ void QlManager::run_load(std::shared_ptr<LoadPlan> plan, Context *context, txn_i
             }
         }
 
-        // MVCC: 写写冲突检测与新版本创建
-        if (context->mvcc_mgr_ != nullptr && context->txn_ != nullptr &&
-            is_mvcc_level(context->txn_->get_isolation_level())) {
-            bool ok = context->mvcc_mgr_->check_insert_conflict(
-                tab_name, rid,
-                context->txn_->get_transaction_id(),
-                context->txn_->get_start_ts(),
-                context->txn_->get_active_at_begin());
-            if (!ok) {
-                // 回滚
-                for (const auto &ih_pair : index_handles) {
-                    IxIndexHandle *ih = ih_pair.first;
-                    const IndexMeta *index = ih_pair.second;
-                    char *key = new char[index->col_tot_len];
-                    int offset = 0;
-                    for (size_t j = 0; j < (size_t)index->col_num; j++) {
-                        memcpy(key + offset, rec.data + index->cols[j].offset, index->cols[j].len);
-                        offset += index->cols[j].len;
-                    }
-                    ih->delete_entry(key, context->txn_);
-                    delete[] key;
-                }
-                fh->delete_record(rid, context);
-                throw TransactionAbortException(context->txn_->get_transaction_id(),
-                                                AbortReason::WRITE_WRITE_CONFLICT);
-            }
-            context->mvcc_mgr_->create_version(tab_name, rid, rec,
-                                               context->txn_->get_transaction_id());
-        }
+        // ===== 批量装载路径：有意跳过 MVCC 版本链 / 事务写集 / SSI 记录 =====
+        // LOAD 是装载阶段独占执行的批量导入，不存在并发读写，
+        // 逐行维护这些并发控制结构在千万行规模下会直接耗尽内存并拖垮耗时，
+        // 而它们对装载结果的正确性没有贡献。
+        // 持久性仍由下面的 WAL + 分批 COMMIT（含 fdatasync）保证。
 
-        // 记录写操作到事务（用于回滚）
-        if (context->txn_ != nullptr) {
-            WriteRecord *wr = new WriteRecord(WType::INSERT_TUPLE, tab_name, rid);
-            context->txn_->append_write_record(wr);
-        }
-
-        // SSI 写记录（仅 SER 级别）
-        if (context->ssi_mgr_ != nullptr && context->txn_ != nullptr &&
-            is_ssi_level(context->txn_->get_isolation_level())) {
-            context->ssi_mgr_->add_write_record(
-                context->txn_->get_transaction_id(), tab_name, rid);
-        }
-
-        // WAL: 写 INSERT 日志
+        // WAL: 写 INSERT 日志（恢复所需，必须保留）
         if (context->log_mgr_ != nullptr && context->txn_ != nullptr) {
             InsertLogRecord log_rec(context->txn_->get_transaction_id(), rec, rid, tab_name);
             log_rec.prev_lsn_ = context->txn_->get_prev_lsn();
@@ -385,14 +389,12 @@ void QlManager::run_load(std::shared_ptr<LoadPlan> plan, Context *context, txn_i
             context->txn_->set_prev_lsn(lsn);
         }
 
-        // 分批提交：装载千万级行时，若整个 LOAD 只用一个事务，write_set 与 MVCC 版本链
-        // 会累积到内存耗尽（决赛 order_line/stock 各数百万至千万行）。题面明确建议
-        // "限制缓冲池及事务写集容量并分批COMMIT"。
-        // 每 LOAD_BATCH_ROWS 行提交一次并开启新事务，释放写集与版本链。
-        static constexpr size_t LOAD_BATCH_ROWS = 20000;
+        // 分批提交：控制单个事务的规模，避免长事务累积状态。
+        // 题面明确建议"限制缓冲池及事务写集容量并分批COMMIT"。
+        static constexpr size_t LOAD_BATCH_ROWS = 50000;
         if (context->txn_ != nullptr && (line_no % LOAD_BATCH_ROWS) == 0) {
-            txn_mgr_->commit(context->txn_, context->log_mgr_);
             txn_id_t done_id = context->txn_->get_transaction_id();
+            txn_mgr_->commit(context->txn_, context->log_mgr_);
             txn_mgr_->cleanup_txn(done_id);
             // 开启新事务承接后续行，保持与原会话相同的隔离级别
             context->txn_ = txn_mgr_->begin(nullptr, context->log_mgr_);
@@ -403,6 +405,9 @@ void QlManager::run_load(std::shared_ptr<LoadPlan> plan, Context *context, txn_i
             }
         }
     }
+
+    // 装载结束后把脏页刷盘，确保 "Database disk after loading" 反映真实数据量
+    sm_manager_->flush_all_pages();
 }
 
 // 执行select语句，select语句的输出除了需要返回客户端外，还需要写入output.txt文件中

@@ -253,6 +253,7 @@ void *client_handler(void *sock_fd) {
         bool finish_analyze = false;
         bool parse_failed = false;
         pthread_mutex_lock(buffer_mutex);
+        reset_lexer_state();   // 复位词法状态，避免上条语句残留影响切词
         YY_BUFFER_STATE buf = yy_scan_string(data_recv);
         if (yyparse() == 0) {
             if (ast::parse_tree != nullptr) {

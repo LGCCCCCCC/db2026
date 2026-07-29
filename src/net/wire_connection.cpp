@@ -174,6 +174,7 @@ static ExecOutcome execute_core(const std::string &sql, WireSession &sess,
     ExecOutcome outcome = ExecOutcome::OK;
 
     pthread_mutex_lock(deps.parser_mutex);
+    reset_lexer_state();   // 复位词法状态，避免上条语句残留影响切词
     YY_BUFFER_STATE buf = yy_scan_string(sql.c_str());
     bool parsed = (yyparse() == 0 && ast::parse_tree != nullptr);
     std::shared_ptr<ast::TreeNode> tree = parsed ? ast::parse_tree : nullptr;
@@ -190,6 +191,11 @@ static ExecOutcome execute_core(const std::string &sql, WireSession &sess,
         }
         context.txn_ = nullptr;
         sess.txn_id = INVALID_TXN_ID;
+        // 必须回送 ERROR frame，否则客户端会一直等到读超时
+        if (diagnostic != nullptr) *diagnostic = "syntax error";
+        if (stream != nullptr && send_command_ok) {
+            stream->send_error("syntax error");
+        }
         return ExecOutcome::ERROR;
     }
 
@@ -229,6 +235,43 @@ static ExecOutcome execute_core(const std::string &sql, WireSession &sess,
         if (diagnostic != nullptr) *diagnostic = e.what();
         if (stream != nullptr && send_command_ok) {
             stream->send_error(e.what());
+        }
+        return ExecOutcome::ERROR;
+    } catch (std::exception &e) {
+        // 兜底：任何非 RMDBError 异常（如 std::stoi 抛的 invalid_argument /
+        // out_of_range、bad_alloc 等）都必须转成 ERROR 应答。
+        // 若让异常逃逸出连接线程，客户端将永远收不到终结 frame，
+        // 只能等到读超时 / 看门狗超时（表现为整个阶段卡死）。
+        if (context.txn_ != nullptr &&
+            context.txn_->get_state() != TransactionState::COMMITTED &&
+            context.txn_->get_state() != TransactionState::ABORTED) {
+            try {
+                deps.txn_manager->abort(context.txn_, deps.log_manager);
+                deps.txn_manager->cleanup_txn(context.txn_->get_transaction_id());
+            } catch (...) { /* 回滚失败也不能让异常逃逸 */ }
+        }
+        context.txn_ = nullptr;
+        sess.txn_id = INVALID_TXN_ID;
+        if (diagnostic != nullptr) *diagnostic = e.what();
+        if (stream != nullptr && send_command_ok) {
+            stream->send_error(e.what());
+        }
+        return ExecOutcome::ERROR;
+    } catch (...) {
+        // 未知异常类型，同样必须应答
+        if (context.txn_ != nullptr &&
+            context.txn_->get_state() != TransactionState::COMMITTED &&
+            context.txn_->get_state() != TransactionState::ABORTED) {
+            try {
+                deps.txn_manager->abort(context.txn_, deps.log_manager);
+                deps.txn_manager->cleanup_txn(context.txn_->get_transaction_id());
+            } catch (...) { }
+        }
+        context.txn_ = nullptr;
+        sess.txn_id = INVALID_TXN_ID;
+        if (diagnostic != nullptr) *diagnostic = "unknown internal error";
+        if (stream != nullptr && send_command_ok) {
+            stream->send_error("unknown internal error");
         }
         return ExecOutcome::ERROR;
     }
@@ -335,6 +378,7 @@ static bool resolve_query_schema(const std::string &tmpl,
 
     bool result = false;
     pthread_mutex_lock(deps.parser_mutex);
+    reset_lexer_state();
     YY_BUFFER_STATE buf = yy_scan_string(sql.c_str());
     bool parsed = (yyparse() == 0 && ast::parse_tree != nullptr);
     std::shared_ptr<ast::TreeNode> tree = parsed ? ast::parse_tree : nullptr;
@@ -572,15 +616,27 @@ void handle_wire_connection(int fd, const WireDeps &deps) {
         }
 
         bool ok = true;
-        if (header.tag == static_cast<uint8_t>(ReqTag::EXEC_STREAM)) {
-            ok = handle_exec_stream(fd, payload, sess, deps);
-        } else if (header.tag == static_cast<uint8_t>(ReqTag::PREPARE_SET)) {
-            ok = handle_prepare_set(fd, payload, sess, deps);
-        } else if (header.tag == static_cast<uint8_t>(ReqTag::EXEC_BATCH)) {
-            ok = handle_exec_batch(fd, payload, header.flags, sess, deps);
-        } else {
+        // 每个请求的处理都必须兜住异常：任何逃逸异常都会终止连接线程，
+        // 使客户端收不到终结 frame 而一直阻塞在读上。
+        try {
+            if (header.tag == static_cast<uint8_t>(ReqTag::EXEC_STREAM)) {
+                ok = handle_exec_stream(fd, payload, sess, deps);
+            } else if (header.tag == static_cast<uint8_t>(ReqTag::PREPARE_SET)) {
+                ok = handle_prepare_set(fd, payload, sess, deps);
+            } else if (header.tag == static_cast<uint8_t>(ReqTag::EXEC_BATCH)) {
+                ok = handle_exec_batch(fd, payload, header.flags, sess, deps);
+            } else {
+                StreamResponse resp(fd);
+                resp.send_error("protocol error: unknown frame tag");
+                ok = false;
+            }
+        } catch (std::exception &e) {
             StreamResponse resp(fd);
-            resp.send_error("protocol error: unknown frame tag");
+            resp.send_error(std::string("internal error: ") + e.what());
+            ok = false;
+        } catch (...) {
+            StreamResponse resp(fd);
+            resp.send_error("internal error");
             ok = false;
         }
 

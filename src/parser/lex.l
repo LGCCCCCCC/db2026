@@ -42,10 +42,16 @@ value_int {digit}+
 value_float {digit}+\.({digit}+)?
 value_string '[^']*'
 single_op ";"|"("|")"|","|"*"|"="|">"|"<"|"."|"+"|"-"
-path_seg {alpha}({alpha}|{digit}|_|\.|-)*
-file_path ({path_seg}|"."|"..")("/"({path_seg}|"."|".."))+
+path_seg ({alpha}|{digit}|_)({alpha}|{digit}|_|\.|-)*
+    /* LOAD 的文件路径：在 STATE_LOAD 词法状态下识别，覆盖
+         绝对路径  /data/tpcc/warehouse.csv
+         相对路径  ./data/x.csv   ../y/z.csv   data/x.csv
+         裸文件名  warehouse.csv
+       用独立状态而非全局规则，避免与限定列引用 tbl.col 冲突。 */
+file_path ("/")?({path_seg}|"."|"..")("/"({path_seg}|"."|".."))*
 
 %x STATE_COMMENT
+%x STATE_LOAD
 
 %%
     /* block comment */
@@ -115,7 +121,9 @@ file_path ({path_seg}|"."|"..")("/"({path_seg}|"."|".."))+
 "COMMITTED" { return COMMITTED; }
 "REPEATABLE" { return REPEATABLE; }
 "STATIC_CHECKPOINT" { return STATIC_CHECKPOINT; }
-"LOAD" { return LOAD; }
+    /* 进入 STATE_LOAD：紧随其后的 token 按文件路径识别，
+       避免 file_path 规则在普通 SQL 中吞掉 tbl.col 这类限定列引用 */
+"LOAD" { BEGIN(STATE_LOAD); return LOAD; }
 "OUTPUT_FILE" { return OUTPUT_FILE; }
 "OFF" { return OFF; }
 "TRUE" { 
@@ -130,11 +138,25 @@ file_path ({path_seg}|"."|"..")("/"({path_seg}|"."|".."))+
 ">=" { return GEQ; }
 "<=" { return LEQ; }
 "<>" { return NEQ; }
-    /* file path (for LOAD statement): must precede single_op and identifier to win */
-{file_path} {
+    /* ===== STATE_LOAD：仅 LOAD 语句内识别文件路径 ===== */
+<STATE_LOAD>{white_space} { /* ignore */ }
+<STATE_LOAD>{new_line} { /* ignore */ }
+    /* 允许用单引号包裹路径：LOAD 'a/b.csv' INTO t */
+<STATE_LOAD>'[^']*' {
+    std::string s(yytext + 1, yyleng - 2);
+    yylval->sv_str = s;
+    return FILE_PATH;
+}
+    /* INTO 之后离开该状态，后面的表名按普通标识符处理 */
+<STATE_LOAD>"INTO" { BEGIN(INITIAL); return INTO; }
+<STATE_LOAD>"into" { BEGIN(INITIAL); return INTO; }
+<STATE_LOAD>{file_path} {
     yylval->sv_str = yytext;
     return FILE_PATH;
 }
+    /* 兜底：STATE_LOAD 下遇到其它字符，回到初始状态重新处理，避免卡死 */
+<STATE_LOAD>. { BEGIN(INITIAL); yyless(0); }
+
 {single_op} { return yytext[0]; }
     /* id */
 {identifier} {
@@ -157,8 +179,17 @@ file_path ({path_seg}|"."|"..")("/"({path_seg}|"."|".."))+
     yylval->sv_str = std::string(yytext + 1, strlen(yytext) - 2);
     return VALUE_STRING;
 }
-    /* EOF */
-<<EOF>> { return T_EOF; }
+    /* EOF：必须覆盖所有词法状态，否则停留在非 INITIAL 状态时
+       flex 找不到可用规则，可能陷入不返回的循环 */
+<INITIAL,STATE_LOAD><<EOF>> { BEGIN(INITIAL); return T_EOF; }
+<STATE_COMMENT><<EOF>> { BEGIN(INITIAL); return T_EOF; }
     /* unexpected char */
 . { std::cerr << "Lexer Error: unexpected character " << yytext[0] << std::endl; }
 %%
+
+/* 在解析每条新语句前把词法状态强制复位。
+   上一条语句若在 STATE_LOAD / STATE_COMMENT 中因语法错误中断，
+   残留状态会让后续语句被错误切词。 */
+void reset_lexer_state() {
+    BEGIN(INITIAL);
+}
