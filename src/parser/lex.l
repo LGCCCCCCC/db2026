@@ -138,6 +138,7 @@ file_path [^ \t\r\n;,'"()]+
 ">=" { return GEQ; }
 "<=" { return LEQ; }
 "<>" { return NEQ; }
+"!=" { return NEQ; }   /* 同义不等号：TPC-C 校验用 != 而非 <> */
     /* ===== STATE_LOAD：仅 LOAD 语句内识别文件路径 =====
        该状态只负责取出紧跟 LOAD 的那一个路径 token，
        取到后立即回到 INITIAL，让 INTO / 表名走常规规则。 */
