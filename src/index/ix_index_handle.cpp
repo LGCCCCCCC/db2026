@@ -219,10 +219,11 @@ IxIndexHandle::IxIndexHandle(DiskManager *disk_manager, BufferPoolManager *buffe
  */
 std::pair<IxNodeHandle *, bool> IxIndexHandle::find_leaf_page(const char *key, Operation operation,
                                                             Transaction *transaction, bool find_first) {
-    // 并发控制：对 B+ 树加锁保护并发读写。
-    // 写操作（INSERT/DELETE）获取排他锁后持有到操作完成（由 insert_entry/delete_entry 解锁）。
-    // 读操作（FIND）也需要获取锁以避免读到分裂/合并中间态，但这里简化为统一加锁。
-    root_latch_.lock();
+    // 并发控制：root_latch_ 必须由【调用方】以 RAII (std::lock_guard) 方式持有，
+    // 保证任何异常路径都能释放，避免 latch 泄漏导致其他连接线程永久阻塞。
+    // 因此这里不再手动 lock，返回的 is_root_locked 恒为 false（调用方不需再手动 unlock）。
+    // 注意：所有 public 入口方法（get_value/insert_entry/delete_entry/lower_bound/
+    // upper_bound/leaf_end）都已在函数开头用 lock_guard 持有 root_latch_。
     
     // 获取根节点
     IxNodeHandle *node = fetch_node(file_hdr_->root_page_);
@@ -244,7 +245,8 @@ std::pair<IxNodeHandle *, bool> IxIndexHandle::find_leaf_page(const char *key, O
         node = child;
     }
     
-    return std::make_pair(node, true);
+    // is_root_locked=false：锁由调用方的 lock_guard 持有，调用方无需再 unlock。
+    return std::make_pair(node, false);
 }
 
 /**
@@ -256,6 +258,7 @@ std::pair<IxNodeHandle *, bool> IxIndexHandle::find_leaf_page(const char *key, O
  * @return bool 返回目标键值对是否存在
  */
 bool IxIndexHandle::get_value(const char *key, std::vector<Rid> *result, Transaction *transaction) {
+    std::lock_guard<std::recursive_mutex> guard(root_latch_);  // RAII：异常安全释放
     // 获取叶子节点
     auto [leaf_node, is_root_locked] = find_leaf_page(key, Operation::FIND, transaction, false);
     
@@ -388,6 +391,7 @@ void IxIndexHandle::insert_into_parent(IxNodeHandle *old_node, const char *key, 
  * @return page_id_t 插入到的叶结点的page_no
  */
 page_id_t IxIndexHandle::insert_entry(const char *key, const Rid &value, Transaction *transaction) {
+    std::lock_guard<std::recursive_mutex> guard(root_latch_);  // RAII：异常安全释放
     // 查找应该插入的叶子节点
     auto [leaf_node, is_root_locked] = find_leaf_page(key, Operation::INSERT, transaction, false);
     
@@ -438,6 +442,7 @@ page_id_t IxIndexHandle::insert_entry(const char *key, const Rid &value, Transac
  * @param transaction 事务指针
  */
 bool IxIndexHandle::delete_entry(const char *key, Transaction *transaction) {
+    std::lock_guard<std::recursive_mutex> guard(root_latch_);  // RAII：异常安全释放
     // 获取叶子节点
     auto [leaf_node, is_root_locked] = find_leaf_page(key, Operation::DELETE, transaction, false);
     
@@ -669,6 +674,7 @@ Rid IxIndexHandle::get_rid(const Iid &iid) const {
  * 可用*(int *)key转换回去
  */
 Iid IxIndexHandle::lower_bound(const char *key) {
+    std::lock_guard<std::recursive_mutex> guard(root_latch_);  // RAII：异常安全释放
     auto [leaf_node, is_root_locked] = find_leaf_page(key, Operation::FIND, nullptr, false);
     int pos = leaf_node->lower_bound(key);
     
@@ -698,6 +704,7 @@ Iid IxIndexHandle::lower_bound(const char *key) {
  * 叶子节点需要从 l=0 开始，所以这里在叶子上直接做二分查找。
  */
 Iid IxIndexHandle::upper_bound(const char *key) {
+    std::lock_guard<std::recursive_mutex> guard(root_latch_);  // RAII：异常安全释放
     auto [leaf_node, is_root_locked] = find_leaf_page(key, Operation::FIND, nullptr, false);
     
     // 叶子节点的 upper_bound：第一个 > key 的位置，从 l=0 开始
