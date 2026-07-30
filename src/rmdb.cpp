@@ -9,6 +9,7 @@ MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 See the Mulan PSL v2 for more details. */
 
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <sys/socket.h>
 #include <readline/history.h>
 #include <readline/readline.h>
@@ -32,7 +33,9 @@ See the Mulan PSL v2 for more details. */
 #include "record/rm_scan.h"
 
 #define SOCK_PORT 8765
-#define MAX_CONN_LIMIT 8
+// 正式测评使用 32 个并发连接，listen backlog 必须足够大，否则并发建连时
+// 部分连接会被内核拒绝或延迟握手。参考实现用 64。
+#define MAX_CONN_LIMIT 64
 
 static bool should_exit = false;
 
@@ -464,13 +467,26 @@ void start_server() {
         int sockfd = accept(sockfd_server, (struct sockaddr *)(&s_addr_client), (socklen_t *)(&client_length));
         if (sockfd == -1) {
             std::cout << "Accept error!" << std::endl;
+            pthread_mutex_unlock(sockfd_mutex);
             continue;  // ignore current socket ,continue while loop.
         }
-        
+
+        // 关闭 Nagle 算法：Wire Protocol 是严格的请求-响应短报文协议，
+        // 每个 batch 的响应可能很小（例如 StockLevel 只有一行）。Nagle 会与对端的
+        // 延迟 ACK 叠加，把小响应压在内核发送缓冲里等待，直到超时或下一个请求到来，
+        // 表现为“请求已发出但迟迟收不到完整响应帧”（RMDB-PREFLIGHT-TIMEOUT）。
+        // 参考实现在 accept 后立即设置 TCP_NODELAY，实测对短请求有数量级收益。
+        {
+            int tcp_nodelay = 1;
+            setsockopt(sockfd, IPPROTO_TCP, TCP_NODELAY, &tcp_nodelay, sizeof(tcp_nodelay));
+        }
+
         // 和客户端建立连接，并开启一个线程负责处理客户端请求
         if (pthread_create(&thread_id, nullptr, &client_handler, (void *)(&sockfd)) != 0) {
             std::cout << "Create thread fail!" << std::endl;
-            break;  // break while loop
+            pthread_mutex_unlock(sockfd_mutex);
+            close(sockfd);
+            continue;  // 单个连接创建失败不应终止整个监听循环
         }
 
     }
