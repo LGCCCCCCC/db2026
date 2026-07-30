@@ -102,6 +102,10 @@ static std::string decode_param_literal(ReadCursor &cur, SqlType type) {
         uint32_t bits = cur.u32();
         float f;
         std::memcpy(&f, &bits, sizeof(float));
+        // 附件 A / FLOAT 规则：所有受检 FLOAT 必须有限，NaN 和 ±Inf 直接失败。
+        if (!std::isfinite(f)) {
+            throw std::runtime_error("FLOAT32 parameter must be finite");
+        }
         // 必须输出词法器能接受的定点十进制形式：
         // lex 的 value_float 规则是 {digit}+"."({digit}+)?，不接受科学计数法（1e-05），
         // 负号由 yacc 的 '-' VALUE_FLOAT 规则处理，因此负数需拆出符号再输出定点数。
@@ -386,25 +390,20 @@ static void abort_active_txn(WireSession &sess, const WireDeps &deps) {
     release_session_intents(sess);
 }
 
-// 发送一个失败 BATCH_RESULT（顶层解码错误，尚未执行任何 operation）。
-// 按 AUTO_ABORT 约束，发送前先回滚活动事务。
+// 发送顶层 ERROR（0x13）用于 batch 的【解码前失败】：operation_count 越界、
+// 未知 statement_id、参数解码失败（如 NaN FLOAT32）、尾随字节等。
+// 附件 A §6.2：请求在执行任何 operation 前即无法解码时，服务器【可返回顶层 ERROR】；
+// AUTO_ABORT 下仍必须先清理已有活动事务。test_wire_v3 对 NaN 明确期望 0x13。
 static bool send_batch_error(int fd, const std::string &msg, WireSession &sess,
                             const WireDeps &deps) {
     abort_active_txn(sess, deps);
 
-    std::string body;
-    put_u16(body, 0);                                    // executed_operations = 0
-    body.push_back(static_cast<char>(BatchStatus::ERROR));
-    put_u16(body, 0);                                    // failed_operation = 0 (u16, 附件A)
     std::string diag = msg;
     if (diag.size() > 60000) diag.resize(60000);
-    put_u32(body, static_cast<uint32_t>(diag.size()));
-    body.append(diag);
-    put_u16(body, 0);                                    // result_count = 0
     std::string frame;
-    encode_frame_header(frame, static_cast<uint8_t>(RespTag::BATCH_RESULT),
-                        static_cast<uint32_t>(body.size()), 0);
-    frame.append(body);
+    encode_frame_header(frame, static_cast<uint8_t>(RespTag::ERROR),
+                        static_cast<uint32_t>(diag.size()), 0);
+    frame.append(diag);
     return write_all(fd, frame);
 }
 
@@ -602,6 +601,43 @@ static void analyze_write_intent(PreparedStatement &ps) {
     }
 }
 
+// 校验 SQL 模板里的 $n marker：必须都落在 1..=param_count，且 1..=param_count
+// 全部出现（稠密集合）。返回空串表示合法；否则返回诊断文本。
+// 单引号字符串内部的 $n 只是文本，不算 marker（与 bind_params 一致）。
+static std::string validate_param_markers(const std::string &tmpl, size_t param_count) {
+    std::vector<bool> seen(param_count, false);
+    for (size_t i = 0; i < tmpl.size();) {
+        char c = tmpl[i];
+        if (c == '\'') {
+            ++i;
+            while (i < tmpl.size()) {
+                if (tmpl[i] == '\'') { ++i; break; }
+                ++i;
+            }
+            continue;
+        }
+        if (c == '$' && i + 1 < tmpl.size() && std::isdigit((unsigned char)tmpl[i + 1])) {
+            size_t j = i + 1;
+            long ord = 0;
+            while (j < tmpl.size() && std::isdigit((unsigned char)tmpl[j])) {
+                ord = ord * 10 + (tmpl[j] - '0');
+                ++j;
+            }
+            if (ord < 1 || ord > (long)param_count) {
+                return "prepared parameter marker out of range";
+            }
+            seen[(size_t)ord - 1] = true;
+            i = j;
+            continue;
+        }
+        ++i;
+    }
+    for (bool b : seen) {
+        if (!b) return "prepared parameter markers must form a dense set";
+    }
+    return std::string();
+}
+
 // ---------------------------------------------------------------------------
 // PREPARE_SET 处理
 // ---------------------------------------------------------------------------
@@ -638,6 +674,19 @@ static bool handle_prepare_set(int fd, const std::string &payload, WireSession &
             uint32_t sql_bytes = cur.u32();
             const char *sqlp = cur.bytes(sql_bytes);
             ps.sql_template.assign(sqlp, sql_bytes);
+
+            // 校验 $n marker：越界或非稠密集合都必须返回 ERROR，
+            // 诊断文本冠以 "prepared statement <id>: "（对齐参考实现）。
+            {
+                std::string mk = validate_param_markers(ps.sql_template, ps.param_types.size());
+                if (!mk.empty()) {
+                    std::cerr << "[PREPARE] REJECT: stmt_id=" << ps.statement_id
+                              << " marker error: " << mk << std::endl;
+                    resp.send_error("prepared statement " +
+                                    std::to_string(ps.statement_id) + ": " + mk);
+                    return resp.ok();
+                }
+            }
 
             // 提取写意向元数据（表名 + WHERE 等值 $n 序号）
             analyze_write_intent(ps);
@@ -704,8 +753,14 @@ static bool handle_prepare_set(int fd, const std::string &payload, WireSession &
 // ---------------------------------------------------------------------------
 static bool handle_exec_batch(int fd, const std::string &payload, uint8_t flags,
                               WireSession &sess, const WireDeps &deps) {
-    bool auto_abort = (flags & FLAG_AUTO_ABORT) != 0;
-    (void)auto_abort;  // 本实现始终原子回滚失败 batch
+    // 附件 A §6：EXEC_BATCH 的 flags 必须为 0x01(AUTO_ABORT)。未设置时必须返回
+    // 顶层 ERROR，并在返回前清理任何活动事务（AUTO_ABORT 语义）。
+    if ((flags & FLAG_AUTO_ABORT) == 0) {
+        abort_active_txn(sess, deps);
+        StreamResponse resp(fd);
+        resp.send_error("EXEC_BATCH requires AUTO_ABORT");
+        return resp.ok();
+    }
 
     // 解析 operation 列表：每个 operation = statement_id + typed params
     struct Op {

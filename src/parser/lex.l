@@ -39,7 +39,12 @@ new_line "\r"|"\n"|"\r\n"
 sign "+"|"-"
 identifier {alpha}(_|{alpha}|{digit})*
 value_int {digit}+
-value_float {digit}+\.({digit}+)?
+    /* 浮点字面量：支持定点与科学计数法。
+       - 定点：123.45 / 123. / .45
+       - 科学：1e-3 / 1E+10 / 1.5e-3 / 2e5
+       任一分支必须含小数点或指数，纯整数仍走 value_int。 */
+exponent [eE]{sign}?{digit}+
+value_float ({digit}+\.{digit}*{exponent}?)|({digit}*\.{digit}+{exponent}?)|({digit}+{exponent})
 value_string '[^']*'
 single_op ";"|"("|")"|","|"*"|"="|">"|"<"|"."|"+"|"-"
     /* LOAD 的文件路径：只在 STATE_LOAD 词法状态下识别。
