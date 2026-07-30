@@ -353,7 +353,7 @@ static bool send_batch_error(int fd, const std::string &msg, WireSession &sess,
     std::string body;
     put_u16(body, 0);                                    // executed_operations = 0
     body.push_back(static_cast<char>(BatchStatus::ERROR));
-    body.push_back(static_cast<char>(0));                // failed_operation = 0
+    put_u16(body, 0);                                    // failed_operation = 0 (u16, 附件A)
     std::string diag = msg;
     if (diag.size() > 60000) diag.resize(60000);
     put_u32(body, static_cast<uint32_t>(diag.size()));
@@ -623,27 +623,26 @@ static bool handle_exec_batch(int fd, const std::string &payload, uint8_t flags,
 
     // 顺序执行所有 operation，收集 query 结果。
     // query 结果编码：operation_index(u16) + row_count(u32) + rows(typed cells)。
-    // 附件 A 6.2：operation_index "从 0 开始，严格递增"——使用 query 的相对索引，
-    // 而非全局 operation 索引，确保首个 query 的 operation_index == 0。
+    // 附件 A 6.2：operation_index "从 0 开始，严格递增"——参考实现使用 batch 中
+    // operation 的全局位置 i（begin/commit 等 command 不产生结果，但 query 的
+    // operation_index 仍是它在 batch 中的实际下标），保证严格递增。
     std::string results_body;   // 拼接所有 query 结果
     uint16_t result_count = 0;
     uint16_t executed = 0;
     BatchStatus status = BatchStatus::OK;
-    uint8_t failed_op = 0xff;     // 成功 batch 时 failed_operation 必须为 0xff（附件 A 6.2）
+    uint16_t failed_op = 0xffff;  // 成功 batch 时 failed_operation 必须为 0xffff（附件A/参考实现 UINT16_MAX）
     std::string diagnostic;
-    uint16_t query_result_index = 0;  // query 的 0-based 索引（严格递增）
 
     for (uint16_t i = 0; i < ops.size(); ++i) {
         Op &op = ops[i];
         std::string one_result;   // 若为 query，收集本 op 的结果集
         ExecOutcome oc = execute_batch_op(op.bound_sql, op.is_query, op.ps, sess, deps,
-                                          query_result_index, one_result, diagnostic);
+                                          i, one_result, diagnostic);
         if (oc == ExecOutcome::OK) {
             executed++;
             if (op.is_query) {
                 results_body.append(one_result);
                 result_count++;
-                ++query_result_index;
             }
         } else {
             // 失败：活动事务已在 execute_core 内 ABORT 并清空 sess.txn_id。
@@ -651,7 +650,7 @@ static bool handle_exec_batch(int fd, const std::string &payload, uint8_t flags,
             // failed_operation = 触发失败的位置 i（附件 A 6.2 status 1/2 约束）。
             // diagnostic 在 execute_core 的异常分支写入；失败时不额外修改，
             // 保持 execute_core 捕获的诊断文本。
-            failed_op = static_cast<uint8_t>(i);
+            failed_op = static_cast<uint16_t>(i);
             status = (oc == ExecOutcome::TXN_ABORT) ? BatchStatus::TRANSACTION_ABORT
                                                      : BatchStatus::ERROR;
             std::cerr << "[BATCH] op#" << i << " FAILED status="
@@ -672,10 +671,18 @@ static bool handle_exec_batch(int fd, const std::string &payload, uint8_t flags,
               << " result_count=" << result_count << std::endl;
 
     // 构造 BATCH_RESULT
+    // 字段布局（参照附件A + 参考实现 EncodeBatchResult）：
+    //   u16 executed_operations
+    //   u8  status
+    //   u16 failed_operation   ← 2 字节，不是 1 字节！
+    //   u32 diagnostic_bytes
+    //   u8  diagnostic[diagnostic_bytes]
+    //   u16 result_count
+    //   ... results ...
     std::string body;
     put_u16(body, executed);
     body.push_back(static_cast<char>(status));
-    body.push_back(static_cast<char>(failed_op));
+    put_u16(body, failed_op);   // u16，成功时 0xffff，失败时失败位置
     put_u32(body, static_cast<uint32_t>(diagnostic.size()));
     body.append(diagnostic);
     put_u16(body, result_count);
