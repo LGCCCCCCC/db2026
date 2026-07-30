@@ -9,6 +9,7 @@ MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 See the Mulan PSL v2 for more details. */
 
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <sys/socket.h>
 #include <readline/history.h>
 #include <readline/readline.h>
@@ -98,6 +99,7 @@ void SetTransaction(txn_id_t *txn_id, Context *context) {
 
 void *client_handler(void *sock_fd) {
     int fd = *((int *)sock_fd);
+    delete static_cast<int *>(sock_fd);   // 释放 accept 循环堆分配的 fd
     pthread_mutex_unlock(sockfd_mutex);
 
     // ===== 协议探测：偷看前 4 字节，判断是否为决赛 Wire Protocol 握手 =====
@@ -464,15 +466,30 @@ void start_server() {
         int sockfd = accept(sockfd_server, (struct sockaddr *)(&s_addr_client), (socklen_t *)(&client_length));
         if (sockfd == -1) {
             std::cout << "Accept error!" << std::endl;
+            pthread_mutex_unlock(sockfd_mutex);
             continue;  // ignore current socket ,continue while loop.
         }
-        
-        // 和客户端建立连接，并开启一个线程负责处理客户端请求
-        if (pthread_create(&thread_id, nullptr, &client_handler, (void *)(&sockfd)) != 0) {
+
+        // 关闭 Nagle 算法：Wire Protocol 是请求-响应式的短报文协议，Nagle 会与
+        // 延迟 ACK 叠加，给每次 PREPARE_SET / EXEC_BATCH / EXEC_STREAM 往返引入
+        // 最多约 40ms 的额外延迟。TPC-C preflight 需在截止时间内完成 57 个模板 +
+        // 多个 batch canary 的往返，累积延迟可能触发 "Response read timeout"。
+        int tcp_nodelay = 1;
+        setsockopt(sockfd, IPPROTO_TCP, TCP_NODELAY, &tcp_nodelay, sizeof(tcp_nodelay));
+
+        // 和客户端建立连接，并开启一个线程负责处理客户端请求。
+        // 必须堆分配 fd：若传 &sockfd（栈变量指针），并发连接时下一轮 accept 会在
+        // 子线程读取前覆盖该变量，导致多个连接串到同一 fd 或错误 fd。
+        // 子线程读取 *sock_fd 后立即 unlock sockfd_mutex，保证读取先于覆盖。
+        int *client_fd = new int(sockfd);
+        if (pthread_create(&thread_id, nullptr, &client_handler, (void *)client_fd) != 0) {
             std::cout << "Create thread fail!" << std::endl;
+            delete client_fd;
+            close(sockfd);
+            pthread_mutex_unlock(sockfd_mutex);
             break;  // break while loop
         }
-
+        pthread_detach(thread_id);  // 分离线程，避免已退出线程句柄泄漏
     }
 
     // Clear

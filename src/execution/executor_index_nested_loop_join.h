@@ -24,7 +24,8 @@ class IndexNestedLoopJoinExecutor : public AbstractExecutor {
     std::unique_ptr<AbstractExecutor> left_;    // 外表/驱动表
     SmManager *sm_manager_;
     std::string right_tab_name_;                // 内表表名
-    std::vector<Condition> join_conds_;         // 连接条件
+    std::vector<Condition> join_conds_;         // 连接条件（列-列等值）
+    std::vector<Condition> right_conds_;        // 右表下推条件（等值常量前缀 + 残余过滤）
     
     size_t len_;                                // join后记录长度
     std::vector<ColMeta> cols_;                 // join后的列
@@ -49,11 +50,13 @@ class IndexNestedLoopJoinExecutor : public AbstractExecutor {
                                 std::string right_tab_name,
                                 std::vector<std::string> index_col_names,
                                 std::vector<Condition> join_conds,
+                                std::vector<Condition> right_conds,
                                 Context *context)
         : left_(std::move(left)),
           sm_manager_(sm_manager),
           right_tab_name_(std::move(right_tab_name)),
           join_conds_(std::move(join_conds)),
+          right_conds_(std::move(right_conds)),
           index_col_names_(std::move(index_col_names)),
           is_end_(false),
           right_match_idx_(0) {
@@ -192,8 +195,81 @@ class IndexNestedLoopJoinExecutor : public AbstractExecutor {
         }
     }
 
+    // 判断右表某列在索引键中的字节偏移；返回 -1 表示不是索引列。
+    int index_key_offset(const std::string& col_name, int& out_len) const {
+        int off = 0;
+        for (size_t i = 0; i < index_meta_.cols.size(); ++i) {
+            if (index_meta_.cols[i].name == col_name) {
+                out_len = index_meta_.cols[i].len;
+                return off;
+            }
+            off += index_meta_.cols[i].len;
+        }
+        return -1;
+    }
+
+    // 判断右表某列是否是索引【完整前缀】的一部分（即索引前 prefix_len 列之内）。
+    bool col_in_prefix(const std::string& col_name, size_t prefix_len) const {
+        for (size_t i = 0; i < prefix_len && i < index_meta_.cols.size(); ++i) {
+            if (index_meta_.cols[i].name == col_name) return true;
+        }
+        return false;
+    }
+
+    // 对一条右表候选记录施加残余过滤（非用于构造索引键的下推条件），
+    // 保证切到 INLJ 后结果与原 NLJ + 右表 Scan 一致。
+    bool right_residual_pass(const RmRecord* rec, size_t key_prefix_len) const {
+        for (const auto& cond : right_conds_) {
+            if (!cond.is_rhs_val) continue;                          // 列-列条件由连接键处理
+            if (cond.lhs_col.tab_name != right_tab_name_) continue;
+            // 已用于构造索引键前缀的等值列不必再查（索引已定位），其余都要过滤。
+            if (cond.op == OP_EQ && col_in_prefix(cond.lhs_col.col_name, key_prefix_len)) {
+                continue;
+            }
+            // 定位右表列
+            const ColMeta* rcol = nullptr;
+            for (const auto& c : right_cols_) {
+                if (c.name == cond.lhs_col.col_name) { rcol = &c; break; }
+            }
+            if (rcol == nullptr) continue;
+            const char* lhs = rec->data + rcol->offset;
+            const Value& rv = cond.rhs_val;
+            int cmp = compare_cell(lhs, rcol->type, rcol->len, rv);
+            bool ok = false;
+            switch (cond.op) {
+                case OP_EQ: ok = (cmp == 0); break;
+                case OP_NE: ok = (cmp != 0); break;
+                case OP_LT: ok = (cmp < 0); break;
+                case OP_GT: ok = (cmp > 0); break;
+                case OP_LE: ok = (cmp <= 0); break;
+                case OP_GE: ok = (cmp >= 0); break;
+                default: ok = true; break;
+            }
+            if (!ok) return false;
+        }
+        return true;
+    }
+
+    // 比较右表列值与常量。返回 <0 / 0 / >0。
+    static int compare_cell(const char* lhs, ColType type, int len, const Value& rv) {
+        if (type == TYPE_INT) {
+            int a = *reinterpret_cast<const int*>(lhs);
+            int b = (rv.type == TYPE_FLOAT) ? (int)rv.float_val : (int)rv.int_val;
+            return (a < b) ? -1 : (a > b ? 1 : 0);
+        } else if (type == TYPE_FLOAT) {
+            float a = *reinterpret_cast<const float*>(lhs);
+            float b = (rv.type == TYPE_INT) ? (float)rv.int_val : rv.float_val;
+            return (a < b) ? -1 : (a > b ? 1 : 0);
+        } else { // TYPE_STRING
+            std::string a(lhs, strnlen(lhs, len));
+            std::string b = rv.str_val;
+            return a.compare(b);
+        }
+    }
+
     /**
-     * 根据当前左表记录，通过索引查找右表中匹配的行
+     * 根据当前左表记录，通过索引查找右表中匹配的行。
+     * 支持复合索引 "等值常量前缀 + 连接键" 构造完整键，并对匹配行施加残余过滤。
      */
     void find_right_matches() {
         right_matches_.clear();
@@ -201,61 +277,86 @@ class IndexNestedLoopJoinExecutor : public AbstractExecutor {
         
         if (!left_rec_) return;
         
-        // 从连接条件中提取键值
-        // 连接条件形如: left_table.col = right_table.col
-        // 需要从 left_rec_ 中提取连接键的值
         std::unique_ptr<char[]> key(new char[index_meta_.col_tot_len]);
         memset(key.get(), 0, index_meta_.col_tot_len);
-        
-        bool key_built = false;
-        int key_offset = 0;  // 索引键中的偏移，从0开始累加
+
+        // 记录索引每一列是否已被填充，用于确定可用作前缀的最长连续长度。
+        std::vector<bool> filled(index_meta_.cols.size(), false);
+
+        // 1) 用右表等值常量条件填充索引前缀列（如 s_w_id=$1）。
+        for (const auto& cond : right_conds_) {
+            if (!cond.is_rhs_val || cond.op != OP_EQ) continue;
+            if (cond.lhs_col.tab_name != right_tab_name_) continue;
+            int len = 0;
+            int off = index_key_offset(cond.lhs_col.col_name, len);
+            if (off < 0) continue;
+            // 找到该列在索引中的序号
+            size_t idx_pos = 0; int acc = 0;
+            for (size_t i = 0; i < index_meta_.cols.size(); ++i) {
+                if (acc == off) { idx_pos = i; break; }
+                acc += index_meta_.cols[i].len;
+            }
+            const Value& v = cond.rhs_val;
+            if (index_meta_.cols[idx_pos].type == TYPE_INT && v.type == TYPE_INT) {
+                int iv = v.int_val; memcpy(key.get() + off, &iv, sizeof(int));
+            } else if (index_meta_.cols[idx_pos].type == TYPE_FLOAT) {
+                float fv = (v.type == TYPE_INT) ? (float)v.int_val : v.float_val;
+                memcpy(key.get() + off, &fv, sizeof(float));
+            } else if (index_meta_.cols[idx_pos].type == TYPE_STRING) {
+                size_t n = std::min((size_t)len, v.str_val.size());
+                memcpy(key.get() + off, v.str_val.data(), n);
+            } else {
+                continue;
+            }
+            filled[idx_pos] = true;
+        }
+
+        // 2) 用连接条件填充连接键列（如 s_i_id = ol_i_id）。
         for (const auto& cond : join_conds_) {
-            if (!cond.is_rhs_val) {
-                // 找到与右表索引列匹配的连接条件
-                std::string right_col_name;
-                std::string left_col_tab;
-                std::string left_col_name;
-                
-                if (cond.rhs_col.tab_name == right_tab_name_) {
-                    right_col_name = cond.rhs_col.col_name;
-                    left_col_tab = cond.lhs_col.tab_name;
-                    left_col_name = cond.lhs_col.col_name;
-                } else if (cond.lhs_col.tab_name == right_tab_name_) {
-                    right_col_name = cond.lhs_col.col_name;
-                    left_col_tab = cond.rhs_col.tab_name;
-                    left_col_name = cond.rhs_col.col_name;
-                } else {
-                    continue;
-                }
-                
-                // 检查是否是索引列，并使用正确的键偏移
-                int cur_key_offset = 0;
-                for (size_t i = 0; i < index_meta_.cols.size(); i++) {
-                    if (index_meta_.cols[i].name == right_col_name) {
-                        // 从左表记录中提取值
-                        const auto& left_cols = left_->cols();
-                        for (const auto& lcol : left_cols) {
-                            if (lcol.name == left_col_name && 
-                                (left_col_tab.empty() || lcol.tab_name == left_col_tab)) {
-                                memcpy(key.get() + cur_key_offset, 
-                                       left_rec_->data + lcol.offset, 
-                                       index_meta_.cols[i].len);
-                                key_built = true;
-                                break;
-                            }
-                        }
-                        break;
-                    }
-                    cur_key_offset += index_meta_.cols[i].len;
+            if (cond.is_rhs_val) continue;
+            std::string right_col_name, left_col_tab, left_col_name;
+            if (cond.rhs_col.tab_name == right_tab_name_) {
+                right_col_name = cond.rhs_col.col_name;
+                left_col_tab = cond.lhs_col.tab_name; left_col_name = cond.lhs_col.col_name;
+            } else if (cond.lhs_col.tab_name == right_tab_name_) {
+                right_col_name = cond.lhs_col.col_name;
+                left_col_tab = cond.rhs_col.tab_name; left_col_name = cond.rhs_col.col_name;
+            } else {
+                continue;
+            }
+            int len = 0;
+            int off = index_key_offset(right_col_name, len);
+            if (off < 0) continue;
+            size_t idx_pos = 0; int acc = 0;
+            for (size_t i = 0; i < index_meta_.cols.size(); ++i) {
+                if (acc == off) { idx_pos = i; break; }
+                acc += index_meta_.cols[i].len;
+            }
+            const auto& left_cols = left_->cols();
+            for (const auto& lcol : left_cols) {
+                if (lcol.name == left_col_name &&
+                    (left_col_tab.empty() || lcol.tab_name == left_col_tab)) {
+                    memcpy(key.get() + off, left_rec_->data + lcol.offset, len);
+                    filled[idx_pos] = true;
+                    break;
                 }
             }
         }
-        
-        if (!key_built) {
+
+        // 3) 计算可用作等值查找的最长连续前缀长度。
+        size_t key_prefix_len = 0;
+        for (size_t i = 0; i < filled.size(); ++i) {
+            if (filled[i]) key_prefix_len++;
+            else break;
+        }
+        if (key_prefix_len == 0) {
+            // 无法构造任何键前缀：保守退化——不返回匹配（上层会跳过该左行）。
+            // 正常情况下连接键至少填充索引首列，不会走到这里。
             return;
         }
-        
-        // 使用索引查找匹配行
+
+        // 4) 若前缀未覆盖整个索引，用 lower/upper bound 做前缀范围扫描；
+        //    否则是完整键的等值查找。IxScan 以 [lower,upper) 遍历。
         Iid lower = right_ih_->lower_bound(key.get());
         Iid upper = right_ih_->upper_bound(key.get());
         
@@ -263,12 +364,13 @@ class IndexNestedLoopJoinExecutor : public AbstractExecutor {
         
         while (!scan->is_end()) {
             Rid rid = scan->rid();
-            // MVCC: 获取可见版本而非直接读物理文件
             auto rec = get_mvcc_record(rid);
             if (rec) {
-                // SSI: 记录右表点读
-                ssi_track_right_read(rid);
-                right_matches_.push_back({rid, std::move(rec)});
+                // 施加残余过滤（非前缀等值列 + 范围/不等条件），保证结果正确。
+                if (right_residual_pass(rec.get(), key_prefix_len)) {
+                    ssi_track_right_read(rid);
+                    right_matches_.push_back({rid, std::move(rec)});
+                }
             }
             scan->next();
         }

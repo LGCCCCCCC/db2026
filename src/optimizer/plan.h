@@ -113,6 +113,11 @@ class JoinPlan : public Plan
         bool use_index_join_;                      // 是否使用索引连接
         std::string right_tab_name_;               // 右表表名（INLJ用）
         std::vector<std::string> index_col_names_; // 索引列名（INLJ用）
+        // 右表(内表)的剩余条件（INLJ 用）：包含用于填充索引前缀的等值常量条件
+        // （如 s_w_id=$1）以及非索引列的残余过滤（如 s_quantity<$5）。
+        // 切换到 INLJ 后右表不再作为独立算子执行，这些条件必须交给 INLJ 执行器
+        // 施加，否则会丢失过滤导致结果错误。
+        std::vector<Condition> right_conds_;
 };
 
 class ProjectionPlan : public Plan

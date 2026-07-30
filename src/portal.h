@@ -250,11 +250,12 @@ class Portal
             } 
         } else if(auto x = std::dynamic_pointer_cast<JoinPlan>(plan)) {
             if (x->use_index_join_) {
-                // 使用索引嵌套循环连接
+                // 使用索引嵌套循环连接。right_conds_ 携带右表下推条件：
+                // 等值常量列用于填充索引前缀，非索引列用于残余过滤。
                 std::unique_ptr<AbstractExecutor> left = convert_plan_executor(x->left_, context);
                 return std::make_unique<IndexNestedLoopJoinExecutor>(
                     std::move(left), sm_manager_, x->right_tab_name_,
-                    x->index_col_names_, x->conds_, context);
+                    x->index_col_names_, x->conds_, x->right_conds_, context);
             } else {
                 // 使用普通嵌套循环连接（用拷贝而非move，避免破坏plan树）
                 std::unique_ptr<AbstractExecutor> left = convert_plan_executor(x->left_, context);

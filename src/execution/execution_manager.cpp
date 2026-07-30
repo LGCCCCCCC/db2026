@@ -659,7 +659,7 @@ void QlManager::collect_stats_helper(std::shared_ptr<Plan> plan, Context *contex
                 auto join_exec = std::make_unique<IndexNestedLoopJoinExecutor>(
                     fresh_portal.convert_plan_executor(join_plan->left_, context),
                     sm_manager_, join_plan->right_tab_name_,
-                    join_plan->index_col_names_, join_plan->conds_, context);
+                    join_plan->index_col_names_, join_plan->conds_, join_plan->right_conds_, context);
                 
                 for (join_exec->beginTuple(); !join_exec->is_end(); join_exec->nextTuple()) {
                     auto rec = join_exec->Next();

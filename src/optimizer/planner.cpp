@@ -1235,8 +1235,19 @@ void Planner::check_index_join(std::shared_ptr<JoinPlan> join_plan)
     if (!right_scan) return;  // 右表不是简单的 Scan
     
     right_tab_name = right_scan->tab_name_;
-    
-    // 检查连接条件中涉及右表的列
+    TabMeta& tab = sm_manager_->db_.get_table(right_tab_name);
+
+    // 收集右表(内表)上的等值常量条件： col_name -> 是否为 OP_EQ 常量。
+    // 这些条件既可能用于填充索引前缀（如 s_w_id=$1），也可能是残余过滤。
+    // right_scan->conds_ 是下推到右表扫描的全部条件（含常量与非索引列过滤）。
+    std::set<std::string> eq_const_cols;
+    for (const auto& c : right_scan->conds_) {
+        if (c.is_rhs_val && c.op == OP_EQ && c.lhs_col.tab_name == right_tab_name) {
+            eq_const_cols.insert(c.lhs_col.col_name);
+        }
+    }
+
+    // 遍历连接条件，找出连接列（列-列等值）
     for (const auto& cond : join_plan->conds_) {
         if (cond.is_rhs_val) continue;  // 只处理列-列条件
         if (cond.op != OP_EQ) continue;  // 只处理等值连接
@@ -1250,28 +1261,47 @@ void Planner::check_index_join(std::shared_ptr<JoinPlan> join_plan)
             continue;
         }
         
-        // 检查右表是否有包含该连接列的索引
-        TabMeta& tab = sm_manager_->db_.get_table(right_tab_name);
+        // 检查右表是否有可用索引：连接列必须是索引的【最后一列】，且第 0..k-1
+        // 列都被等值常量条件绑定。这样 "常量前缀 + 连接键" 恰好覆盖整个索引，
+        // 构造出的是【完整键】——本项目 ix_compare 始终按全部索引列比较，只有
+        // 完整键才能做正确的等值点查（部分键会退化成"尾列==0"的错误匹配）。
+        // 不满足则不启用 INLJ，回退到普通 NLJ（较慢但结果正确），杜绝回归。
         for (const auto& index_meta : tab.indexes) {
-            // 检查索引的第一列是否匹配连接列
-            if (!index_meta.cols.empty() && index_meta.cols[0].name == join_col_name) {
-                // 找到匹配的索引！切换为 INLJ
-                std::vector<std::string> idx_col_names;
-                for (const auto& col : index_meta.cols) {
-                    idx_col_names.push_back(col.name);
-                }
-                
-                // 将右表 ScanPlan 切换为 IndexScan
-                right_scan->tag = T_IndexScan;
-                right_scan->index_col_names_ = idx_col_names;
-                
-                // 标记 JoinPlan 使用 INLJ
-                join_plan->use_index_join_ = true;
-                join_plan->right_tab_name_ = right_tab_name;
-                join_plan->index_col_names_ = idx_col_names;
-                
-                return;  // 找到一个就够了
+            int join_pos = -1;
+            for (size_t i = 0; i < index_meta.cols.size(); ++i) {
+                if (index_meta.cols[i].name == join_col_name) { join_pos = (int)i; break; }
             }
+            if (join_pos < 0) continue;  // 连接列不在此索引中
+            // 必须是最后一列，保证前缀常量 + 连接键覆盖整个索引（完整键）
+            if (join_pos != (int)index_meta.cols.size() - 1) continue;
+
+            // 校验 join_pos 之前的每一列都被等值常量绑定
+            bool prefix_ok = true;
+            for (int i = 0; i < join_pos; ++i) {
+                if (eq_const_cols.count(index_meta.cols[i].name) == 0) {
+                    prefix_ok = false;
+                    break;
+                }
+            }
+            if (!prefix_ok) continue;  // 前缀不完整，此索引不能用于 INLJ
+
+            // 命中：切换为 INLJ
+            std::vector<std::string> idx_col_names;
+            for (const auto& col : index_meta.cols) {
+                idx_col_names.push_back(col.name);
+            }
+
+            right_scan->tag = T_IndexScan;
+            right_scan->index_col_names_ = idx_col_names;
+
+            join_plan->use_index_join_ = true;
+            join_plan->right_tab_name_ = right_tab_name;
+            join_plan->index_col_names_ = idx_col_names;
+            // 把右表下推条件交给 INLJ 执行器：用于填充索引前缀常量列，
+            // 并对匹配行施加残余过滤（非索引列，如 s_quantity<$5）。
+            join_plan->right_conds_ = right_scan->conds_;
+
+            return;  // 找到一个就够了
         }
     }
 }
