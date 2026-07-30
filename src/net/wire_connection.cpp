@@ -19,11 +19,16 @@ See the Mulan PSL v2 for more details. */
 #include <sstream>
 
 #include <mutex>
+#include <atomic>
 
 #include "optimizer/plan.h"
 #include "parser/ast.h"
+#include "wire_intent.h"
 
 namespace wire {
+
+// 全局写意向锁表（路线 A）。所有连接共享，行级热点串行化。
+static IntentManager g_intent_manager;
 
 // ---------------------------------------------------------------------------
 // 全局执行串行化锁（对齐参考实现的 request_mutex）
@@ -140,6 +145,10 @@ struct WireSession {
     txn_id_t txn_id = INVALID_TXN_ID;
     IsolationLevel isolation_level = IsolationLevel::REPEATABLE_READ;
     PreparedDict dict;
+    // 当前事务持有的写意向 key（路线 A）。在开启事务的 batch 里获取，
+    // 事务 commit/abort（sess.txn_id 归 INVALID）后释放。
+    std::vector<intent_key_t> held_intents;
+    uint64_t intent_owner = 0;   // 持有意向的事务 id（作为 owner 标识）
 };
 
 // 执行结果分类
@@ -351,6 +360,15 @@ static bool handle_exec_stream(int fd, const std::string &payload, WireSession &
 // ERROR；在 AUTO_ABORT 下仍必须先清理已有活动事务。”
 // 跨 batch 事务（BEGIN 落在上一个 batch）时，若不在此处回滚，上一个 batch 打开的
 // 事务会一直悬挂，并被后续 batch 的 prepare_txn 复用，破坏原子性契约。
+// 释放会话当前持有的全部写意向（事务已结束时调用）。
+static void release_session_intents(WireSession &sess) {
+    if (!sess.held_intents.empty()) {
+        g_intent_manager.release(sess.held_intents, sess.intent_owner);
+        sess.held_intents.clear();
+        sess.intent_owner = 0;
+    }
+}
+
 static void abort_active_txn(WireSession &sess, const WireDeps &deps) {
     Transaction *txn = deps.txn_manager->get_transaction(sess.txn_id);
     if (txn != nullptr) {
@@ -365,6 +383,7 @@ static void abort_active_txn(WireSession &sess, const WireDeps &deps) {
         }
     }
     sess.txn_id = INVALID_TXN_ID;
+    release_session_intents(sess);
 }
 
 // 发送一个失败 BATCH_RESULT（顶层解码错误，尚未执行任何 operation）。
@@ -498,6 +517,92 @@ static bool resolve_query_schema(const std::string &tmpl,
 }
 
 // ---------------------------------------------------------------------------
+// 写意向元数据提取（路线 A）
+// 从 SQL 模板文本轻量解析出：语句类型、主表名、WHERE 等值 $n 序号。
+// TPC-C 排名语句都是确定性的单表点写/点读，文本解析足够且无歧义。
+// ---------------------------------------------------------------------------
+static std::string wi_lower(const std::string &s) {
+    std::string o = s;
+    for (char &c : o) c = (char)std::tolower((unsigned char)c);
+    return o;
+}
+
+// 从 pos 起跳过空白，读取一个标识符（表名）。返回小写标识符。
+static std::string wi_read_ident(const std::string &s, size_t pos) {
+    while (pos < s.size() && std::isspace((unsigned char)s[pos])) ++pos;
+    size_t start = pos;
+    while (pos < s.size() &&
+           (std::isalnum((unsigned char)s[pos]) || s[pos] == '_')) ++pos;
+    return wi_lower(s.substr(start, pos - start));
+}
+
+// 提取 WHERE 之后出现的所有 $n 序号（1-based）。
+static std::vector<uint16_t> wi_where_ordinals(const std::string &lower_sql) {
+    std::vector<uint16_t> ords;
+    size_t wpos = lower_sql.find("where");
+    if (wpos == std::string::npos) return ords;
+    for (size_t i = wpos; i < lower_sql.size(); ++i) {
+        if (lower_sql[i] == '$' && i + 1 < lower_sql.size() &&
+            std::isdigit((unsigned char)lower_sql[i + 1])) {
+            size_t j = i + 1;
+            int ord = 0;
+            while (j < lower_sql.size() && std::isdigit((unsigned char)lower_sql[j])) {
+                ord = ord * 10 + (lower_sql[j] - '0');
+                ++j;
+            }
+            if (ord >= 1 && ord <= 65535) ords.push_back((uint16_t)ord);
+            i = j - 1;
+        }
+    }
+    return ords;
+}
+
+// 分析一条 prepared 语句，填充 intent_table / intent_key_ordinals / is_write。
+static void analyze_write_intent(PreparedStatement &ps) {
+    ps.intent_table.clear();
+    ps.intent_key_ordinals.clear();
+    ps.is_write = false;
+
+    // 跳过前导空白，取首关键字
+    std::string s = ps.sql_template;
+    size_t p = 0;
+    while (p < s.size() && std::isspace((unsigned char)s[p])) ++p;
+    std::string kw = wi_read_ident(s, p);
+    std::string lower_all = wi_lower(s);
+
+    if (kw == "update") {
+        // update <table> set ... where ...
+        size_t after = p + 6;  // len("update")
+        ps.intent_table = wi_read_ident(s, after);
+        ps.intent_key_ordinals = wi_where_ordinals(lower_all);
+        ps.is_write = true;
+    } else if (kw == "delete") {
+        // delete from <table> where ...
+        size_t fpos = lower_all.find("from");
+        if (fpos != std::string::npos) {
+            ps.intent_table = wi_read_ident(s, fpos + 4);
+        }
+        ps.intent_key_ordinals = wi_where_ordinals(lower_all);
+        ps.is_write = true;
+    } else if (kw == "insert") {
+        // insert into <table> values (...)  —— 无 WHERE，key 序号为空
+        size_t ipos = lower_all.find("into");
+        if (ipos != std::string::npos) {
+            ps.intent_table = wi_read_ident(s, ipos + 4);
+        }
+        ps.is_write = true;
+    } else if (kw == "select") {
+        // select ... from <table> where ...  —— 只在该表可写时用于读锁定
+        size_t fpos = lower_all.find("from");
+        if (fpos != std::string::npos) {
+            ps.intent_table = wi_read_ident(s, fpos + 4);
+        }
+        ps.intent_key_ordinals = wi_where_ordinals(lower_all);
+        ps.is_write = false;
+    }
+}
+
+// ---------------------------------------------------------------------------
 // PREPARE_SET 处理
 // ---------------------------------------------------------------------------
 static bool handle_prepare_set(int fd, const std::string &payload, WireSession &sess,
@@ -533,6 +638,9 @@ static bool handle_prepare_set(int fd, const std::string &payload, WireSession &
             uint32_t sql_bytes = cur.u32();
             const char *sqlp = cur.bytes(sql_bytes);
             ps.sql_template.assign(sqlp, sql_bytes);
+
+            // 提取写意向元数据（表名 + WHERE 等值 $n 序号）
+            analyze_write_intent(ps);
 
             // 对 query 类型解析 schema
             if (ps.result_kind == ResultKind::QUERY) {
@@ -605,6 +713,7 @@ static bool handle_exec_batch(int fd, const std::string &payload, uint8_t flags,
         std::string bound_sql;   // 已绑定参数的 SQL
         bool is_query;
         const PreparedStatement *ps;
+        std::vector<std::string> literals;  // 绑定的参数字面量（用于算意向 key）
     };
     std::vector<Op> ops;
 
@@ -629,6 +738,7 @@ static bool handle_exec_batch(int fd, const std::string &payload, uint8_t flags,
             op.bound_sql = bind_params(ps->sql_template, ps->param_types, literals);
             op.is_query = (ps->result_kind == ResultKind::QUERY);
             op.ps = ps;
+            op.literals = std::move(literals);
             ops.push_back(std::move(op));
         }
         if (!cur.eof()) {
@@ -641,6 +751,42 @@ static bool handle_exec_batch(int fd, const std::string &payload, uint8_t flags,
                                 sess, deps);
     }
     std::cerr << "[BATCH] decoded " << ops.size() << " operations" << std::endl;
+
+    // ---- 写意向预留（路线 A）----
+    // 仅在【本 batch 开启了新事务】时预留（sess.txn_id 进入本 batch 前为 INVALID）。
+    // 对本 batch 中"命中可写表且带 WHERE 等值 key"的操作，按 (表名 + key 参数值) 算行级
+    // 意向 key，在【不持 g_execute_mutex】的情况下按全局序阻塞获取，然后才执行首个
+    // operation（含 BEGIN 取快照）。意向随事务保持，事务结束时释放。
+    // 这样争抢同一热点行的事务被排队串行，其 SI 快照晚于前驱提交，从而避免 WW 冲突 abort。
+    bool opens_new_txn = (sess.txn_id == INVALID_TXN_ID);
+    if (opens_new_txn) {
+        std::vector<intent_key_t> intents;
+        for (const Op &op : ops) {
+            const PreparedStatement *ps = op.ps;
+            if (ps == nullptr || ps->intent_table.empty()) continue;
+            if (ps->intent_key_ordinals.empty()) continue;          // 无 WHERE 等值 key，跳过
+            if (!sess.dict.is_writable_table(ps->intent_table)) continue;  // 只锁可写表
+            intent_key_t h = intent_hash_init();
+            h = intent_hash_str(h, ps->intent_table);
+            bool ok = true;
+            for (uint16_t ord : ps->intent_key_ordinals) {
+                if (ord < 1 || ord > op.literals.size()) { ok = false; break; }
+                // 分隔符防止 ("1","23") 与 ("12","3") 撞 key
+                h = intent_hash_bytes(h, "\x1f", 1);
+                h = intent_hash_str(h, op.literals[ord - 1]);
+            }
+            if (ok) intents.push_back(h);
+        }
+        if (!intents.empty()) {
+            // owner 用一个本 batch 稳定且唯一的 id：复用即将开启事务的占位。
+            // 这里用线程地址 + 单调计数保证唯一；事务开启后 held 与 sess 生命周期绑定。
+            static std::atomic<uint64_t> s_owner_seq{1};
+            uint64_t owner = s_owner_seq.fetch_add(1);
+            g_intent_manager.acquire(intents, owner);
+            sess.held_intents = std::move(intents);
+            sess.intent_owner = owner;
+        }
+    }
 
     // 事务生命周期由 batch 内的 prepared BEGIN/COMMIT operation 显式驱动，
     // 并通过 sess.txn_id 跨多个 EXEC_BATCH 请求保持（附件 A 第 7 节：
@@ -697,6 +843,13 @@ static bool handle_exec_batch(int fd, const std::string &payload, uint8_t flags,
               << " executed=" << executed << " op_count=" << ops.size()
               << " failed_op=" << (int)failed_op
               << " result_count=" << result_count << std::endl;
+
+    // 写意向释放（路线 A）：若事务已结束（COMMIT/ABORT 后 sess.txn_id 归 INVALID，
+    // 或本 batch 内隐式事务已自动提交），释放本会话持有的全部意向；否则（BEGIN 后
+    // 事务仍活动、跨到下一个 batch）保留意向直到结束。
+    if (sess.txn_id == INVALID_TXN_ID) {
+        release_session_intents(sess);
+    }
 
     // 构造 BATCH_RESULT
     // 字段布局（参照附件A + 参考实现 EncodeBatchResult）：
