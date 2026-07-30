@@ -18,10 +18,29 @@ See the Mulan PSL v2 for more details. */
 #include <iostream>
 #include <sstream>
 
+#include <mutex>
+
 #include "optimizer/plan.h"
 #include "parser/ast.h"
 
 namespace wire {
+
+// ---------------------------------------------------------------------------
+// 全局执行串行化锁（对齐参考实现的 request_mutex）
+// ---------------------------------------------------------------------------
+// 我们的 B+ 树 / MVCC / 缓冲池在多连接并发下不够健壮（游标失效、结构中间态、
+// 细粒度 latch 竞争），32 连接 TPC-C warmup 会出现执行卡死而进程存活的现象
+// （Response read timeout）。参考实现（高性能参考）用一把全局 request_mutex 把
+// 【整条语句的执行】串行化：任意时刻只有一个语句在真正 analyze/optimize/执行/提交，
+// 从根本上消除并发访问共享结构导致的挂起。
+//
+// 说明：
+// - 锁只覆盖单条语句的执行（execute_core），不跨越网络读写，也不跨越同一 batch
+//   的多个 operation —— 每个 operation 各自加解锁，允许不同连接的语句在 batch
+//   operation 之间公平交错，事务隔离仍由 MVCC/SSI 负责。
+// - 显式事务(BEGIN..COMMIT)跨多条语句依旧成立：锁在每条语句边界释放，不改变
+//   事务生命周期，仅串行化“物理执行”这一段。
+static std::mutex g_execute_mutex;
 
 // ---------------------------------------------------------------------------
 // 参数绑定：把 typed value 拼回 SQL 模板的 $n。
@@ -168,6 +187,10 @@ static ExecOutcome execute_core(const std::string &sql, WireSession &sess,
                                 const WireDeps &deps, StreamResponse *stream,
                                 BatchResultCollector *batch, bool send_command_ok,
                                 std::string *diagnostic) {
+    // 全局串行化整条语句的执行（见 g_execute_mutex 说明）。RAII 保证任何返回/异常
+    // 路径都会释放，杜绝 latch/锁泄漏。
+    std::lock_guard<std::mutex> exec_guard(g_execute_mutex);
+
     Context context(deps.txn_manager->get_lock_manager(), deps.log_manager, nullptr);
     context.mvcc_mgr_ = deps.txn_manager->get_mvcc_manager();
     context.ssi_mgr_ = deps.txn_manager->get_ssi_manager();
@@ -407,6 +430,11 @@ static bool resolve_query_schema(const std::string &tmpl,
         }
     }
     std::string sql = bind_params(tmpl, param_types, dummy);
+
+    // 与 execute_core 共用全局执行锁：PREPARE_SET 的 schema 解析同样会跑
+    // analyze/plan_query/convert_plan_executor，访问共享的 optimizer/catalog，
+    // 32 连接同时 PREPARE_SET 时必须串行化，避免并发访问导致挂起/错乱。
+    std::lock_guard<std::mutex> exec_guard(g_execute_mutex);
 
     Context context(deps.txn_manager->get_lock_manager(), deps.log_manager, nullptr);
     context.mvcc_mgr_ = deps.txn_manager->get_mvcc_manager();
