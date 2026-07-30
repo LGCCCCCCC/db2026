@@ -50,7 +50,8 @@ typedef enum PlanTag{
     T_SetIsolationLevel,  // 新增：设置隔离级别
     T_StaticCheckpoint,   // 新增：静态检查点
     T_Load,               // 新增：LOAD 数据装载
-    T_Explain
+    T_Explain,
+    T_SetOutputFile  // 新增：SET OUTPUT_FILE ON/OFF
 } PlanTag;
 
 // 查询执行计划
@@ -310,6 +311,17 @@ class SetIsolationLevelPlan : public Plan
             isolation_level_ = level;
         }
     ast::SvIsolationLevel isolation_level_;
+};
+
+// SET OUTPUT_FILE ON/OFF 计划
+class SetOutputFilePlan : public Plan
+{
+    public:
+        SetOutputFilePlan(bool on) {
+            Plan::tag = T_SetOutputFile;
+            output_file_on_ = on;
+        }
+    bool output_file_on_;
 };
 
 // LOAD 数据装载计划

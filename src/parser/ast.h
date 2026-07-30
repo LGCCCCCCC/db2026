@@ -377,6 +377,13 @@ struct SetIsolationLevelStmt : public TreeNode {
     SetIsolationLevelStmt(SvIsolationLevel level) : isolation_level_(level) {}
 };
 
+// SET OUTPUT_FILE ON/OFF
+struct SetOutputFileStmt : public TreeNode {
+    bool output_file_on_;
+
+    SetOutputFileStmt(bool on) : output_file_on_(on) {}
+};
+
 // LOAD file_name INTO table_name
 struct LoadStmt : public TreeNode {
     std::string file_name;

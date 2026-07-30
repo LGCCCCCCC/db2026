@@ -59,6 +59,9 @@ class Optimizer {
         } else if (auto x = std::dynamic_pointer_cast<ast::SetIsolationLevelStmt>(query->parse)) {
             // Set Isolation Level Plan
             return std::make_shared<SetIsolationLevelPlan>(x->isolation_level_);
+        } else if (auto x = std::dynamic_pointer_cast<ast::SetOutputFileStmt>(query->parse)) {
+            // Set Output File Plan
+            return std::make_shared<SetOutputFilePlan>(x->output_file_on_);
         } else if (auto x = std::dynamic_pointer_cast<ast::CreateStaticCheckpoint>(query->parse)) {
             // Static Checkpoint
             return std::make_shared<OtherPlan>(T_StaticCheckpoint, std::string());

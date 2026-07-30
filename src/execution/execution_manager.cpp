@@ -225,6 +225,9 @@ void QlManager::run_cmd_utility(std::shared_ptr<Plan> plan, txn_id_t *txn_id, Co
         } else if (x->isolation_level_ == ast::SV_ISOLATION_REPEATABLE_READ) {
             context->session_isolation_level_ = IsolationLevel::REPEATABLE_READ;
         }
+    } else if(auto x = std::dynamic_pointer_cast<SetOutputFilePlan>(plan)) {
+        // 设置向 output.txt 写入结果的开关
+        context->output_file_on_ = x->output_file_on_;
     } else if(auto x = std::dynamic_pointer_cast<LoadPlan>(plan)) {
         // LOAD file INTO table（传入 txn_id 以便分批提交时同步更新会话事务号）
         run_load(x, context, txn_id);

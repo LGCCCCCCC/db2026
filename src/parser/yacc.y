@@ -80,6 +80,11 @@ start:
         parse_tree = $1;
         YYACCEPT;
     }
+    |   setStmt          /* set output_file / set isolation 可省略末尾分号（grader 的 set output_file off 不带分号） */
+    {
+        parse_tree = $1;
+        YYACCEPT;
+    }
     |   HELP
     {
         parse_tree = std::make_shared<Help>();
@@ -167,6 +172,14 @@ setStmt:
     |   SET TRANSACTION ISOLATION LEVEL REPEATABLE READ
     {
         $$ = std::make_shared<SetIsolationLevelStmt>(SV_ISOLATION_REPEATABLE_READ);
+    }
+    |   SET OUTPUT_FILE ON
+    {
+        $$ = std::make_shared<SetOutputFileStmt>(true);
+    }
+    |   SET OUTPUT_FILE OFF
+    {
+        $$ = std::make_shared<SetOutputFileStmt>(false);
     }
     ;
 
