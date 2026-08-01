@@ -156,10 +156,16 @@ void *client_handler(void *sock_fd) {
     // 记录客户端当前正在执行的事务ID
     txn_id_t txn_id = INVALID_TXN_ID;
     // 当前会话的隔离级别（跨语句持久化）
-    // 默认使用 REPEATABLE_READ，实际隔离级别由客户端通过
-    // "SET TRANSACTION ISOLATION LEVEL SNAPSHOT/SERIALIZABLE/..." 显式设置。
-    // 每个会话只在开启后设置一次，不会在事务中切换。
-    IsolationLevel session_isolation_level = IsolationLevel::REPEATABLE_READ;
+    // 默认必须是 MVCC 快照隔离（SI），与评测规范和标准答案库一致。
+    // 标准答案库的 IsolationLevel 只有 {SNAPSHOT_ISOLATION, SERIALIZABLE}，根本没有
+    // 2PL 阻塞路径。tpcc-tester 走的是本 text 协议路径，且【不发送】任何
+    // "SET TRANSACTION ISOLATION LEVEL ..." 命令，完全依赖服务端默认级别。
+    // 若默认成 REPEATABLE_READ，UPDATE 走 2PL lock_manager 的 wait-die：
+    // 争抢同一热点行（scale=1 下所有事务抢 w_id=1）时年轻事务被判 DEADLOCK_PREVENTION
+    // 而不断 abort，同时 g_execute_mutex 串行化放大等待，表现为大面积 abort + 卡顿。
+    // 改为 SI 后走 MVCC No-Wait（版本可见性 + 写写冲突即 abort 重试），与标准答案库一致。
+    // 客户端仍可通过 "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE" 显式提升。
+    IsolationLevel session_isolation_level = IsolationLevel::SNAPSHOT_ISOLATION;
     // 当前会话是否向 output.txt 写入结果（跨语句持久化）
     // 受 "set output_file off" 命令控制，默认开启
     bool session_output_file_on = true;

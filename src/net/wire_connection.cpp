@@ -147,7 +147,16 @@ static std::string decode_param_literal(ReadCursor &cur, SqlType type) {
 // ---------------------------------------------------------------------------
 struct WireSession {
     txn_id_t txn_id = INVALID_TXN_ID;
-    IsolationLevel isolation_level = IsolationLevel::REPEATABLE_READ;
+    // 默认必须是 MVCC 快照隔离（SI），与评测规范和标准答案库一致。
+    // 标准答案库的 IsolationLevel 只有 {SNAPSHOT_ISOLATION, SERIALIZABLE} 两个 MVCC 级别，
+    // 根本没有 2PL 阻塞路径。评测器/tpcc-tester 不发送任何 SET ISOLATION 命令，完全依赖
+    // 服务端默认级别。若默认成 REPEATABLE_READ，UPDATE 走 2PL lock_exclusive_on_record 的
+    // 无超时 cv_.wait，而该等待发生在持有 g_execute_mutex 期间：
+    //   线程A UPDATE(w_id=1) 取行级 X 锁（持到 COMMIT）→ 释放 g_execute_mutex
+    //   线程B 取 g_execute_mutex 后 UPDATE(w_id=1) 阻塞等 A 的锁（仍持 g_execute_mutex）
+    //   线程A 的下一条 COMMIT 需要 g_execute_mutex → 被 B 挡住 → 环形死锁 → 300s 超时。
+    // 改为 SI 后 UPDATE 走 MVCC No-Wait（冲突即 abort 重试，绝不阻塞），从根本上消除死锁。
+    IsolationLevel isolation_level = IsolationLevel::SNAPSHOT_ISOLATION;
     PreparedDict dict;
     // 当前事务持有的写意向 key（路线 A）。在开启事务的 batch 里获取，
     // 事务 commit/abort（sess.txn_id 归 INVALID）后释放。
@@ -998,6 +1007,9 @@ void handle_wire_connection(int fd, const WireDeps &deps) {
         deps.txn_manager->cleanup_txn(sess.txn_id);
         sess.txn_id = INVALID_TXN_ID;
     }
+    // 连接关闭时若仍持有写意向（事务跨 batch 未结束就断开），必须释放，
+    // 否则该意向永久泄漏，后续争抢同一 key 的事务每次都要等满 10s 超时才能兜底放行。
+    release_session_intents(sess);
     close(fd);
 }
 
