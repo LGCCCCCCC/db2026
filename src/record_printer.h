@@ -54,26 +54,26 @@ public:
     void print_record(const std::vector<std::string> &rec_str, Context *context) const {
         assert(rec_str.size() == num_cols);
         if (!context->text_buffer_writable()) return;   // Wire Protocol 路径无文本缓冲
+        if (context->ellipsis_) {
+            return;
+        }
+        // 关键：整行原子写入。先把整行拼好，再判断是否放得下。
+        // 若逐列判断，缓冲区在一行中途写满时会只发出该行的前若干列（例如 18 列只发 12 列），
+        // 客户端/测试器解析该行时会报 "行列数不匹配"。整行一次性判断可保证每行要么完整、要么不发。
+        std::stringstream row;
         for (auto col: rec_str) {
             if (col.size() > COL_WIDTH) {
                 col = col.substr(0, COL_WIDTH - 3) + "...";
             }
-            // std::cout << "| " << std::setw(COL_WIDTH) << col << ' ';
-            std::stringstream ss;
-            ss << "| " << std::setw(COL_WIDTH) << col << " ";
-            if(context->ellipsis_ == false && *context->offset_ + RECORD_COUNT_LENGTH + ss.str().length() < BUFFER_LENGTH) {
-                memcpy(context->data_send_ + *(context->offset_), ss.str().c_str(), ss.str().length());
-                *(context->offset_) = *(context->offset_) + ss.str().length();
-            }
-            else {
-                context->ellipsis_ = true;
-            }
+            row << "| " << std::setw(COL_WIDTH) << col << " ";
         }
-        // std::cout << "|\n";
-        std::string str = "|\n";
-        if(context->ellipsis_ == false && *context->offset_ + RECORD_COUNT_LENGTH + str.length() < BUFFER_LENGTH) {
+        row << "|\n";
+        std::string str = row.str();
+        if (*context->offset_ + RECORD_COUNT_LENGTH + str.length() < BUFFER_LENGTH) {
             memcpy(context->data_send_ + *(context->offset_), str.c_str(), str.length());
             *(context->offset_) = *(context->offset_) + str.length();
+        } else {
+            context->ellipsis_ = true;
         }
     }
 

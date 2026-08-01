@@ -455,16 +455,22 @@ void QlManager::select_from(std::unique_ptr<AbstractExecutor> executorTreeRoot, 
         return;
     }
 
+    const auto &exec_cols = executorTreeRoot->cols();
     std::vector<std::string> captions;
     captions.reserve(sel_cols.size());
-    for (auto &sel_col : sel_cols) {
-        // 优先使用别名，如果没有别名则使用列名
+    for (size_t i = 0; i < sel_cols.size(); ++i) {
+        auto &sel_col = sel_cols[i];
+        // 优先使用别名，其次列名，最后回退到执行器输出列名
+        // （COUNT(*) 等无 col_name 的聚合列，执行器已生成 "COUNT(*)" 之类的名字，
+        //  必须回退到它，否则表头列名为空，客户端/测试器会把表头解析成 0 列，
+        //  与实际 1 列的数据行不匹配。此行为与标准答案库保持一致。）
         if (!sel_col.alias.empty()) {
             captions.push_back(sel_col.alias);
         } else if (!sel_col.col_name.empty()) {
             captions.push_back(sel_col.col_name);
+        } else if (i < exec_cols.size() && !exec_cols[i].name.empty()) {
+            captions.push_back(exec_cols[i].name);
         } else {
-            // 对于 COUNT(*) 等没有列名的情况，使用空字符串或默认名称
             captions.push_back("");
         }
     }
