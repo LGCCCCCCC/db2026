@@ -130,6 +130,30 @@ public:
         return active_txns_;
     }
 
+    // 判断一条版本链是否"完全稳定"：所有版本都在给定水位(watermark)之前提交，
+    // 且不存在未提交的创建/删除、也不存在 >= 水位的近期提交。
+    // 稳定的版本链对【所有】当前活跃事务的可见结果完全一致（都等于物理最新已提交数据），
+    // 因此无需再做补充扫描（既不会漏读被并发 UPDATE 移动索引键的记录，
+    // 也不会漏读被并发 DELETE 的记录）。用于跳过海量"历史静止行"（如批量装载后从未被
+    // 并发事务触碰的行），把补充扫描的代价从 O(表全量) 降到 O(近期被写入的行)。
+    // watermark 应为当前所有活跃事务 start_ts 的最小值（get_min_active_start_ts）。
+    static bool chain_all_settled_before(const std::vector<RecordVersion>& versions,
+                                         timestamp_t watermark) {
+        for (const auto& ver : versions) {
+            // 未提交的创建：可能是并发事务的写入，不能跳过
+            if (ver.create_ts == INVALID_TS) return false;
+            // 近期提交的创建（>= 水位）：可能对部分活跃事务不可见，不能跳过
+            // create_ts == 0 是"先于所有事务存在"的占位，视为最旧，安全
+            if (ver.create_ts != 0 && ver.create_ts >= watermark) return false;
+            // 删除标记
+            if (ver.deleted_by != INVALID_TXN_ID) {
+                if (ver.delete_ts == INVALID_TS) return false;      // 未提交删除
+                if (ver.delete_ts >= watermark) return false;       // 近期删除
+            }
+        }
+        return true;
+    }
+
     // ========== 表级清理 ==========
 
     // 清除指定表的所有版本信息（用于 DROP TABLE�?
@@ -149,6 +173,8 @@ public:
         version_store_[tab_name][rid].push_back(ver);
         // 维护反向索引：txn_id �?[(tab_name, rid)]
         txn_versions_[txn_id].emplace_back(tab_name, rid);
+        // 登记脏行：该 rid 版本链新增了未提交版本，补充扫描需要考虑它
+        dirty_rids_[tab_name].insert(rid);
     }
 
     // 检测到写写冲突时调用：在仍持有 version_latch_ 的临界区内立即把当前事务
@@ -550,24 +576,39 @@ public:
             const std::string& tab_name, txn_id_t txn_id,
             timestamp_t start_ts, const std::set<txn_id_t>& active_at_begin,
             const std::function<bool(const Rid&)>& is_present) {
+        // 水位：删除已在水位前提交的记录，对所有活跃事务都不可见（compute_visible 必返回 -1），
+        // 无需再做 is_present() 缓冲池访问，直接跳过。避免 deleted_rids_ 积压时的 O(全量) 开销。
+        timestamp_t watermark = get_min_active_start_ts();
         std::lock_guard<std::mutex> lock(version_latch_);
         std::vector<std::pair<Rid, RmRecord>> result;
         auto di = deleted_rids_.find(tab_name);
         if (di == deleted_rids_.end()) return result;  // 本表无任何删除，快速返回
         auto it = version_store_.find(tab_name);
         if (it == version_store_.end()) return result;
-        for (const Rid& rid : di->second) {
-            if (is_present(rid)) continue;  // 物理存在，普通扫描已处理
+        auto& del_set = di->second;
+        for (auto rit = del_set.begin(); rit != del_set.end(); ) {
+            const Rid& rid = *rit;
             auto rid_it = it->second.find(rid);
-            if (rid_it == it->second.end()) continue;
+            if (rid_it == it->second.end() || rid_it->second.empty()) {
+                rit = del_set.erase(rit);  // 版本链已清理，删除标记不再需要
+                continue;
+            }
             auto& versions = rid_it->second;
-            if (versions.empty()) continue;
+            // 剪枝+惰性删除：删除已在水位前提交的行对所有活跃事务不可见（compute_visible 必返回 -1），
+            // 未来对所有事务也不可见，可安全从 del_set 移除（省去后续 is_present I/O 及遍历）。
+            if (watermark != INVALID_TS && chain_all_settled_before(versions, watermark)) {
+                rit = del_set.erase(rit);
+                continue;
+            }
+            ++rit;
+            if (is_present(rid)) continue;  // 物理存在，普通扫描已处理
             std::unique_ptr<RmRecord> rec;
             int vis = compute_visible_nolock(versions, txn_id, start_ts, active_at_begin, rec);
             if (vis == 1 && rec != nullptr) {
                 result.emplace_back(rid, *rec);
             }
         }
+        if (del_set.empty()) deleted_rids_.erase(di);
         return result;
     }
 
@@ -587,22 +628,43 @@ public:
             const std::function<std::unique_ptr<RmRecord>(const Rid&)>& get_physical) {
         // 第一阶段：在持有 version_latch_ 时，收集所有候选 rid 及其 MVCC 可见版本
         // 不在锁内做 I/O，避免持锁时间过长
+        // 水位：所有活跃事务中最小的 start_ts。版本链完全稳定在水位之前的行，
+        // 对所有活跃事务的可见结果都等于物理最新数据，无需补充扫描。
+        timestamp_t watermark = get_min_active_start_ts();
+
         std::vector<std::pair<Rid, RmRecord>> candidates;
         {
             std::lock_guard<std::mutex> lock(version_latch_);
+            auto dit = dirty_rids_.find(tab_name);
+            if (dit == dirty_rids_.end()) return {};  // 本表无任何近期写入，快速返回
             auto it = version_store_.find(tab_name);
             if (it == version_store_.end()) return {};
 
-            for (auto& [rid, versions] : it->second) {
-                if (versions.empty()) continue;
-                if (!is_present(rid)) continue;
-
+            // 只遍历“脏行”集合（近期被写入的 rid），而非整表 version_store_。
+            // 遍历中对已完全稳定的行做惰性删除，使集合规模收敛到真正活跃的行。
+            auto& dirty_set = dit->second;
+            for (auto rit = dirty_set.begin(); rit != dirty_set.end(); ) {
+                const Rid& rid = *rit;
+                auto rid_it = it->second.find(rid);
+                if (rid_it == it->second.end() || rid_it->second.empty()) {
+                    // 版本链已被清理（GC/abort），该行不再脏
+                    rit = dirty_set.erase(rit);
+                    continue;
+                }
+                auto& versions = rid_it->second;
+                // 完全稳定的行：对所有活跃事务可见结果一致，无需补充扫描，且未来也不会再脏 → 删除
+                if (watermark != INVALID_TS && chain_all_settled_before(versions, watermark)) {
+                    rit = dirty_set.erase(rit);
+                    continue;
+                }
+                ++rit;
+                if (!is_present(rid)) continue;  // 物理缺失（被删）由 absent 路径负责
                 std::unique_ptr<RmRecord> mvcc_rec;
                 int vis = compute_visible_nolock(versions, txn_id, start_ts, active_at_begin, mvcc_rec);
                 if (vis != 1 || mvcc_rec == nullptr) continue;
-
                 candidates.emplace_back(rid, *mvcc_rec);
             }
+            if (dirty_set.empty()) dirty_rids_.erase(dit);
         }
 
         // 第二阶段：在释放 version_latch_ 后，比较物理数据（可能涉及 I/O）
@@ -799,5 +861,12 @@ private:
     std::unordered_map<txn_id_t, std::vector<std::pair<std::string, Rid>>> txn_versions_;
     // 删除索引：tab_name �?被标记删除过�?rid 集合（供补充扫描快速定位物理缺失记录）
     std::map<std::string, std::set<Rid, RidCompare>> deleted_rids_;
+    // 脏行索引：tab_name → 版本链“可能尚未稳定”的 rid 集合。任何 create_version（INSERT/UPDATE
+    // 产生的新版本）都会登记到这里。get_visible_updated_records 只遍历本集合而非整表
+    // version_store_，把补充扫描代价从 O(表全量) 降到 O(近期被写入的行)。遍历时对已完全稳定
+    // （所有版本都在水位前提交）的行做惰性删除——水位只增不减，稳定的行未来对所有事务都可见，
+    // 不会再产生补充读需求，删除是安全的。这解决了 order_line/orders/new_orders 等大表在
+    // 每次索引扫描时被全量遍历导致 Delivery EXEC_BATCH 超时的根因。
+    std::map<std::string, std::set<Rid, RidCompare>> dirty_rids_;
     mutable std::mutex version_latch_;
 };
