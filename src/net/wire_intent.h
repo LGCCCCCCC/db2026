@@ -47,10 +47,13 @@ class IntentManager {
 public:
     static constexpr size_t kShardCount = 64;
 
-    // 按全局序获取一组意向 key，归属 owner_id。阻塞直到全部到手。
-    // keys 允许重复/乱序，内部会排序去重。
-    void acquire(const std::vector<intent_key_t> &keys, uint64_t owner_id) {
-        if (keys.empty()) return;
+    // 按全局序【No-Wait】获取一组意向 key，归属 owner_id。
+    // 全部到手返回 true；任一 key 已被其它 owner 持有则【立即释放已占的、返回 false】，
+    // 绝不阻塞。对齐参考实现 LockManager::try_acquire_write_intents 的语义：
+    // 抢不到即让调用方 abort 重试，而不是傻等——这是消除云端 warmup 超时/卡顿的关键。
+    // keys 允许重复/乱序，内部会排序去重（按 shard 序，避免与并发获取形成环）。
+    bool acquire(const std::vector<intent_key_t> &keys, uint64_t owner_id) {
+        if (keys.empty()) return true;
         std::vector<intent_key_t> ordered = keys;
         std::sort(ordered.begin(), ordered.end(), [](intent_key_t a, intent_key_t b) {
             size_t sa = shard_of(a), sb = shard_of(b);
@@ -58,17 +61,31 @@ public:
         });
         ordered.erase(std::unique(ordered.begin(), ordered.end()), ordered.end());
 
+        std::vector<intent_key_t> acquired;
+        acquired.reserve(ordered.size());
         for (intent_key_t key : ordered) {
             Shard &sh = shards_[shard_of(key)];
             std::unique_lock<std::mutex> guard(sh.latch);
-            // 等到该 key 空闲或已归自己
-            sh.cv.wait_for(guard, std::chrono::seconds(10), [&] {
-                auto it = sh.owners.find(key);
-                return it == sh.owners.end() || it->second == owner_id;
-            });
-            // 无论是否超时都占有（超时是兜底，避免永久挂起）
+            auto it = sh.owners.find(key);
+            if (it != sh.owners.end() && it->second != owner_id) {
+                // 冲突：立刻回滚已占有的 key，返回失败（No-Wait）
+                guard.unlock();
+                for (intent_key_t k : acquired) {
+                    Shard &s2 = shards_[shard_of(k)];
+                    std::unique_lock<std::mutex> g2(s2.latch);
+                    auto it2 = s2.owners.find(k);
+                    if (it2 != s2.owners.end() && it2->second == owner_id) {
+                        s2.owners.erase(it2);
+                        g2.unlock();
+                        s2.cv.notify_all();
+                    }
+                }
+                return false;
+            }
             sh.owners[key] = owner_id;
+            acquired.push_back(key);
         }
+        return true;
     }
 
     // 释放 owner_id 持有的一组意向 key。

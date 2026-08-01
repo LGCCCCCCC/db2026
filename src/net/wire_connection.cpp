@@ -416,6 +416,30 @@ static bool send_batch_error(int fd, const std::string &msg, WireSession &sess,
     return write_all(fd, frame);
 }
 
+// 发送 BATCH_RESULT，status = TRANSACTION_ABORT（可重试）。
+// 用于写意向 No-Wait 抢占失败：在执行任何 operation 前即判定本事务需中止，
+// 先清理活动事务并释放意向，再回一个 executed=0 / status=1 / failed_op=0 的
+// BATCH_RESULT。tester 收到 TRANSACTION_ABORT 会重试该事务（对齐 SI 冲突语义）。
+static bool send_batch_txn_abort(int fd, const std::string &msg, WireSession &sess,
+                                 const WireDeps &deps) {
+    abort_active_txn(sess, deps);   // 清理活动事务 + 释放本会话意向（幂等）
+
+    std::string diag = msg;
+    if (diag.size() > 60000) diag.resize(60000);
+    std::string body;
+    put_u16(body, 0);                                                    // executed_operations
+    body.push_back(static_cast<char>(BatchStatus::TRANSACTION_ABORT));   // status = 1
+    put_u16(body, 0);                                                    // failed_operation
+    put_u32(body, static_cast<uint32_t>(diag.size()));                   // diagnostic_bytes
+    body.append(diag);
+    put_u16(body, 0);                                                    // result_count
+    std::string frame;
+    encode_frame_header(frame, static_cast<uint8_t>(RespTag::BATCH_RESULT),
+                        static_cast<uint32_t>(body.size()), 0);
+    frame.append(body);
+    return write_all(fd, frame);
+}
+
 // 执行 batch 内一个 operation。query 结果收集到 one_result（已编码为
 // operation_index + row_count + rows）。返回执行结果分类。
 static ExecOutcome execute_batch_op(const std::string &sql, bool is_query,
@@ -828,6 +852,9 @@ static bool handle_exec_batch(int fd, const std::string &payload, uint8_t flags,
         for (const Op &op : ops) {
             const PreparedStatement *ps = op.ps;
             if (ps == nullptr || ps->intent_table.empty()) continue;
+            if (!ps->is_write) continue;                            // 只读语句不预留写意向（关键：
+                                                                    // NewOrder/Payment 开头的 SELECT district/warehouse
+                                                                    // 曾误占写意向并持有整个事务，制造热点排队）
             if (ps->intent_key_ordinals.empty()) continue;          // 无 WHERE 等值 key，跳过
             if (!sess.dict.is_writable_table(ps->intent_table)) continue;  // 只锁可写表
             intent_key_t h = intent_hash_init();
@@ -846,7 +873,12 @@ static bool handle_exec_batch(int fd, const std::string &payload, uint8_t flags,
             // 这里用线程地址 + 单调计数保证唯一；事务开启后 held 与 sess 生命周期绑定。
             static std::atomic<uint64_t> s_owner_seq{1};
             uint64_t owner = s_owner_seq.fetch_add(1);
-            g_intent_manager.acquire(intents, owner);
+            // No-Wait：抢不到热点意向立刻按事务中止处理（对齐参考实现 try_acquire_write_intents）。
+            // 绝不阻塞——阻塞是云端 warmup 超时/卡顿的根因。tester 会重试该事务。
+            if (!g_intent_manager.acquire(intents, owner)) {
+                // send_batch_txn_abort 内部已 abort_active_txn（清理事务+释放意向）
+                return send_batch_txn_abort(fd, "write intent conflict (no-wait)", sess, deps);
+            }
             sess.held_intents = std::move(intents);
             sess.intent_owner = owner;
         }
