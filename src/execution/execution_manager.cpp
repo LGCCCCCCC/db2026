@@ -426,7 +426,8 @@ void QlManager::select_from(std::unique_ptr<AbstractExecutor> executorTreeRoot, 
         for (executorTreeRoot->beginTuple(); !executorTreeRoot->is_end(); executorTreeRoot->nextTuple()) {
             auto Tuple = executorTreeRoot->Next();
             if (Tuple == nullptr) break;
-            context->wire_batch_->add_row(out_cols, Tuple->data);
+            // null_flags 承载 SQL NULL（如空输入上的 MIN/MAX），RmRecord 本身无法表达
+            context->wire_batch_->add_row(out_cols, Tuple->data, executorTreeRoot->null_flags());
         }
         return;
     }
@@ -448,7 +449,7 @@ void QlManager::select_from(std::unique_ptr<AbstractExecutor> executorTreeRoot, 
         for (executorTreeRoot->beginTuple(); !executorTreeRoot->is_end(); executorTreeRoot->nextTuple()) {
             auto Tuple = executorTreeRoot->Next();
             if (Tuple == nullptr) break;
-            context->wire_stream_->send_row(out_cols, Tuple->data);
+            context->wire_stream_->send_row(out_cols, Tuple->data, executorTreeRoot->null_flags());
             num_rec++;
         }
         context->wire_stream_->send_result_end(num_rec);

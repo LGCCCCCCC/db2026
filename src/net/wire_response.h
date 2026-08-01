@@ -34,8 +34,13 @@ namespace wire {
 //   INT32:   i32
 //   FLOAT32: u32 (IEEE-754 binary32 原始位模式)
 //   CHAR:    u32 byte_count + bytes（逻辑字符串，去掉定长 padding，不追加 NUL）
-inline void encode_cell(std::string &buf, ColType type, const char *data, int len) {
-    buf.push_back(1);  // present = 1（本届正式负载不要求 SQL NULL）
+inline void encode_cell(std::string &buf, ColType type, const char *data, int len,
+                        bool is_null = false) {
+    if (is_null) {
+        buf.push_back(0);  // present = 0，后面不跟值
+        return;
+    }
+    buf.push_back(1);
     if (type == TYPE_INT) {
         int v;
         std::memcpy(&v, data, sizeof(int));
@@ -84,10 +89,14 @@ public:
     }
 
     // 发送一行 ROW frame。data 为整条记录缓冲，按 cols 顺序串联 cell。
-    void send_row(const std::vector<ColMeta> &cols, const char *data) {
+    // null_flags 非空时按列指示哪些 cell 为 SQL NULL（present=0）。
+    void send_row(const std::vector<ColMeta> &cols, const char *data,
+                  const std::vector<bool> *null_flags = nullptr) {
         std::string payload;
-        for (const auto &c : cols) {
-            encode_cell(payload, c.type, data + c.offset, c.len);
+        for (size_t i = 0; i < cols.size(); ++i) {
+            const auto &c = cols[i];
+            bool is_null = (null_flags != nullptr && i < null_flags->size() && (*null_flags)[i]);
+            encode_cell(payload, c.type, data + c.offset, c.len, is_null);
         }
         send_frame(static_cast<uint8_t>(RespTag::ROW), payload);
     }
@@ -150,9 +159,12 @@ public:
         put_u32(buf_, 0);  // row_count 占位，结束时回填
     }
 
-    void add_row(const std::vector<ColMeta> &cols, const char *data) {
-        for (const auto &c : cols) {
-            encode_cell(buf_, c.type, data + c.offset, c.len);
+    void add_row(const std::vector<ColMeta> &cols, const char *data,
+                 const std::vector<bool> *null_flags = nullptr) {
+        for (size_t i = 0; i < cols.size(); ++i) {
+            const auto &c = cols[i];
+            bool is_null = (null_flags != nullptr && i < null_flags->size() && (*null_flags)[i]);
+            encode_cell(buf_, c.type, data + c.offset, c.len, is_null);
         }
         row_count_++;
     }

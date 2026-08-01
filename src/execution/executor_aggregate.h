@@ -418,6 +418,9 @@ private:
     size_t ordered_idx_{0};  // 按插入顺序遍历的当前索引
     bool has_group_col_{false};
     bool is_empty_table_{false};
+    // 当前输出行各列的 SQL NULL 标记。空输入上的 MIN/MAX 必须是 NULL，
+    // 不能伪造 0：否则 Delivery 会把"空队列分区"误判成存在一笔 o_id=0 的待配送订单。
+    std::vector<bool> null_flags_;
 
 public:
     AggregateExecutor(std::unique_ptr<AbstractExecutor> prev,
@@ -764,6 +767,7 @@ public:
 
     std::unique_ptr<RmRecord> Next() override {
         auto record = std::make_unique<RmRecord>(len_);
+        null_flags_.assign(agg_types_.size(), false);
         
         if (is_empty_table_) {
             int offset = 0;
@@ -777,8 +781,11 @@ public:
                     }
                     case AGG_MAX:
                     case AGG_MIN: {
-                        // 对于空表,MAX/MIN 应该返回 NULL
-                        // 这里简单处理:根据类型返回默认值
+                        // 空输入上的 MAX/MIN 按 SQL 语义必须返回 NULL。
+                        // 字节仍填 0 占位（定长记录需要），真正的 NULL 由 null_flags_ 表达。
+                        // 绝不能只填 0 而不标 NULL：Delivery 会把空队列分区
+                        // 误读成"存在一笔 o_id=0 的待配送订单"，进而空删除 + 错置 carrier。
+                        null_flags_[i] = true;
                         if (sel_cols_[i].type == TYPE_INT) {
                             int zero = 0;
                             memcpy(record->data + offset, &zero, sizeof(int));
@@ -867,6 +874,8 @@ public:
                     if (value.raw != nullptr) {
                         memcpy(record->data + offset, value.raw->data, sel_cols_[i].len);
                     } else {
+                        // 该分组没有累积到任何值 → NULL，同样不能伪造 0
+                        null_flags_[i] = true;
                         memset(record->data + offset, 0, sel_cols_[i].len);
                     }
                 }
@@ -957,6 +966,8 @@ public:
                 throw InternalError("Unexpected op type!");
         }
     }
+
+    const std::vector<bool> *null_flags() const override { return &null_flags_; }
 
     std::string getType() { return "AggregateExecutor"; }
 };

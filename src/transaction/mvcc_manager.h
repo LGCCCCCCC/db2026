@@ -67,6 +67,59 @@ class MvccManager {
 public:
     MvccManager() : next_ts_(1) {}
 
+    /**
+     * 判断一个空闲物理槽位 (tab_name, rid) 是否可以被新的 INSERT 安全复用。
+     *
+     * 【为什么需要】整个 MVCC 层用物理 Rid 作为版本链的 key，即把 Rid 当作记录的逻辑身份。
+     * 但 delete_record 会立即 Bitmap::reset 释放槽位，insert_record 又总是抓第一个空闲槽，
+     * 于是"删除提交 → 槽位立刻被并发 INSERT 复用"会让 Rid 身份漂移：
+     * 事务 T1 删除记录 X（释放槽 R）并提交后，并发 INSERT 用槽 R 写入新记录 Y，
+     * 此时"X 曾存在于 R 且被删除"这一事实通过 Rid 不再可追溯 ——
+     * 旧快照事务 T2 的 DELETE X 会因 is_present(R)==true 被 get_visible_absent_records 跳过，
+     * 既读不到 X，也不会调用 mark_delete，从而漏判本应成立的跨事务写写冲突。
+     * 在 TPC-C 下表现为 Delivery 重复领取同一笔已配送订单（双重配送）。
+     *
+     * 【安全条件】版本链不存在，或链上所有版本都在当前水位（最老活跃事务的 start_ts）
+     * 之前完全稳定 —— 即该链对所有活跃事务都不可见，无人再依赖它区分身份。
+     * 满足条件时顺带清理该槽位的版本链及 deleted_rids_/dirty_rids_ 登记，
+     * 使复用后的新插入从一条干净的链开始。
+     *
+     * 【锁序】调用方（insert_record）已持有 RmFileHandle::latch_，本函数再加 version_latch_，
+     * 内部 get_min_active_start_ts() 再加 latch_。即 RM.latch_ → version_latch_ → latch_，
+     * 与 mark_delete / check_insert_conflict 的 version_latch_ → latch_ 一致。
+     * 为此 get_visible_absent_records / get_visible_updated_records 已改为两阶段，
+     * 不再在持 version_latch_ 时回调 is_present()（那会锁 RM.latch_ 形成反向锁序死锁）。
+     *
+     * @return true = 可安全复用；false = 仍有活跃快照依赖该槽位的版本链，必须跳过
+     */
+    bool is_rid_reusable(const std::string& tab_name, const Rid& rid) {
+        std::lock_guard<std::mutex> lock(version_latch_);
+        auto tab_it = version_store_.find(tab_name);
+        if (tab_it == version_store_.end()) return true;  // 本表无版本信息，安全
+        auto rid_it = tab_it->second.find(rid);
+        if (rid_it == tab_it->second.end() || rid_it->second.empty()) return true;  // 无版本链，安全
+
+        // 水位：所有活跃事务中最小的 start_ts。无活跃事务时任何已提交链都不再被需要。
+        timestamp_t watermark = get_min_active_start_ts();
+        if (watermark != INVALID_TS && !chain_all_settled_before(rid_it->second, watermark)) {
+            return false;  // 仍有活跃快照需要这条链来识别该 Rid 的身份，禁止复用
+        }
+
+        // 该版本链对所有活跃事务均不可见：清理后复用
+        tab_it->second.erase(rid_it);
+        auto di = deleted_rids_.find(tab_name);
+        if (di != deleted_rids_.end()) {
+            di->second.erase(rid);
+            if (di->second.empty()) deleted_rids_.erase(di);
+        }
+        auto dri = dirty_rids_.find(tab_name);
+        if (dri != dirty_rids_.end()) {
+            dri->second.erase(rid);
+            if (dri->second.empty()) dirty_rids_.erase(dri);
+        }
+        return true;
+    }
+
     // ========== 时间戳管�?==========
 
     // 获取当前时间戳（用于事务 begin 时的快照，不递增�?
@@ -579,36 +632,48 @@ public:
         // 水位：删除已在水位前提交的记录，对所有活跃事务都不可见（compute_visible 必返回 -1），
         // 无需再做 is_present() 缓冲池访问，直接跳过。避免 deleted_rids_ 积压时的 O(全量) 开销。
         timestamp_t watermark = get_min_active_start_ts();
-        std::lock_guard<std::mutex> lock(version_latch_);
-        std::vector<std::pair<Rid, RmRecord>> result;
-        auto di = deleted_rids_.find(tab_name);
-        if (di == deleted_rids_.end()) return result;  // 本表无任何删除，快速返回
-        auto it = version_store_.find(tab_name);
-        if (it == version_store_.end()) return result;
-        auto& del_set = di->second;
-        for (auto rit = del_set.begin(); rit != del_set.end(); ) {
-            const Rid& rid = *rit;
-            auto rid_it = it->second.find(rid);
-            if (rid_it == it->second.end() || rid_it->second.empty()) {
-                rit = del_set.erase(rit);  // 版本链已清理，删除标记不再需要
-                continue;
+
+        // 第一阶段：持 version_latch_ 只做版本链计算，收集候选 (rid, 可见旧版本)。
+        // 注意：is_present 回调会锁 RmFileHandle::latch_，绝不能在持 version_latch_ 时调用——
+        // 否则与 InsertExecutor 的 slot 复用检查（RM.latch_ → version_latch_）形成反向锁序死锁。
+        std::vector<std::pair<Rid, RmRecord>> candidates;
+        {
+            std::lock_guard<std::mutex> lock(version_latch_);
+            auto di = deleted_rids_.find(tab_name);
+            if (di == deleted_rids_.end()) return {};  // 本表无任何删除，快速返回
+            auto it = version_store_.find(tab_name);
+            if (it == version_store_.end()) return {};
+            auto& del_set = di->second;
+            for (auto rit = del_set.begin(); rit != del_set.end(); ) {
+                const Rid& rid = *rit;
+                auto rid_it = it->second.find(rid);
+                if (rid_it == it->second.end() || rid_it->second.empty()) {
+                    rit = del_set.erase(rit);  // 版本链已清理，删除标记不再需要
+                    continue;
+                }
+                auto& versions = rid_it->second;
+                // 剪枝+惰性删除：删除已在水位前提交的行对所有活跃事务不可见（compute_visible 必返回 -1），
+                // 未来对所有事务也不可见，可安全从 del_set 移除（省去后续 is_present I/O 及遍历）。
+                if (watermark != INVALID_TS && chain_all_settled_before(versions, watermark)) {
+                    rit = del_set.erase(rit);
+                    continue;
+                }
+                ++rit;
+                std::unique_ptr<RmRecord> rec;
+                int vis = compute_visible_nolock(versions, txn_id, start_ts, active_at_begin, rec);
+                if (vis == 1 && rec != nullptr) {
+                    candidates.emplace_back(rid, *rec);
+                }
             }
-            auto& versions = rid_it->second;
-            // 剪枝+惰性删除：删除已在水位前提交的行对所有活跃事务不可见（compute_visible 必返回 -1），
-            // 未来对所有事务也不可见，可安全从 del_set 移除（省去后续 is_present I/O 及遍历）。
-            if (watermark != INVALID_TS && chain_all_settled_before(versions, watermark)) {
-                rit = del_set.erase(rit);
-                continue;
-            }
-            ++rit;
-            if (is_present(rid)) continue;  // 物理存在，普通扫描已处理
-            std::unique_ptr<RmRecord> rec;
-            int vis = compute_visible_nolock(versions, txn_id, start_ts, active_at_begin, rec);
-            if (vis == 1 && rec != nullptr) {
-                result.emplace_back(rid, *rec);
-            }
+            if (del_set.empty()) deleted_rids_.erase(di);
         }
-        if (del_set.empty()) deleted_rids_.erase(di);
+
+        // 第二阶段：锁外过滤物理已存在的 rid（普通扫描已处理它们）。
+        std::vector<std::pair<Rid, RmRecord>> result;
+        for (auto& pr : candidates) {
+            if (is_present(pr.first)) continue;  // 物理存在，普通扫描已处理
+            result.emplace_back(pr.first, std::move(pr.second));
+        }
         return result;
     }
 
@@ -658,7 +723,8 @@ public:
                     continue;
                 }
                 ++rit;
-                if (!is_present(rid)) continue;  // 物理缺失（被删）由 absent 路径负责
+                // is_present 会锁 RmFileHandle::latch_，不能在持 version_latch_ 时调用
+                // （与 InsertExecutor slot 复用检查形成反向锁序死锁），移到第二阶段锁外做。
                 std::unique_ptr<RmRecord> mvcc_rec;
                 int vis = compute_visible_nolock(versions, txn_id, start_ts, active_at_begin, mvcc_rec);
                 if (vis != 1 || mvcc_rec == nullptr) continue;
@@ -670,6 +736,7 @@ public:
         // 第二阶段：在释放 version_latch_ 后，比较物理数据（可能涉及 I/O）
         std::vector<std::pair<Rid, RmRecord>> result;
         for (auto& [rid, mvcc_rec] : candidates) {
+            if (!is_present(rid)) continue;  // 物理缺失（被删）由 absent 路径负责
             auto phys_rec = get_physical(rid);
             if (phys_rec == nullptr) continue;
             if (mvcc_rec.size != phys_rec->size ||

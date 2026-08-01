@@ -62,7 +62,33 @@ class InsertExecutor : public AbstractExecutor {
             memcpy(rec.data + col.offset, val.raw->data, col.len);
         }
         // Insert into record file
-        rid_ = fh_->insert_record(rec.data, context_);
+        // MVCC 下传入槽位复用谓词：禁止复用"物理已删除但版本链仍被活跃快照需要"的槽位。
+        // 否则 Rid 身份漂移会让旧快照事务的 DELETE 既读不到该记录、也不触发 mark_delete，
+        // 漏判跨事务写写冲突（TPC-C 表现为 Delivery 重复领取同一笔已配送订单）。
+        std::function<bool(const Rid &)> reuse_check;
+        const std::function<bool(const Rid &)> *reuse_check_ptr = nullptr;
+        bool mvcc_mode = (context_ != nullptr && context_->mvcc_mgr_ != nullptr &&
+                          context_->txn_ != nullptr &&
+                          is_mvcc_level(context_->txn_->get_isolation_level()));
+        if (mvcc_mode) {
+            MvccManager *mgr = context_->mvcc_mgr_;
+            const std::string *tab = &tab_name_;
+            reuse_check = [mgr, tab](const Rid &r) { return mgr->is_rid_reusable(*tab, r); };
+            reuse_check_ptr = &reuse_check;
+        }
+        // MVCC 下延迟可见：物理行先写入但对外不可见，待版本链建立后再发布。
+        // 否则 ①物理插入 ②建索引 ③create_version 之间存在窗口，并发扫描会因
+        // get_visible_version 返回 0（无版本链）而回退读物理文件，脏读到未提交插入。
+        rid_ = fh_->insert_record(rec.data, context_, reuse_check_ptr, mvcc_mode);
+
+        // RAII：无论正常返回还是任意路径抛异常，都会发布（对已回滚的 rid 是无害的空操作），
+        // 保证不会有 rid 永久滞留在「待发布」集合里而变成不可见的僵尸行。
+        struct PublishGuard {
+            RmFileHandle *fh;
+            const Rid *rid;
+            bool armed;
+            ~PublishGuard() { if (armed) fh->publish_insert(*rid); }
+        } publish_guard{fh_, &rid_, mvcc_mode};
         
         // Insert into index
         for(size_t i = 0; i < tab_.indexes.size(); ++i) {

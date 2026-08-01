@@ -87,6 +87,14 @@ class AbstractExecutor {
 
     virtual std::unique_ptr<RmRecord> Next() = 0;
 
+    /**
+     * 返回刚由 Next() 产出的那一行的 SQL NULL 标记（按输出列顺序，true = 该列为 NULL）。
+     * 返回 nullptr 表示本行没有任何 NULL 列（绝大多数执行器都是如此）。
+     * RmRecord 是扁平定长字节，无法表达 NULL，因此用这条旁路把 NULL 传给线协议层。
+     * 典型用途：空输入上的 MIN/MAX 必须返回 NULL，而不能伪造一个 0。
+     */
+    virtual const std::vector<bool> *null_flags() const { return nullptr; }
+
     virtual ColMeta get_col_offset(const TabCol &target) { return ColMeta();};
 
     std::vector<ColMeta>::const_iterator get_col(const std::vector<ColMeta> &rec_cols, const TabCol &target) {

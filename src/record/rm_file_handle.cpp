@@ -22,6 +22,11 @@ std::unique_ptr<RmRecord> RmFileHandle::get_record(const Rid& rid, Context* cont
     // 2. 初始化一个指向RmRecord的指针（赋值其内部的data和size）
     std::lock_guard<std::mutex> guard(latch_);
     
+    // 版本链尚未建立的插入：对外视作不存在，避免并发扫描脏读未提交插入
+    if (is_pending_nolock(rid)) {
+        throw RecordNotFoundError(rid.page_no, rid.slot_no);
+    }
+
     RmPageHandle page_handle = fetch_page_handle(rid.page_no);
     
     // 检查记录是否存在
@@ -46,37 +51,83 @@ std::unique_ptr<RmRecord> RmFileHandle::get_record(const Rid& rid, Context* cont
  * @param {Context*} context
  * @return {Rid} 插入的记录的记录号（位置）
  */
-Rid RmFileHandle::insert_record(char* buf, Context* context) {
-    // Todo:
-    // 1. 获取当前未满的page handle
-    // 2. 在page handle中找到空闲slot位置
-    // 3. 将buf复制到空闲slot位置
-    // 4. 更新page_handle.page_hdr中的数据结构
-    // 注意考虑插入一条记录后页面已满的情况，需要更新file_hdr_.first_free_page_no
+Rid RmFileHandle::insert_record(char* buf, Context* context,
+                                const std::function<bool(const Rid&)>* can_reuse,
+                                bool defer_visibility) {
+    // 1. 沿空闲页链寻找一个"空闲且允许复用"的 slot
+    // 2. 将buf复制到该slot
+    // 3. 更新bitmap/num_records；页满时把该页从空闲链摘除
+    // 4. 都找不到可复用slot（或无空闲页）时新建页
+    //
+    // 【MVCC 延迟槽位回收】can_reuse 非空时，跳过那些"物理已空闲但版本链仍被活跃快照需要"
+    // 的 slot。这类阻塞是暂时的（水位推进后即可复用），因此只跳过、不把所在页从空闲链摘除，
+    // 保证这些空间稍后仍会被重新利用，不会永久泄漏。
     std::lock_guard<std::mutex> guard(latch_);
-    
-    RmPageHandle page_handle = create_page_handle();
-    
-    // 2. 在page handle中找到空闲slot位置
-    int slot_no = Bitmap::first_bit(false, page_handle.bitmap, file_hdr_.num_records_per_page);
-    
-    // 3. 将buf复制到空闲slot位置
-    memcpy(page_handle.get_slot(slot_no), buf, file_hdr_.record_size);
-    
-    // 4. 更新page_handle.page_hdr中的数据结构
-    Bitmap::set(page_handle.bitmap, slot_no);
-    page_handle.page_hdr->num_records++;
-    
-    // 如果页面已满，更新first_free_page_no
-    if (page_handle.page_hdr->num_records == file_hdr_.num_records_per_page) {
-        file_hdr_.first_free_page_no = page_handle.page_hdr->next_free_page_no;
+
+    // 将记录写入指定 slot，并在页满时把该页从空闲链摘除；返回 Rid
+    auto finalize = [&](RmPageHandle& page_handle, int page_no, int slot_no,
+                        int prev_free_page_no) -> Rid {
+        // 先登记「待发布」，再让该 slot 在 bitmap 上变为已占用：
+        // 二者同在 latch_ 临界区内，读侧（get_record/is_record）也持 latch_，
+        // 因此不会观察到"bitmap 已置位但尚未登记"的中间态。
+        if (defer_visibility) {
+            pending_inserts_.insert(pending_key(Rid{page_no, slot_no}));
+        }
+        memcpy(page_handle.get_slot(slot_no), buf, file_hdr_.record_size);
+        Bitmap::set(page_handle.bitmap, slot_no);
+        page_handle.page_hdr->num_records++;
+
+        // 页面已满（所有 slot 都被占用）→ 从空闲链中摘除该页
+        if (page_handle.page_hdr->num_records == file_hdr_.num_records_per_page) {
+            int next_free = page_handle.page_hdr->next_free_page_no;
+            if (prev_free_page_no == RM_NO_PAGE) {
+                file_hdr_.first_free_page_no = next_free;  // 该页是链头
+            } else {
+                // 该页在链中间：改写前驱的 next 指针
+                RmPageHandle prev_handle = fetch_page_handle(prev_free_page_no);
+                prev_handle.page_hdr->next_free_page_no = next_free;
+                buffer_pool_manager_->unpin_page(PageId{fd_, prev_free_page_no}, true);
+            }
+            page_handle.page_hdr->next_free_page_no = RM_NO_PAGE;
+        }
+
+        buffer_pool_manager_->unpin_page(PageId{fd_, page_no}, true);
+        return Rid{page_no, slot_no};
+    };
+
+    int prev_page_no = RM_NO_PAGE;
+    int page_no = file_hdr_.first_free_page_no;
+    while (page_no != RM_NO_PAGE) {
+        RmPageHandle page_handle = fetch_page_handle(page_no);
+
+        int slot_no = Bitmap::first_bit(false, page_handle.bitmap, file_hdr_.num_records_per_page);
+        if (can_reuse != nullptr) {
+            // 跳过版本链仍被活跃快照需要的空闲 slot
+            while (slot_no < file_hdr_.num_records_per_page &&
+                   !(*can_reuse)(Rid{page_no, slot_no})) {
+                slot_no = Bitmap::next_bit(false, page_handle.bitmap,
+                                           file_hdr_.num_records_per_page, slot_no);
+            }
+        }
+
+        if (slot_no < file_hdr_.num_records_per_page) {
+            return finalize(page_handle, page_no, slot_no, prev_page_no);
+        }
+
+        // 本页没有可复用的空闲 slot：保留在空闲链中（阻塞是暂时的），继续找下一页
+        int next_free = page_handle.page_hdr->next_free_page_no;
+        buffer_pool_manager_->unpin_page(PageId{fd_, page_no}, false);
+        if (next_free == page_no) break;  // 防御性：自环
+        prev_page_no = page_no;
+        page_no = next_free;
     }
-    
-    // 标记为脏页并unpin
-    int page_no = page_handle.page->get_page_id().page_no;
-    buffer_pool_manager_->unpin_page(PageId{fd_, page_no}, true);
-    
-    return Rid{page_no, slot_no};
+
+    // 空闲链上没有任何可复用 slot → 新建页（会被挂到空闲链头部）
+    RmPageHandle new_handle = create_new_page_handle();
+    int new_page_no = new_handle.page->get_page_id().page_no;
+    int slot_no = Bitmap::first_bit(false, new_handle.bitmap, file_hdr_.num_records_per_page);
+    // 新页的所有 Rid 从未被使用过，必然没有版本链，无需 can_reuse 检查
+    return finalize(new_handle, new_page_no, slot_no, RM_NO_PAGE);
 }
 
 /**
@@ -117,7 +168,10 @@ void RmFileHandle::delete_record(const Rid& rid, Context* context) {
     // 2. 更新page_handle.page_hdr中的数据结构
     // 注意考虑删除一条记录后页面未满的情况，需要调用release_page_handle()
     std::lock_guard<std::mutex> guard(latch_);
-    
+
+    // 未发布的插入被回滚（唯一键冲突/写写冲突）时会走到这里：一并清除待发布登记
+    pending_inserts_.erase(pending_key(rid));
+
     RmPageHandle page_handle = fetch_page_handle(rid.page_no);
     
     // 检查记录是否存在
@@ -214,7 +268,9 @@ RmPageHandle RmFileHandle::create_new_page_handle() {
     
     // 更新page handle中的相关信息
     RmPageHandle page_handle(&file_hdr_, page);
-    page_handle.page_hdr->next_free_page_no = RM_NO_PAGE;
+    // 挂到空闲链头部而非置 RM_NO_PAGE：MVCC 延迟槽位回收下，本函数可能在空闲链非空时
+    // 被调用（链上所有页的空闲 slot 都被版本链暂时阻塞），若截断链会永久丢失那些页的空间。
+    page_handle.page_hdr->next_free_page_no = file_hdr_.first_free_page_no;
     page_handle.page_hdr->num_records = 0;
     Bitmap::init(page_handle.bitmap, file_hdr_.bitmap_size);
     

@@ -12,8 +12,11 @@ See the Mulan PSL v2 for more details. */
 
 #include <assert.h>
 
+#include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
+#include <unordered_set>
 
 #include "bitmap.h"
 #include "common/context.h"
@@ -53,6 +56,21 @@ class RmFileHandle {
     RmFileHdr file_hdr_;    // 文件头，维护当前表文件的元数据
     mutable std::mutex latch_;      // 保护并发 insert/delete/update 对 file_hdr_ 和页面的修改
 
+    // 「待发布插入」集合：物理行已写入 slot、但 MVCC 版本链尚未建立的 rid。
+    // 这段窗口内该行对外必须不可见，否则并发扫描会走 get_visible_version 的
+    // "无版本链 → 读物理文件" 回退分支，把一条未提交的插入当作已提交数据读出来（脏读）。
+    // 与 bitmap 同由 latch_ 保护，故"行存在性"判定是原子的。
+    std::unordered_set<uint64_t> pending_inserts_;
+
+    static uint64_t pending_key(const Rid &rid) {
+        return (static_cast<uint64_t>(static_cast<uint32_t>(rid.page_no)) << 32) |
+               static_cast<uint32_t>(rid.slot_no);
+    }
+
+    bool is_pending_nolock(const Rid &rid) const {
+        return !pending_inserts_.empty() && pending_inserts_.count(pending_key(rid)) != 0;
+    }
+
    public:
     RmFileHandle(DiskManager *disk_manager, BufferPoolManager *buffer_pool_manager, int fd)
         : disk_manager_(disk_manager), buffer_pool_manager_(buffer_pool_manager), fd_(fd) {
@@ -75,6 +93,7 @@ class RmFileHandle {
     /* 判断指定位置上是否已经存在一条记录，通过Bitmap来判断 */
     bool is_record(const Rid &rid) const {
         std::lock_guard<std::mutex> guard(latch_);
+        if (is_pending_nolock(rid)) return false;  // 版本链未建立前视作不存在
         RmPageHandle page_handle = fetch_page_handle(rid.page_no);
         bool result = Bitmap::is_set(page_handle.bitmap, rid.slot_no);
         buffer_pool_manager_->unpin_page(PageId{fd_, rid.page_no}, false);
@@ -83,7 +102,25 @@ class RmFileHandle {
 
     std::unique_ptr<RmRecord> get_record(const Rid &rid, Context *context) const;
 
-    Rid insert_record(char *buf, Context *context);
+    /**
+     * @param can_reuse 可选谓词：判断某个空闲 slot 是否允许被本次插入复用。
+     *        MVCC 下由 InsertExecutor 传入 MvccManager::is_rid_reusable，
+     *        用于避免复用"已物理删除但版本链仍被活跃快照需要"的槽位
+     *        （槽位复用会让 Rid 身份漂移，导致跨事务 DELETE 写写冲突漏判）。
+     *        传 nullptr 表示任意空闲 slot 均可复用（非 MVCC 路径、恢复、load data）。
+     * @param defer_visibility 为 true 时，新行登记为「待发布」，在 publish_insert 之前
+     *        对 is_record/get_record 表现为不存在。MVCC 下由 InsertExecutor 传 true，
+     *        待版本链建立后再发布，避免未提交插入被并发扫描脏读。
+     */
+    Rid insert_record(char *buf, Context *context,
+                      const std::function<bool(const Rid &)> *can_reuse = nullptr,
+                      bool defer_visibility = false);
+
+    /* 发布一条 defer_visibility 插入的记录，使其对外可见 */
+    void publish_insert(const Rid &rid) {
+        std::lock_guard<std::mutex> guard(latch_);
+        pending_inserts_.erase(pending_key(rid));
+    }
 
     void insert_record(const Rid &rid, char *buf);
 
