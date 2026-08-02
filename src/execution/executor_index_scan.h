@@ -208,13 +208,24 @@ class IndexScanExecutor : public AbstractExecutor {
         if (context_ == nullptr || context_->mvcc_mgr_ == nullptr || context_->txn_ == nullptr) return;
         if (!is_mvcc_level(context_->txn_->get_isolation_level())) return;
 
+        // 谓词匹配器：只让满足本次扫描谓词的 MVCC 可见版本进入候选（在做 I/O 前过滤）。
+        // 补充扫描本就只需要“谓词命中且索引流漏掉”的行；对热点更新表的点查，
+        // 这避免了对整表近期更新行的无谓 get_physical I/O（规模化下的主要瓶颈）。
+        auto &cols_ref = cols_;
+        auto &conds_ref = conds_;
+        std::function<bool(const char*)> rec_matcher =
+            [&cols_ref, &conds_ref](const char* data) {
+                return eval_conds_on_record(data, cols_ref, conds_ref);
+            };
+
         // 1. 物理不存在但快照可见的记录（被并发 DELETE 的）
         auto absent_recs = context_->mvcc_mgr_->get_visible_absent_records(
             tab_name_,
             context_->txn_->get_transaction_id(),
             context_->txn_->get_start_ts(),
             context_->txn_->get_active_at_begin(),
-            [this](const Rid& r) { return fh_->is_record(r); });
+            [this](const Rid& r) { return fh_->is_record(r); },
+            rec_matcher);
         for (auto& pr : absent_recs) {
             if (conds_.empty() || cmp_conds(&pr.second, conds_)) {
                 extra_recs_.push_back(std::move(pr));
@@ -230,7 +241,8 @@ class IndexScanExecutor : public AbstractExecutor {
             [this](const Rid& r) { return fh_->is_record(r); },
             [this](const Rid& r) -> std::unique_ptr<RmRecord> {
                 try { return fh_->get_record(r, nullptr); } catch (...) { return nullptr; }
-            });
+            },
+            rec_matcher);
         for (auto& pr : updated_recs) {
             if (conds_.empty() || cmp_conds(&pr.second, conds_)) {
                 // 去重：如果该 rid 已经在索引流中被 get_mvcc_record 正确还原，

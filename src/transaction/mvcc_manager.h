@@ -628,7 +628,8 @@ public:
     std::vector<std::pair<Rid, RmRecord>> get_visible_absent_records(
             const std::string& tab_name, txn_id_t txn_id,
             timestamp_t start_ts, const std::set<txn_id_t>& active_at_begin,
-            const std::function<bool(const Rid&)>& is_present) {
+            const std::function<bool(const Rid&)>& is_present,
+            const std::function<bool(const char*)>& rec_matcher = {}) {
         // 水位：删除已在水位前提交的记录，对所有活跃事务都不可见（compute_visible 必返回 -1），
         // 无需再做 is_present() 缓冲池访问，直接跳过。避免 deleted_rids_ 积压时的 O(全量) 开销。
         timestamp_t watermark = get_min_active_start_ts();
@@ -662,6 +663,9 @@ public:
                 std::unique_ptr<RmRecord> rec;
                 int vis = compute_visible_nolock(versions, txn_id, start_ts, active_at_begin, rec);
                 if (vis == 1 && rec != nullptr) {
+                    // 谓词过滤（做 I/O 前）：MVCC 可见版本不满足查询谓词的行，
+                    // 调用方本就会丢弃，这里提前跳过，避免对整表 dirty/deleted 行做无谓 I/O。
+                    if (rec_matcher && !rec_matcher(rec->data)) continue;
                     candidates.emplace_back(rid, *rec);
                 }
             }
@@ -690,7 +694,8 @@ public:
             const std::string& tab_name, txn_id_t txn_id,
             timestamp_t start_ts, const std::set<txn_id_t>& active_at_begin,
             const std::function<bool(const Rid&)>& is_present,
-            const std::function<std::unique_ptr<RmRecord>(const Rid&)>& get_physical) {
+            const std::function<std::unique_ptr<RmRecord>(const Rid&)>& get_physical,
+            const std::function<bool(const char*)>& rec_matcher = {}) {
         // 第一阶段：在持有 version_latch_ 时，收集所有候选 rid 及其 MVCC 可见版本
         // 不在锁内做 I/O，避免持锁时间过长
         // 水位：所有活跃事务中最小的 start_ts。版本链完全稳定在水位之前的行，
@@ -728,6 +733,11 @@ public:
                 std::unique_ptr<RmRecord> mvcc_rec;
                 int vis = compute_visible_nolock(versions, txn_id, start_ts, active_at_begin, mvcc_rec);
                 if (vis != 1 || mvcc_rec == nullptr) continue;
+                // 谓词过滤（做 phase-2 I/O 前）：MVCC 可见版本不满足查询谓词的行会被调用方丢弃，
+                // 这里提前跳过。对热点更新表（如 stock，索引列从不改）的点查，
+                // 这把补充扫描代价从 O(全表 dirty 行) 降到 O(匹配谓词的行)≈O(1)，
+                // 消除“每次点查都对全部近期更新行做 get_physical I/O”的规模化瓶颈。
+                if (rec_matcher && !rec_matcher(mvcc_rec->data)) continue;
                 candidates.emplace_back(rid, *mvcc_rec);
             }
             if (dirty_set.empty()) dirty_rids_.erase(dit);
