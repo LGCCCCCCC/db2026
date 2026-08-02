@@ -222,6 +222,54 @@ std::shared_ptr<Query> Planner::logical_optimization(std::shared_ptr<Query> quer
     // 实际的计划树重写在 make_one_rel 的物理阶段完成（FilterPlan 包裹 ScanPlan），
     // 此处负责将单表谓词与连接谓词分开，符合"规则的选择运算下推"的逻辑优化语义。
 
+    // ---- 等值传递（constant propagation over equi-join）----
+    // 由等值连接 A.x = B.y 与常量等值 B.y = v，推出 A.x = v（反之亦然）。
+    // 这是等值关系的传递律，派生条件恒为逻辑蕴含，只【新增】不【改删】任何原条件，
+    // 对查询结果零影响。目的：让 NewOrder/Payment/OrderStatus 里
+    // "customer, warehouse WHERE c_w_id = w_id AND w_id = ?" 这类连接中，
+    // customer 借此获得 c_w_id = ?，从而用上复合索引 (c_w_id,c_d_id,c_id) 做点查，
+    // 避免最左列未绑定导致的整表 SeqScan（规模化下每笔事务 O(表大小) → 超时）。
+    {
+        bool changed = true;
+        int guard = 0;
+        while (changed && guard++ < 8) {
+            changed = false;
+            // 收集当前所有等值常量：key = (表名, 列名)
+            std::map<std::pair<std::string, std::string>, Condition> eq_const;
+            for (auto& c : query->conds) {
+                if (c.is_rhs_val && c.op == OP_EQ && !c.lhs_col.col_name.empty()) {
+                    eq_const[{c.lhs_col.tab_name, c.lhs_col.col_name}] = c;
+                }
+            }
+            std::vector<Condition> to_add;
+            for (auto& c : query->conds) {
+                if (c.is_rhs_val) continue;      // 只看列-列
+                if (c.op != OP_EQ) continue;      // 只对等值连接做传递
+                if (c.rhs_col.col_name.empty()) continue;
+                auto L = std::make_pair(c.lhs_col.tab_name, c.lhs_col.col_name);
+                auto R = std::make_pair(c.rhs_col.tab_name, c.rhs_col.col_name);
+                bool hasL = eq_const.count(L) > 0;
+                bool hasR = eq_const.count(R) > 0;
+                if (hasL && !hasR) {
+                    Condition d = eq_const[L];   // 复制常量条件（rhs_val 及其 raw 完整）
+                    d.lhs_col = c.rhs_col;        // 目标改为连接另一侧的列
+                    to_add.push_back(d);
+                } else if (hasR && !hasL) {
+                    Condition d = eq_const[R];
+                    d.lhs_col = c.lhs_col;
+                    to_add.push_back(d);
+                }
+            }
+            for (auto& d : to_add) {
+                // 去重：若该 (表,列) 已有等值常量则跳过（避免重复/无限循环）
+                if (eq_const.count({d.lhs_col.tab_name, d.lhs_col.col_name}) > 0) continue;
+                query->conds.push_back(d);
+                eq_const[{d.lhs_col.tab_name, d.lhs_col.col_name}] = d;
+                changed = true;
+            }
+        }
+    }
+
     std::vector<Condition> single_table_conds;  // 单表谓词（可下推到叶节点）
     std::vector<Condition> join_conds;           // 跨表连接谓词
 
