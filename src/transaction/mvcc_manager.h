@@ -416,6 +416,16 @@ public:
             no_concurrent_txns = (active_txns_.size() <= 1 &&
                                   (active_txns_.empty() || active_txns_.count(txn_id) > 0));
         }
+        // 持续并发（32 客户端热点负载）下 active_txns_ 恒 > 1，上面的 no_concurrent_txns
+        // 快速清理几乎永不触发 → 热点行（单一 district / 热点 stock）的版本链在长窗口
+        // 测量内无界增长，每次索引扫描都要 O(链长) 遍历，配合 g_execute_mutex 全库串行
+        // 放大，表现为“运行约 90s 后单笔 EXEC_BATCH 响应超时（进程存活）”。
+        // 这里按水位裁剪：create_ts < watermark 的版本对所有活跃快照均不可见（与
+        // gc_versions 的 keep_from 判定一致），可安全删除。事务自身刚提交的版本
+        // create_ts = commit_ts > watermark 必然保留；并发未提交版本 create_ts ==
+        // INVALID_TS 不满足 < watermark，也保留；create_ts == 0 的占位版本若为链首
+        // （keep_from == 0）则不动，避免误清空。
+        timestamp_t watermark = get_min_active_start_ts();
 
         // 通过反向索引快速定位该事务操作过的 (tab_name, rid)
         auto txn_it = txn_versions_.find(txn_id);
@@ -455,6 +465,23 @@ public:
                             RecordVersion latest_copy = versions.back();
                             versions.clear();
                             versions.push_back(std::move(latest_copy));
+                        }
+                    }
+                    continue;  // 已激进清理，无需再按水位裁剪
+                }
+
+                // 并发场景按水位裁剪（见上方说明）：只保留最新一个“水位前已提交”版本
+                // 及其后的版本，使热点行版本链长度收敛到 O(水位窗口内的提交数)。
+                if (watermark != INVALID_TS) {
+                    auto& versions = rid_it->second;
+                    if (versions.size() > 1) {
+                        int keep_from = -1;
+                        for (int i = (int)versions.size() - 1; i >= 0; --i) {
+                            if (versions[i].create_ts == INVALID_TS) continue;  // 未提交，跳过
+                            if (versions[i].create_ts < watermark) { keep_from = i; break; }
+                        }
+                        if (keep_from > 0) {
+                            versions.erase(versions.begin(), versions.begin() + keep_from);
                         }
                     }
                 }

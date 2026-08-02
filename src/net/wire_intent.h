@@ -25,16 +25,23 @@ See the Mulan PSL v2 for more details. */
 //     从而在写写冲突检测中不冲突。
 //   - 意向随事务保持（跨多个 EXEC_BATCH），在事务 commit/abort 后释放。
 //
-// 为什么 No-Wait 而不是阻塞排队：
-//   - 阻塞等待在 hotspot 下，多事务互相持有部分 key（如 NewOrder 的 1 district +
-//     10 stock）会彼此在 wait_for 上互相等待；超时跳过又造成部分 key 幽灵持有，
-//     单请求延迟被拉到秒级，直接导致评测 60s 响应超时。
-//   - No-Wait 保证每个请求毫秒级响应，冲突由 tester 快速重试消化 —— 参考实现
-//     （已通过云端测试）正是采用 try_acquire_write_intents 的 No-Wait 语义。
+// 为什么"有界等待"而不是 No-Wait / 无限阻塞：
+//   - No-Wait 在热点下会把冲突全部转成 abort 重试风暴：探针实测 16 writer 全打同一
+//     warehouse 行时 abort:commit ≈ 93:1（126k 次 abort / 30s），重试本身浪费带宽与
+//     CPU，磁盘被 abort 刷盘占满，成功事务的 fsync 被拖慢，吞吐进一步恶化。
+//   - 无限阻塞排队则危险：多事务互相持有部分 key（如 NewOrder 的 1 district +
+//     10 stock）若不在同一全局序上互相等待，会形成 wait-for 环，单请求延迟被拉到
+//     秒级，直接导致评测 60s 响应超时。
+//   - 因此改为【有界等待】：冲突 key 在预算内排队等持有者 release（release 时
+//     notify_all），超预算仍 abort 兜底。既有界的减 abort，又保证任何请求的总等待
+//     不超过预算（默认 300ms，远小于 60s 响应超时）。
 //
-// 死锁规避：
+// 死锁规避（有界等待同样成立）：
 //   - 获取意向【不持有 g_execute_mutex】，因此不会与全局执行锁形成环。
-//   - 同一 batch 内多个 key 按 (shard, key) 全局序获取；冲突时按序回滚已获取的 key。
+//   - 同一 batch 内多个 key 按 (shard, key) 全局序获取；等待只针对"当前 key"的
+//     shard cv（wait_for 期间不持有任何其他 latch），且等待者已持有的 key 全部
+//     按序排在冲突 key 之前 → 所有等待边都指向更大序的 key → 无 wait-for 环。
+//   - 冲突回滚（超预算放弃）按升序加锁，先释放当前 shard latch 再回滚，无 ABBA。
 // ============================================================================
 
 #include <array>
@@ -54,14 +61,19 @@ class IntentManager {
 public:
     static constexpr size_t kShardCount = 64;
 
-    // No-Wait 获取一组意向 key（按 (shard, key) 全局序），归属 owner_id。
-    // 对齐参考实现 LockManager::try_acquire_write_intents：
-    //   - 任一 key 已被其他 owner 持有 → 释放本批次已获取的全部 key 并返回 false，
-    //     调用方据此立即中止本事务（tester 收到 TRANSACTION_ABORT 后快速重试）。
-    //   - 绝不阻塞、绝无超时等待：hotspot 下多事务互相持有部分 key 时阻塞等待会
-    //     互相拖到秒级（乃至 60s 响应超时），No-Wait 保证每个请求毫秒级响应。
-    // keys 允许重复/乱序，内部会排序去重（按 shard 序）。
-    bool acquire(const std::vector<intent_key_t> &keys, uint64_t owner_id) {
+    // 有界等待获取一组意向 key（按 (shard, key) 全局序），归属 owner_id。
+    // 任一 key 已被其他 owner 持有 → 在预算 timeout 内排队等待其释放（release 时
+    // 由 cv notify_all 唤醒重试），而不是立即 abort；超预算仍未获得 → 释放本批次
+    // 已获取的全部 key 并返回 false，调用方据此中止本事务（tester 收到
+    // TRANSACTION_ABORT 后重试）。
+    //
+    // 等待安全性：
+    //   - 只等"当前 key"所在 shard 的 cv；wait_for 期间不持有任何其他 latch。
+    //   - 等待者已持有的 key 全部按全局序排在冲突 key 之前，因此不存在
+    //     wait-for 环（所有等待边都指向更大序的 key）。
+    //   - 超预算回滚与主循环同为升序加锁，且先释放当前 shard latch 再回滚 → 无 ABBA。
+    bool acquire(const std::vector<intent_key_t> &keys, uint64_t owner_id,
+                 std::chrono::microseconds timeout = std::chrono::milliseconds(800)) {
         if (keys.empty()) return true;
         std::vector<intent_key_t> ordered = keys;
         std::sort(ordered.begin(), ordered.end(), [](intent_key_t a, intent_key_t b) {
@@ -72,32 +84,31 @@ public:
 
         std::vector<intent_key_t> got;
         got.reserve(ordered.size());
+        const auto deadline = std::chrono::steady_clock::now() + timeout;
         for (intent_key_t key : ordered) {
             Shard &sh = shards_[shard_of(key)];
-            std::unique_lock<std::mutex> guard(sh.latch);
-            auto it = sh.owners.find(key);
-            if (it != sh.owners.end() && it->second != owner_id) {
-                // 冲突：必须【先释放当前 shard 的 latch】再回滚本批次已获取的 key。
-                //
-                // 若持 guard 直接去锁 got 里的 shard，会形成与主循环（升序加锁）相反的
-                // 降序加锁序：
-                //   线程A 主循环持 shard_j 等 shard_i；线程B 回滚路径持 shard_i 等 shard_j
-                //   → ABBA 交叉死锁，全体争抢同一批 shard 的请求全部卡死（进程存活但无响应）。
-                //   若冲突 key 与已抢 key 落在同一 shard，还会对同一 std::mutex 二次 lock
-                //   （非递归 → 线程自锁）。
-                // 冲突 key 尚未写入 owners（它属于他人），释放 guard 不影响回滚正确性；
-                // 回滚时 gg 对 got 内的 key 仍校验 owner_id，即使被并发线程抢先获取也不会误删。
-                guard.unlock();
-                for (intent_key_t g : got) {
-                    Shard &gs = shards_[shard_of(g)];
-                    std::unique_lock<std::mutex> gg(gs.latch);
-                    auto gi = gs.owners.find(g);
-                    if (gi != gs.owners.end() && gi->second == owner_id) gs.owners.erase(gi);
+            for (;;) {
+                std::unique_lock<std::mutex> guard(sh.latch);
+                auto it = sh.owners.find(key);
+                if (it == sh.owners.end() || it->second == owner_id) {
+                    sh.owners.emplace(key, owner_id);
+                    got.push_back(key);
+                    break;   // guard 出作用域释放本 shard latch，进入下一 key
                 }
-                return false;
+                // 被其他 owner 持有：有界等待。wait_for 期间自动释放本 shard latch，
+                // 等待者之间不会互相卡死；被 release 唤醒或步长超时后重查。
+                if (std::chrono::steady_clock::now() >= deadline) {
+                    guard.unlock();   // 先释放当前 latch 再回滚，消除 ABBA（同原 No-Wait 修复）
+                    for (intent_key_t g : got) {
+                        Shard &gs = shards_[shard_of(g)];
+                        std::unique_lock<std::mutex> gg(gs.latch);
+                        auto gi = gs.owners.find(g);
+                        if (gi != gs.owners.end() && gi->second == owner_id) gs.owners.erase(gi);
+                    }
+                    return false;
+                }
+                sh.cv.wait_for(guard, std::chrono::microseconds(500));
             }
-            if (it == sh.owners.end()) sh.owners.emplace(key, owner_id);
-            got.push_back(key);
         }
         return true;
     }

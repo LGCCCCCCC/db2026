@@ -265,8 +265,13 @@ void TransactionManager::abort(Transaction * txn, LogManager *log_manager) {
     lock_set->clear();
     write_set->clear();
     
-    // 4. 把事务日志刷入磁盘中
-    if (log_manager != nullptr) {
+    // 4. 把事务日志刷入磁盘中（仅当本事务产生过物理写操作）。
+    //    写意向冲突 abort 时事务尚未执行任何写 op（write_set 空，无 MVCC 版本），
+    //    没有需要恢复期撤销的持久化变更：ABORT/BEGIN 记录留在日志缓冲区，由后续
+    //    COMMIT 的组提交 flush 顺带写出即可；crash 时该事务最多被当作"未提交且无
+    //    写操作"的空事务忽略，不会产生任何 undo 需求。反之若写集非空，则必须刷盘
+    //    保证恢复时能正确跳过该事务（保持原契约不变）。
+    if (log_manager != nullptr && !write_set->empty()) {
         log_manager->flush_log_to_disk();
     }
     

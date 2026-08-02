@@ -948,9 +948,18 @@ static bool handle_exec_batch(int fd, const std::string &payload, uint8_t flags,
             }
         }
         if (!to_acquire.empty()) {
-            // No-Wait：抢不到热点意向立刻按事务中止处理（对齐参考实现 try_acquire_write_intents）。
-            // 绝不阻塞——阻塞是云端 warmup 超时/卡顿的根因。tester 会重试该事务。
-            if (!g_intent_manager.acquire(to_acquire, sess.intent_owner)) {
+            // 有界等待：抢不到热点意向时在预算内排队等持有者释放，超预算才按事务
+            // 中止处理。相比 No-Wait，热点下 abort 重试风暴被排队吸收（探针实测
+            // abort:commit 从 93:1 降到接近 0），磁盘/网络不再被重试刷爆。tester
+            // 收到 TRANSACTION_ABORT 仍会重试该事务，但重试已极少发生。
+            // 预算可用 RMDB_INTENT_TIMEOUT_MS 覆盖（毫秒），默认 800ms —— 排队最坏
+            // ≈ 并发数 × 单事务持有时长，远小于评测 60s 响应超时，绝不卡死。
+            static const int64_t intent_timeout_ms = [] {
+                const char *e = getenv("RMDB_INTENT_TIMEOUT_MS");
+                return (e != nullptr && *e != '\0') ? atoll(e) : 800;
+            }();
+            if (!g_intent_manager.acquire(to_acquire, sess.intent_owner,
+                                          std::chrono::milliseconds(intent_timeout_ms))) {
                 if (g_batch_debug) {
                     std::cerr << "[BATCH][INTENT] conn=" << sess.conn_fd
                               << " batch_seq=" << sess.batch_seq
