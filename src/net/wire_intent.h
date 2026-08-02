@@ -87,8 +87,11 @@ public:
         const auto deadline = std::chrono::steady_clock::now() + timeout;
         for (intent_key_t key : ordered) {
             Shard &sh = shards_[shard_of(key)];
+            // 【重要】guard 必须在 wait 循环外只建一次：cv.wait_for 返回时 guard
+            // 已重新持有该 shard 的锁，若在循环内每轮新建 unique_lock 对同一把
+            // std::mutex 二次 lock，会触发线程自死锁（非递归 mutex）→ 60s 无响应。
+            std::unique_lock<std::mutex> guard(sh.latch);
             for (;;) {
-                std::unique_lock<std::mutex> guard(sh.latch);
                 auto it = sh.owners.find(key);
                 if (it == sh.owners.end() || it->second == owner_id) {
                     sh.owners.emplace(key, owner_id);
