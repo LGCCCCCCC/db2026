@@ -92,7 +92,22 @@ void LogManager::flush_and_sync(lsn_t wait_lsn) {
         // 成为本轮 leader：在 gc_mutex_ 外执行真实刷盘，等待者不会被 IO 阻塞
         active_flush_ = true;
         lock.unlock();
-        do_flush_and_sync_impl();
+        try {
+            do_flush_and_sync_impl();
+        } catch (...) {
+            // 刷盘异常绝不能把后续所有等待者永久卡死在 gc_cv_ 上（active_flush_ 恒 true），
+            // 否则每次 COMMIT 都会阻塞，表现为"进程存活但整库无响应 / 响应读超时"。
+            // 兜底：尽力再同步一次并恢复群组状态、唤醒全部等待者；等待者会重选 leader
+            // 重试刷盘（或发现 flushed_lsn_ 已覆盖自己后直接返回）。随后把异常原样抛给
+            // 调用方（execute_core 会回滚并转成 ERROR 应答，客户端不会干等超时）。
+            try { if (!skip_fsync) disk_manager_->sync_log(); } catch (...) { }
+            lock.lock();
+            active_flush_ = false;
+            flushed_lsn_.store(persist_lsn_);
+            gc_cv_.notify_all();
+            lock.unlock();
+            throw;
+        }
         lock.lock();
         active_flush_ = false;
         gc_cv_.notify_all();

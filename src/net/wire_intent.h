@@ -13,21 +13,28 @@ See the Mulan PSL v2 for more details. */
 // ============================================================================
 // 写意向预留（write-intent reservation）—— 路线 A
 //
-// 目的：把"并发写同一热点行"从"SI 写写冲突 → abort"改为"排队等待 → 都提交"，
-// 对齐参考实现（rmdb-guan-final_base）的 acquire_write_intents / intent_shards_。
+// 目的：把"并发写同一热点行"的冲突检测前置到事务开始前（BEGIN 取 SI 快照之前），
+// 命中即快速中止让 tester 重试，避免在事务中途因 SI 写写冲突才中止浪费执行。
+// 对齐参考实现（rmdb-guan-final_2）的 try_acquire_write_intents / intent_shards_。
 //
 // 语义：
 //   - 每个逻辑写热点由 key = hash(表名, WHERE等值参数值) 标识（行级粒度）。
-//   - 一个 key 同一时刻只能被一个事务持有；后到者【阻塞等待】直到持有者提交/中止。
+//   - 一个 key 同一时刻只能被一个事务持有；后到者 No-Wait 失败（整体放弃，abort 重试）。
 //   - 事务在【开启它的那个 batch】开始执行前，一次性按全局序获取本 batch 全部意向，
-//     然后才 BEGIN 取 SI 快照 —— 保证其快照晚于任何前驱持有者的提交，从而不冲突。
+//     然后才 BEGIN 取 SI 快照 —— 拿到全部意向的事务其快照晚于任何前驱持有者的提交，
+//     从而在写写冲突检测中不冲突。
 //   - 意向随事务保持（跨多个 EXEC_BATCH），在事务 commit/abort 后释放。
+//
+// 为什么 No-Wait 而不是阻塞排队：
+//   - 阻塞等待在 hotspot 下，多事务互相持有部分 key（如 NewOrder 的 1 district +
+//     10 stock）会彼此在 wait_for 上互相等待；超时跳过又造成部分 key 幽灵持有，
+//     单请求延迟被拉到秒级，直接导致评测 60s 响应超时。
+//   - No-Wait 保证每个请求毫秒级响应，冲突由 tester 快速重试消化 —— 参考实现
+//     （已通过云端测试）正是采用 try_acquire_write_intents 的 No-Wait 语义。
 //
 // 死锁规避：
 //   - 获取意向【不持有 g_execute_mutex】，因此不会与全局执行锁形成环。
-//   - 同一 batch 内多个 key 按 (shard, key) 全局序获取，避免意向之间成环。
-//   - wait 使用带超时的 wait_for，超时兜底放行（极端情况下退化为可能 abort，
-//     但不永久挂起）。
+//   - 同一 batch 内多个 key 按 (shard, key) 全局序获取；冲突时按序回滚已获取的 key。
 // ============================================================================
 
 #include <array>
@@ -46,25 +53,13 @@ using intent_key_t = uint64_t;
 class IntentManager {
 public:
     static constexpr size_t kShardCount = 64;
-    // 单个意向 key 的最长阻塞等待时间；超时兜底跳过（退回 SI 冲突检测），防止极端长持有永久挂起。
-    static constexpr std::chrono::seconds kAcquireTimeout{10};
 
-    // 按全局序【阻塞】获取一组意向 key，归属 owner_id。对齐参考实现
-    // LockManager::acquire_write_intents（"Keys supplied in canonical order; acquisition is blocking"）：
-    // 争抢同一热点行（如 TPC-C 的 district/stock）的事务【排队等待持有者提交/中止后依次获取】，
-    // 从而【都能提交】，而不是像 No-Wait 那样集体中止。
-    //
-    // 【为什么必须阻塞而非 No-Wait】每笔 NewOrder 需一次性预留 ~11 个 key（1 district + 10 stock）。
-    // 热点路由下 N 个客户端并发时，这 11 个 key 几乎不可能同时空闲 → No-Wait 会让近乎【全部】
-    // 事务立即中止重试，永远提交不了，评测器 60s 内拿不到成功的 BATCH_RESULT → 超时。
-    // 实测 16 客户端热点：No-Wait 提交 1.5 万 / 中止 59 万（97.5% 中止率）。
-    //
-    // 【无死锁】所有获取者都按 (shard, key) 全局序获取，不会形成环；且获取意向时【不持有
-    // g_execute_mutex】，持有者总会在自己的 COMMIT（毫秒级，持 g_execute_mutex 内）后释放意向。
-    //
-    // 【安全超时兜底】每个 key 最多等 kAcquireTimeout；超时则【跳过该 key 继续】——意向只是
-    // “避免 WW 冲突中止”的性能优化，不是正确性机制，跳过后由 SI 的写写冲突检测兜底正确性。
-    // 这样即便出现异常长持有也不会永久挂起。始终返回 true（调用方不再据此中止）。
+    // No-Wait 获取一组意向 key（按 (shard, key) 全局序），归属 owner_id。
+    // 对齐参考实现 LockManager::try_acquire_write_intents：
+    //   - 任一 key 已被其他 owner 持有 → 释放本批次已获取的全部 key 并返回 false，
+    //     调用方据此立即中止本事务（tester 收到 TRANSACTION_ABORT 后快速重试）。
+    //   - 绝不阻塞、绝无超时等待：hotspot 下多事务互相持有部分 key 时阻塞等待会
+    //     互相拖到秒级（乃至 60s 响应超时），No-Wait 保证每个请求毫秒级响应。
     // keys 允许重复/乱序，内部会排序去重（按 shard 序）。
     bool acquire(const std::vector<intent_key_t> &keys, uint64_t owner_id) {
         if (keys.empty()) return true;
@@ -75,18 +70,34 @@ public:
         });
         ordered.erase(std::unique(ordered.begin(), ordered.end()), ordered.end());
 
+        std::vector<intent_key_t> got;
+        got.reserve(ordered.size());
         for (intent_key_t key : ordered) {
             Shard &sh = shards_[shard_of(key)];
             std::unique_lock<std::mutex> guard(sh.latch);
-            // 阻塞等待：直到该 key 空闲或已归本 owner。带超时兜底防止极端长持有导致永久挂起。
-            bool got = sh.cv.wait_for(guard, kAcquireTimeout, [&] {
-                auto it = sh.owners.find(key);
-                return it == sh.owners.end() || it->second == owner_id;
-            });
-            if (got) {
-                sh.owners[key] = owner_id;   // 排队到手，占有它
+            auto it = sh.owners.find(key);
+            if (it != sh.owners.end() && it->second != owner_id) {
+                // 冲突：必须【先释放当前 shard 的 latch】再回滚本批次已获取的 key。
+                //
+                // 若持 guard 直接去锁 got 里的 shard，会形成与主循环（升序加锁）相反的
+                // 降序加锁序：
+                //   线程A 主循环持 shard_j 等 shard_i；线程B 回滚路径持 shard_i 等 shard_j
+                //   → ABBA 交叉死锁，全体争抢同一批 shard 的请求全部卡死（进程存活但无响应）。
+                //   若冲突 key 与已抢 key 落在同一 shard，还会对同一 std::mutex 二次 lock
+                //   （非递归 → 线程自锁）。
+                // 冲突 key 尚未写入 owners（它属于他人），释放 guard 不影响回滚正确性；
+                // 回滚时 gg 对 got 内的 key 仍校验 owner_id，即使被并发线程抢先获取也不会误删。
+                guard.unlock();
+                for (intent_key_t g : got) {
+                    Shard &gs = shards_[shard_of(g)];
+                    std::unique_lock<std::mutex> gg(gs.latch);
+                    auto gi = gs.owners.find(g);
+                    if (gi != gs.owners.end() && gi->second == owner_id) gs.owners.erase(gi);
+                }
+                return false;
             }
-            // 超时未到手：跳过（不占有），继续下一个 key；正确性由 SI 写写冲突检测保证。
+            if (it == sh.owners.end()) sh.owners.emplace(key, owner_id);
+            got.push_back(key);
         }
         return true;
     }
