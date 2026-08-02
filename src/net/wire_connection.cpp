@@ -174,6 +174,10 @@ enum class ExecOutcome {
     ERROR,       // 不可重试错误，已回滚
 };
 
+// 释放会话当前持有的全部写意向（事务已结束时调用）。定义在本文件下方，
+// execute_core 注册 g_intent_release_hook 时需要引用，故在此前向声明。
+static void release_session_intents(WireSession &sess);
+
 // ---------------------------------------------------------------------------
 // 事务准备：复用会话事务或新建隐式事务（镜像 rmdb.cpp 的 SetTransaction）
 // ---------------------------------------------------------------------------
@@ -239,6 +243,21 @@ static ExecOutcome execute_core(const std::string &sql, WireSession &sess,
             if (!lock_.owns_lock()) lock_.lock();
         }
     } restore_exec_hook(exec_guard, prev_hook);
+
+    // 注册提交时释放写意向的钩子（线程局部，见 log_manager.h g_intent_release_hook 说明）：
+    // TransactionManager::commit 在分配 commit_ts、提交 MVCC 版本、移出活跃集之后、
+    // 组提交 fdatasync 之前调用本钩子，使热点行写意向在刷盘前释放。这样下一个争抢
+    // 同一热点 key 的事务可立即开始（其快照晚于本事务 commit_ts，不触发 WW 冲突），
+    // 且多个事务能并发进入 flush_and_sync 汇入同一轮组提交刷盘——否则热点行意向把
+    // 整批事务（含 COMMIT 的 fdatasync）串行化，组提交退化为每笔 commit 一次 fdatasync。
+    // RAII：任何返回路径都会恢复上一钩子。
+    IntentReleaseHook prev_intent_hook = g_intent_release_hook;
+    g_intent_release_hook = [&sess]() { release_session_intents(sess); };
+    struct RestoreIntentHook {
+        IntentReleaseHook prev_;
+        explicit RestoreIntentHook(IntentReleaseHook p) : prev_(std::move(p)) {}
+        ~RestoreIntentHook() { g_intent_release_hook = std::move(prev_); }
+    } restore_intent_hook(prev_intent_hook);
 
     Context context(deps.txn_manager->get_lock_manager(), deps.log_manager, nullptr);
     context.mvcc_mgr_ = deps.txn_manager->get_mvcc_manager();
@@ -981,8 +1000,29 @@ static bool handle_exec_batch(int fd, const std::string &payload, uint8_t flags,
                 const char *e = getenv("RMDB_INTENT_TIMEOUT_MS");
                 return (e != nullptr && *e != '\0') ? atoll(e) : 800;
             }();
-            if (!g_intent_manager.acquire(to_acquire, sess.intent_owner,
-                                          std::chrono::milliseconds(intent_timeout_ms))) {
+            // 诊断：RMDB_INTENT_LOG=1 时逐批打印意向等待时长，用于区分
+            // "等热点意向" 与 "执行 ops / commit fdatasync" 各占多少延迟。
+            static const bool intent_log = [] {
+                const char *e = getenv("RMDB_INTENT_LOG");
+                return e != nullptr && e[0] == '1';
+            }();
+            auto intent_t0 = std::chrono::steady_clock::now();
+            bool intent_ok = g_intent_manager.acquire(
+                to_acquire, sess.intent_owner,
+                std::chrono::milliseconds(intent_timeout_ms));
+            auto intent_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                                 std::chrono::steady_clock::now() - intent_t0).count();
+            if (intent_log) {
+                std::cerr << "[INTENT] conn=" << sess.conn_fd
+                          << " batch_seq=" << sess.batch_seq
+                          << " txn=" << sess.txn_id
+                          << " ok=" << (intent_ok ? 1 : 0)
+                          << " new_keys=" << to_acquire.size()
+                          << " held=" << sess.held_intents.size()
+                          << " wait_us=" << intent_us
+                          << std::endl;
+            }
+            if (!intent_ok) {
                 if (g_batch_debug) {
                     std::cerr << "[BATCH][INTENT] conn=" << sess.conn_fd
                               << " batch_seq=" << sess.batch_seq

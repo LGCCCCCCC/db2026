@@ -65,22 +65,25 @@ void TransactionManager::commit(Transaction* txn, LogManager* log_manager) {
         return;
     }
     
-    // WAL: 写 COMMIT 日志，并在返回前完成可核验的稳定化。
-    //
+    // WAL: 写 COMMIT 日志记录到缓冲区（先不刷盘）。
     // 决赛强制要求（持久化审计契约）：COMMIT 成功应答前，对应 WAL commit record
     // 必须已被同一 ACK 窗口内的稳定化操作覆盖——先在 WAL 上产生返回值 > 0 的新写入，
     // 再由作用于同一存储对象的 fdatasync 覆盖该写入。
     // 不能延后到 checkpoint、正常关库或后台同步，否则功能测试直接失败且不进入性能评分。
-    //
-    // 组提交：把本事务 commit record 的 lsn 传给 flush_and_sync，多个并发事务的
-    // commit record 可能被同一次 write + fdatasync 覆盖，但每个事务在自己 ACK 之前
-    // 都已确认同步完成。
+    // 刷盘（fdatasync）放到 MVCC 内存提交 + 写意向释放【之后】执行：热点行写意向把
+    // 整批事务（含 COMMIT 的 fdatasync）串行化，若先刷盘再释放意向，组提交会退化为
+    // "每笔 commit 一次 fdatasync"（探针实测吞吐塌 3 倍、p99=800ms=intent 超时预算）。
+    // 先在内存中完成 MVCC 提交，再释放意向，使下一个争抢同一热点 key 的事务快照
+    // 晚于本事务 commit_ts（不触发 WW 冲突），并让多个事务并发进入 flush_and_sync
+    // 汇入同一轮组提交刷盘。持久性语义不变：本事务的 ACK 仍发生在 fdatasync 之后，
+    // 若在刷盘前崩溃，commit record 未持久化 → 恢复时该事务按未提交回滚，与未收到
+    // ACK 一致（不会出现"ACK 已发但未持久化"）。
+    lsn_t commit_lsn = INVALID_LSN;
     if (log_manager != nullptr) {
         CommitLogRecord log_rec(txn->get_transaction_id());
         log_rec.prev_lsn_ = txn->get_prev_lsn();
-        lsn_t lsn = log_manager->add_log_to_buffer(&log_rec);
-        txn->set_prev_lsn(lsn);
-        log_manager->flush_and_sync(lsn);
+        commit_lsn = log_manager->add_log_to_buffer(&log_rec);
+        txn->set_prev_lsn(commit_lsn);
     }
     
     // MVCC: 分配提交时间戳并提交所有版本
@@ -92,6 +95,22 @@ void TransactionManager::commit(Transaction* txn, LogManager* log_manager) {
     mvcc_manager_.commit_versions(txn->get_transaction_id(), commit_ts);
     mvcc_manager_.remove_active_txn(txn->get_transaction_id());
 
+    // 写意向释放钩子（wire 层 execute_core 注册，其余路径为空操作）：
+    // 在 fdatasync 之前释放本事务持有的全部写意向（见上方 WAL 段注释）。
+    // 释放后同一热点 key 的下一个事务可立即开始执行，其 BEGIN 快照取到的是
+    // commit_ts 分配之后的时间戳，因此该事务在本行上的 mark_delete 不会把
+    // 本事务刚提交的版本判定为"在本事务快照之后提交"的 WW 冲突。
+    if (g_intent_release_hook) {
+        g_intent_release_hook();
+    }
+    
+    // WAL: 把本事务 commit record 稳定化（组提交）。此时不持有写意向，
+    // 其他事务可并发推进到自己的 commit 并汇入本组；fdatasync 与组内等待
+    // 期间仍通过 g_flush_yield_hook 释放全局执行锁。
+    if (log_manager != nullptr) {
+        log_manager->flush_and_sync(commit_lsn);
+    }
+    
     // MVCC GC: 每隔一定数量的提交才触发一次
     {
         static std::atomic<int> gc_commit_counter{0};

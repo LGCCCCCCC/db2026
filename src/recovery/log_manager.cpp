@@ -13,6 +13,7 @@ See the Mulan PSL v2 for more details. */
 #include "log_manager.h"
 
 thread_local FlushYieldHook g_flush_yield_hook;
+thread_local IntentReleaseHook g_intent_release_hook;
 
 // 【临时测量开关】RMDB_SKIP_FSYNC=1 时跳过 fdatasync，仅用于测量“串行 fsync”是否为吞吐天花板。
 // 绝非最终方案（会破坏崩溃恢复的持久性契约），仅诊断用。

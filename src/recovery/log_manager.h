@@ -27,6 +27,16 @@ See the Mulan PSL v2 for more details. */
 using FlushYieldHook = std::function<void(bool acquire)>;
 extern thread_local FlushYieldHook g_flush_yield_hook;
 
+// 提交时释放写意向的钩子（线程局部，由连接层 execute_core 注册）。
+// TransactionManager::commit 在分配 commit_ts、提交 MVCC 版本、移出活跃集之后、
+// 组提交 fdatasync 之前调用。目的：热点行写意向把整批事务（含 COMMIT 的 fdatasync）
+// 串行化，使组提交退化为"每笔 commit 一次 fdatasync"（探针实测吞吐塌 3 倍、
+// p99=800ms=intent 超时预算）。先在内存中完成 MVCC 提交再释放意向，可保证下一个
+// 争抢同一热点 key 的事务快照（start_ts）晚于本事务 commit_ts、不触发 WW 冲突，
+// 同时让多个事务并发进入 flush_and_sync 汇入同一轮组提交刷盘。
+using IntentReleaseHook = std::function<void()>;
+extern thread_local IntentReleaseHook g_intent_release_hook;
+
 /* 日志记录对应操作的类型 */
 enum LogType: int {
     UPDATE = 0,
