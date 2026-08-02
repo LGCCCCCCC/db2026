@@ -45,7 +45,10 @@ value_int {digit}+
        任一分支必须含小数点或指数，纯整数仍走 value_int。 */
 exponent [eE]{sign}?{digit}+
 value_float ({digit}+\.{digit}*{exponent}?)|({digit}*\.{digit}+{exponent}?)|({digit}+{exponent})
-value_string '[^']*'
+    /* 字符串字面量：支持 SQL 标准的 '' 转义（两个单引号表示一个字面单引号）。
+       原规则 '[^']*' 不认 '' ，导致含单引号的值（或预处理参数拼回 SQL 时按 '' 转义的值）
+       被切成两个相邻字符串 token 而语法错误。取值时在动作里把 '' 还原为 '。 */
+value_string '([^']|'')*'
 single_op ";"|"("|")"|","|"*"|"="|">"|"<"|"."|"+"|"-"
     /* LOAD 的文件路径：只在 STATE_LOAD 词法状态下识别。
        不去建模目录层级结构（此前按 path_seg + '/' 拼正则，无法覆盖
@@ -185,7 +188,19 @@ file_path [^ \t\r\n;,'"()]+
     return VALUE_FLOAT;
 }
 {value_string} {
-    yylval->sv_str = std::string(yytext + 1, strlen(yytext) - 2);
+    // 去掉首尾单引号，并将内部的 '' 还原为单个 '（SQL 标准转义）
+    std::string raw(yytext + 1, strlen(yytext) - 2);
+    std::string out;
+    out.reserve(raw.size());
+    for (size_t i = 0; i < raw.size(); ++i) {
+        if (raw[i] == '\'' && i + 1 < raw.size() && raw[i + 1] == '\'') {
+            out.push_back('\'');
+            ++i;  // 跳过第二个单引号
+        } else {
+            out.push_back(raw[i]);
+        }
+    }
+    yylval->sv_str = out;
     return VALUE_STRING;
 }
     /* EOF：必须覆盖所有词法状态，否则停留在非 INITIAL 状态时
