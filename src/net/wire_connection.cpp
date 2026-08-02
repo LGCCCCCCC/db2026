@@ -489,18 +489,41 @@ static ExecOutcome execute_batch_op(const std::string &sql, bool is_query,
         oc = execute_core(sql, sess, deps, nullptr, nullptr,
                           /*send_command_ok=*/false, &diagnostic);
     }
-    static constexpr int64_t kSlowOpMs = 2000;
-    auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+    auto us = std::chrono::duration_cast<std::chrono::microseconds>(
                   std::chrono::steady_clock::now() - t0).count();
-    if (ms > kSlowOpMs) {
+    static const int64_t kOpLogMs = [] {
+        const char *e = getenv("RMDB_OP_LOG_MS");
+        return (e != nullptr && *e != '\0') ? atoll(e) : 2000;
+    }();
+    static const bool op_profile = [] {
+        const char *e = getenv("RMDB_OP_PROFILE");
+        return e != nullptr && e[0] == '1';
+    }();
+    if (op_profile) {
+        std::cerr << "[OP] conn=" << sess.conn_fd
+                  << " batch=" << sess.batch_seq
+                  << " op#" << op_index
+                  << " stmt=" << (ps ? ps->statement_id : 0)
+                  << " q=" << (is_query ? 1 : 0)
+                  << " us=" << us
+                  << " sql=<" << sql.substr(0, 120) << ">" << std::endl;
+    }
+    if (us / 1000 > kOpLogMs) {
         std::cerr << "[BATCH][SLOW] conn=" << sess.conn_fd
                   << " batch_seq=" << sess.batch_seq
                   << " txn=" << sess.txn_id
                   << " op#" << op_index
                   << " stmt_id=" << (ps ? ps->statement_id : 0)
                   << " is_query=" << is_query
-                  << " elapsed_ms=" << ms
+                  << " elapsed_ms=" << (us / 1000)
                   << " sql=<" << sql.substr(0, 300) << ">" << std::endl;
+        static const bool mvcc_stats = [] {
+            const char *e = getenv("RMDB_MVCC_STATS");
+            return e != nullptr && e[0] == '1';
+        }();
+        if (mvcc_stats && deps.txn_manager != nullptr && deps.txn_manager->get_mvcc_manager() != nullptr) {
+            std::cerr << "[MVCC-STATS] " << deps.txn_manager->get_mvcc_manager()->debug_stats() << std::endl;
+        }
     }
     return oc;
 }
