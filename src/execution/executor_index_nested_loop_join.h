@@ -216,6 +216,20 @@ class IndexNestedLoopJoinExecutor : public AbstractExecutor {
         return false;
     }
 
+    // 判断右表某列是否被【连接键】填充（列-列等值连接的内表列）。
+    // 关键修复：若一列既是右表常量等值过滤列（如 w_id=$3），又是连接键列
+    // （如 c_w_id = w_id），则索引键会被连接键值覆盖，常量并未真正定位该列，
+    // 因此绝不能在残余过滤中把它当作"已被前缀定位"而跳过——否则该常量过滤丢失，
+    // 导致 JOIN 返回错误的多行（多仓库下每仓一行）。
+    bool col_is_join_key(const std::string& col_name) const {
+        for (const auto& cond : join_conds_) {
+            if (cond.is_rhs_val) continue;
+            if (cond.rhs_col.tab_name == right_tab_name_ && cond.rhs_col.col_name == col_name) return true;
+            if (cond.lhs_col.tab_name == right_tab_name_ && cond.lhs_col.col_name == col_name) return true;
+        }
+        return false;
+    }
+
     // 对一条右表候选记录施加残余过滤（非用于构造索引键的下推条件），
     // 保证切到 INLJ 后结果与原 NLJ + 右表 Scan 一致。
     bool right_residual_pass(const RmRecord* rec, size_t key_prefix_len) const {
@@ -223,7 +237,10 @@ class IndexNestedLoopJoinExecutor : public AbstractExecutor {
             if (!cond.is_rhs_val) continue;                          // 列-列条件由连接键处理
             if (cond.lhs_col.tab_name != right_tab_name_) continue;
             // 已用于构造索引键前缀的等值列不必再查（索引已定位），其余都要过滤。
-            if (cond.op == OP_EQ && col_in_prefix(cond.lhs_col.col_name, key_prefix_len)) {
+            // 但若该列同时是连接键列，其索引键值已被连接键覆盖，常量并未真正定位它，
+            // 必须作为残余过滤重新施加（否则如 w_id=$3 这类过滤会丢失）。
+            if (cond.op == OP_EQ && col_in_prefix(cond.lhs_col.col_name, key_prefix_len) &&
+                !col_is_join_key(cond.lhs_col.col_name)) {
                 continue;
             }
             // 定位右表列
