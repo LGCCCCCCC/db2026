@@ -72,14 +72,15 @@ void TransactionManager::commit(Transaction* txn, LogManager* log_manager) {
     // 再由作用于同一存储对象的 fdatasync 覆盖该写入。
     // 不能延后到 checkpoint、正常关库或后台同步，否则功能测试直接失败且不进入性能评分。
     //
-    // 组提交由 flush_and_sync() 内部实现：多个并发事务的 commit record 可能被同一次
-    // write + fdatasync 覆盖，但每个事务在自己 ACK 之前都已确认同步完成。
+    // 组提交：把本事务 commit record 的 lsn 传给 flush_and_sync，多个并发事务的
+    // commit record 可能被同一次 write + fdatasync 覆盖，但每个事务在自己 ACK 之前
+    // 都已确认同步完成。
     if (log_manager != nullptr) {
         CommitLogRecord log_rec(txn->get_transaction_id());
         log_rec.prev_lsn_ = txn->get_prev_lsn();
         lsn_t lsn = log_manager->add_log_to_buffer(&log_rec);
         txn->set_prev_lsn(lsn);
-        log_manager->flush_and_sync();
+        log_manager->flush_and_sync(lsn);
     }
     
     // MVCC: 分配提交时间戳并提交所有版本

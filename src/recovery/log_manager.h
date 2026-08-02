@@ -11,11 +11,21 @@ See the Mulan PSL v2 for more details. */
 #pragma once
 
 #include <mutex>
+#include <condition_variable>
+#include <functional>
+#include <atomic>
 #include <vector>
 #include <iostream>
 #include "log_defs.h"
 #include "common/config.h"
 #include "record/rm_defs.h"
+
+// 组提交期间释放全局执行锁的钩子（线程局部，由连接层 execute_core 注册）。
+// 参数 acquire=false 表示释放 g_execute_mutex，acquire=true 表示重新获取。
+// 目的：fdatasync 与组内等待必须发生在全局执行锁之外，否则其他连接无法并发
+// 推进到自己的 commit 并加入同一次组刷盘，组提交会退化为一笔 commit 一次 fsync。
+using FlushYieldHook = std::function<void(bool acquire)>;
+extern thread_local FlushYieldHook g_flush_yield_hook;
 
 /* 日志记录对应操作的类型 */
 enum LogType: int {
@@ -436,7 +446,13 @@ public:
     void flush_log_to_disk();
     // 把日志缓冲区写出并对 WAL 执行 fdatasync（COMMIT 应答前必须调用）。
     // 决赛持久化审计契约：先正字节写入，再同步同一存储对象。
-    void flush_and_sync();
+    //
+    // 组提交：wait_lsn 是本调用方已写入缓冲区的 commit record 的 lsn。
+    // 多个并发 commit 线程会合并进同一轮 write + fdatasync，各自等到
+    // flushed_lsn_ >= 自己的 wait_lsn 才返回（每个事务在自己 ACK 前都确认
+    // 同步完成，不破坏审计契约）。wait_lsn == INVALID_LSN 时只保证完成一轮
+    // 刷盘（关库/恢复收尾用），不等待特定记录。
+    void flush_and_sync(lsn_t wait_lsn = INVALID_LSN);
 
     LogBuffer* get_log_buffer() { return &log_buffer_; }
     
@@ -446,10 +462,21 @@ public:
         return disk_manager_->get_log_file_size() + log_buffer_.offset_;
     }
 
-private:    
+private:
+    // 组提交的核心刷盘：持 latch_ 快照缓冲区分一帧 write，再对同一 WAL 做
+    // fdatasync，并把已稳定化的最新 lsn 记入 flushed_lsn_。由组内 leader 在
+    // 不持有 gc_mutex_ 的情况下调用。
+    void do_flush_and_sync_impl();
+
     std::atomic<lsn_t> global_lsn_{0};  // 全局lsn，递增，用于为每条记录分发lsn
     std::mutex latch_;                  // 用于对log_buffer_的互斥访问
     LogBuffer log_buffer_;              // 日志缓冲区
     lsn_t persist_lsn_;                 // 记录已经持久化到磁盘中的最后一条日志的日志号
     DiskManager* disk_manager_;
+
+    // —— 组提交状态 ——
+    std::mutex gc_mutex_;               // 组提交的进入/等待互斥
+    std::condition_variable gc_cv_;     // 等待本轮刷盘完成
+    bool active_flush_ = false;         // 当前是否已有线程在执行刷盘
+    std::atomic<lsn_t> flushed_lsn_{INVALID_LSN};  // 已 fdatasync 稳定的最大 lsn
 }; 

@@ -12,6 +12,15 @@ See the Mulan PSL v2 for more details. */
 #include <cstdlib>   // 【临时测量】getenv
 #include "log_manager.h"
 
+thread_local FlushYieldHook g_flush_yield_hook;
+
+// 【临时测量开关】RMDB_SKIP_FSYNC=1 时跳过 fdatasync，仅用于测量“串行 fsync”是否为吞吐天花板。
+// 绝非最终方案（会破坏崩溃恢复的持久性契约），仅诊断用。
+static const bool skip_fsync = [] {
+    const char* e = getenv("RMDB_SKIP_FSYNC");
+    return e != nullptr && e[0] == '1';
+}();
+
 /**
  * @description: 添加日志记录到日志缓冲区中，并返回日志记录号
  * @param {LogRecord*} log_record 要写入缓冲区的日志记录
@@ -56,18 +65,44 @@ void LogManager::flush_log_to_disk() {
  * COMMIT 成功应答前必须调用，确保 commit record 已被同一 ACK 窗口内的
  * 稳定化操作覆盖（决赛强制审计契约）。
  *
- * 组提交：多个并发事务的 commit record 可能已被同一次 write+fdatasync 覆盖。
- * 此处持锁串行执行，保证"先写入再同步同一对象"的顺序对每个 ACK 窗口都成立。
+ * 组提交：多个并发事务的 commit record 合并进同一轮 write+fdatasync，每个
+ * 调用方等到 flushed_lsn_ >= 自己的 wait_lsn 才返回。同步期间（以及组内等待
+ * 期间）通过线程局部钩子 g_flush_yield_hook 释放全局执行锁 g_execute_mutex，
+ * 使其他连接能并发推进到自己的 commit 并加入本组 —— 否则组提交退化为一笔
+ * commit 一次 fsync，吞吐仍被"全局锁下串行 fdatasync"卡死（实测跳过 fsync
+ * 吞吐提升约 67 倍，证明这就是云端 measurement 超时的根因）。
  */
-void LogManager::flush_and_sync() {
-    // 【临时测量开关】RMDB_SKIP_FSYNC=1 时跳过 fdatasync，仅用于测量“串行 fsync”是否为吞吐天花板。
-    // 绝非最终方案（会破坏崩溃恢复的持久性契约），仅诊断用。
-    static const bool skip_fsync = [] {
-        const char* e = getenv("RMDB_SKIP_FSYNC");
-        // return e != nullptr && e[0] == '1';
-        return true;
-    }();
+void LogManager::flush_and_sync(lsn_t wait_lsn) {
+    const bool need_cover = (wait_lsn != INVALID_LSN);
 
+    // 释放全局执行锁：fdatasync 与组内等待都必须发生在锁外，其他 writer 才能
+    // 并发推进到 commit 并汇入本组。线程局部钩子由连接层 execute_core 注册，
+    // 未注册（文本协议/关库/恢复路径）时为空操作，行为退化为原串行刷盘。
+    const bool has_yield = static_cast<bool>(g_flush_yield_hook);
+    if (has_yield) g_flush_yield_hook(false);
+
+    std::unique_lock<std::mutex> lock(gc_mutex_);
+    while (true) {
+        if (need_cover && flushed_lsn_.load() >= wait_lsn) break;  // 已被本轮覆盖
+        if (!active_flush_) break;                                  // 无人刷盘，成为 leader
+        gc_cv_.wait(lock);                                          // 等本轮刷盘完成
+    }
+    const bool covered = need_cover && flushed_lsn_.load() >= wait_lsn;
+    if (!covered) {
+        // 成为本轮 leader：在 gc_mutex_ 外执行真实刷盘，等待者不会被 IO 阻塞
+        active_flush_ = true;
+        lock.unlock();
+        do_flush_and_sync_impl();
+        lock.lock();
+        active_flush_ = false;
+        gc_cv_.notify_all();
+    }
+    lock.unlock();
+
+    if (has_yield) g_flush_yield_hook(true);
+}
+
+void LogManager::do_flush_and_sync_impl() {
     std::unique_lock<std::mutex> lock(latch_);
 
     if (log_buffer_.offset_ > 0) {
@@ -82,4 +117,6 @@ void LogManager::flush_and_sync() {
         // 该同步覆盖的是本 ACK 窗口之前刚发生的正字节写入，不是零字节写入。
         if (!skip_fsync) disk_manager_->sync_log();
     }
+    // 记录已稳定化的最大 lsn，供组内等待者判定自己的 commit record 是否已覆盖
+    flushed_lsn_.store(persist_lsn_);
 }

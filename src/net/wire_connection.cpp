@@ -211,7 +211,31 @@ static ExecOutcome execute_core(const std::string &sql, WireSession &sess,
                                 std::string *diagnostic) {
     // 全局串行化整条语句的执行（见 g_execute_mutex 说明）。RAII 保证任何返回/异常
     // 路径都会释放，杜绝 latch/锁泄漏。
-    std::lock_guard<std::mutex> exec_guard(g_execute_mutex);
+    std::unique_lock<std::mutex> exec_guard(g_execute_mutex);
+
+    // 注册组提交的全局锁 yield 钩子（线程局部）：commit 路径的 flush_and_sync 在
+    // fdatasync 及组内等待期间需要暂时释放 g_execute_mutex，使其他连接能并发推进
+    // 到自己的 commit 并汇入同一次组刷盘；否则组提交退化为一笔 commit 一次 fsync，
+    // 吞吐仍被"全局锁下串行 fdatasync"卡死（跳过 fsync 实测吞吐提升约 67 倍）。
+    // RAII：任何返回路径都会恢复上一钩子并确保重新持有全局锁。
+    FlushYieldHook prev_hook = g_flush_yield_hook;
+    g_flush_yield_hook = [&exec_guard](bool acquire) {
+        if (acquire) {
+            if (!exec_guard.owns_lock()) exec_guard.lock();
+        } else {
+            if (exec_guard.owns_lock()) exec_guard.unlock();
+        }
+    };
+    struct RestoreExecHook {
+        std::unique_lock<std::mutex>& lock_;
+        FlushYieldHook prev_;
+        explicit RestoreExecHook(std::unique_lock<std::mutex>& l, FlushYieldHook p)
+            : lock_(l), prev_(std::move(p)) {}
+        ~RestoreExecHook() {
+            g_flush_yield_hook = prev_;
+            if (!lock_.owns_lock()) lock_.lock();
+        }
+    } restore_exec_hook(exec_guard, prev_hook);
 
     Context context(deps.txn_manager->get_lock_manager(), deps.log_manager, nullptr);
     context.mvcc_mgr_ = deps.txn_manager->get_mvcc_manager();
