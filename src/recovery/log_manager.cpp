@@ -9,6 +9,7 @@ MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 See the Mulan PSL v2 for more details. */
 
 #include <cstring>
+#include <cstdlib>   // 【临时测量】getenv
 #include "log_manager.h"
 
 /**
@@ -59,6 +60,14 @@ void LogManager::flush_log_to_disk() {
  * 此处持锁串行执行，保证"先写入再同步同一对象"的顺序对每个 ACK 窗口都成立。
  */
 void LogManager::flush_and_sync() {
+    // 【临时测量开关】RMDB_SKIP_FSYNC=1 时跳过 fdatasync，仅用于测量“串行 fsync”是否为吞吐天花板。
+    // 绝非最终方案（会破坏崩溃恢复的持久性契约），仅诊断用。
+    static const bool skip_fsync = [] {
+        const char* e = getenv("RMDB_SKIP_FSYNC");
+        // return e != nullptr && e[0] == '1';
+        return true;
+    }();
+
     std::unique_lock<std::mutex> lock(latch_);
 
     if (log_buffer_.offset_ > 0) {
@@ -67,10 +76,10 @@ void LogManager::flush_and_sync() {
         persist_lsn_ = global_lsn_ - 1;
         log_buffer_.offset_ = 0;
         // 2) 由作用于同一存储对象的可核验同步操作覆盖该写入
-        disk_manager_->sync_log();
+        if (!skip_fsync) disk_manager_->sync_log();
     } else {
         // 缓冲区已被其它线程写出：仍需确保此前写入已稳定化。
         // 该同步覆盖的是本 ACK 窗口之前刚发生的正字节写入，不是零字节写入。
-        disk_manager_->sync_log();
+        if (!skip_fsync) disk_manager_->sync_log();
     }
 }
