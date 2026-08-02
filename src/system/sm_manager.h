@@ -63,9 +63,10 @@ class SmManager {
             fh->flush_file_hdr();
             buffer_pool_manager_->flush_all_pages(fd);
         }
-        // 刷新所有索引文件
+        // 刷新所有索引文件（必须先持久化索引头，再刷索引节点页）
         for (auto& [ix_name, ih] : ihs_) {
             (void)ix_name;
+            ih->flush_header();
             buffer_pool_manager_->flush_all_pages(ih->GetFd());
         }
         // 刷新元数据
@@ -99,4 +100,9 @@ class SmManager {
     void drop_index(const std::string& tab_name, const std::vector<ColMeta>& col_names, Context* context);
     
     void show_index(const std::string& tab_name, Context* context);
+
+   private:
+    // 崩溃恢复兜底：非干净关闭且存在静态检查点时，全量扫描数据页重建索引。
+    // 见 sm_manager.cpp 中实现说明。
+    void rebuild_all_indexes();
 };

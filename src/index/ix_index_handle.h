@@ -175,6 +175,17 @@ class IxIndexHandle {
 
     int GetFd() const { return fd_; }
 
+    // 将内存中的 file_hdr_（root_page_/first_leaf_/last_leaf_/num_pages_ 等）序列化写回
+    // 磁盘第 0 页。崩溃恢复场景下，索引头不落盘会导致重启后磁盘头与节点页不一致，
+    // 因此所有需要保证索引可复用的路径（flush_all_pages / close_db）都必须调用它。
+    void flush_header() {
+        std::lock_guard<std::recursive_mutex> lock(root_latch_);
+        char* data = new char[file_hdr_->tot_len_];
+        file_hdr_->serialize(data);
+        disk_manager_->write_page(fd_, IX_FILE_HDR_PAGE, data, file_hdr_->tot_len_);
+        delete[] data;
+    }
+
     // for search
     bool get_value(const char *key, std::vector<Rid> *result, Transaction *transaction);
 

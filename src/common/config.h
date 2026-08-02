@@ -57,6 +57,12 @@ static const std::string LOG_FILE_NAME = "db.log";
 // 因此检查点元信息使用 db.log.ckpt 这一 db.log.* 形式的名字。
 static const std::string CHECKPOINT_META_NAME = "db.log.ckpt";
 
+// 干净关闭标记：close_db() 在所有数据页/索引页/元数据落盘后写入。
+// 下次 open_db() 检测到该标记说明此前是正常退出，索引可直接复用磁盘状态；
+// 否则（SIGKILL/崩溃）判定为非干净关闭，需销毁并重建索引树。
+// db.clean 不属于 db.log.* 命名空间，不会被误认为 WAL 分片。
+static const std::string DB_CLEAN_SHUTDOWN_MARKER = "db.clean";
+
 // replacer
 static const std::string REPLACER_TYPE = "LRU";
 

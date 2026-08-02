@@ -97,6 +97,18 @@ void SmManager::open_db(const std::string& db_name) {
         throw UnixError();
     }
     
+    // 干净关闭标记：close_db() 在所有页落盘后写入。标记存在说明上次是正常退出，
+    // 索引可直接复用磁盘状态；不存在说明上次是崩溃/SIGKILL，索引可能不一致。
+    bool clean_shutdown = disk_manager_->is_file(DB_CLEAN_SHUTDOWN_MARKER);
+    if (clean_shutdown) {
+        if (unlink(DB_CLEAN_SHUTDOWN_MARKER.c_str()) < 0) {
+            throw UnixError();
+        }
+    }
+    // 是否存在静态检查点。存在时日志从检查点偏移开始重放，检查点之前的已提交
+    // 数据不会出现在 redo 日志中，索引需全量收集兜底（见 rebuild_all_indexes）。
+    bool has_checkpoint = disk_manager_->is_file(CHECKPOINT_META_NAME);
+    
     // 读取数据库元数据文件
     std::ifstream ifs(DB_META_NAME);
     if (!ifs.is_open()) {
@@ -112,13 +124,74 @@ void SmManager::open_db(const std::string& db_name) {
         // 打开表上的所有索引文件
         for (auto &index : tab.indexes) {
             auto index_name = ix_manager_->get_index_name(tab.name, index.cols);
+            if (!clean_shutdown) {
+                // 崩溃恢复：磁盘上的索引树可能处于"索引头与节点页不一致"的状态
+                // （索引头只在 DDL/close_index 时落盘，运行期 root/last_leaf 等
+                // 从未持久化，重启后读到的是建树时的旧值）。直接复用旧树会在
+                // redo 增量插入时触发 find_child 等结构性断言崩溃。
+                // 因此销毁并重建一颗空树，索引内容由后续 redo/undo 阶段
+                // （insert_into_indexes / delete_from_indexes）增量重建。
+                ix_manager_->destroy_index(tab.name, index.cols);
+                ix_manager_->create_index(tab.name, index.cols);
+            }
             ihs_.emplace(index_name, ix_manager_->open_index(tab.name, index.cols));
         }
+    }
+    
+    // 崩溃恢复且存在静态检查点：检查点之前的已提交数据已在数据页中、但不会出现在
+    // redo 日志里，仅靠 redo 增量重建会漏掉这些索引项。兜底：先全量扫描数据页
+    // 收集并插入，后续 redo/undo 再按日志增量调整（插入/删除均幂等，重复无害）。
+    if (!clean_shutdown && has_checkpoint) {
+        rebuild_all_indexes();
     }
     
     // 打开日志文件（用于故障恢复）
     int log_fd = disk_manager_->open_file(LOG_FILE_NAME);
     disk_manager_->SetLogFd(log_fd);
+}
+
+/**
+ * @description: 崩溃恢复兜底：全量扫描所有表的数据页，把每条已落盘记录插入对应索引。
+ * 仅在"非干净关闭且存在静态检查点"时调用——该场景下 redo 日志无法覆盖检查点之前的
+ * 已提交数据。插入操作幂等（key 重复时 insert_entry 直接返回失败），与后续 redo/undo
+ * 的增量维护不冲突。
+ */
+void SmManager::rebuild_all_indexes() {
+    for (auto &entry : fhs_) {
+        const std::string &tab_name = entry.first;
+        if (!db_.is_table(tab_name)) continue;
+        auto &tab = db_.get_table(tab_name);
+        RmFileHandle *fh = entry.second.get();
+        for (auto &index : tab.indexes) {
+            std::string ix_name = ix_manager_->get_index_name(tab_name, index.cols);
+            auto it = ihs_.find(ix_name);
+            if (it == ihs_.end()) continue;
+            IxIndexHandle *ih = it->second.get();
+            char *key = new char[index.col_tot_len];
+            try {
+                for (auto&& scan = std::make_unique<RmScan>(fh); !scan->is_end(); scan->next()) {
+                    auto&& rid = scan->rid();
+                    std::unique_ptr<RmRecord> record;
+                    try {
+                        record = fh->get_record(rid, nullptr);
+                    } catch (...) {
+                        // 崩溃前未建立版本链的插入（pending）：对恢复前状态不可见，
+                        // 跳过收集，由后续 redo/undo 按日志处理。
+                        continue;
+                    }
+                    int offset = 0;
+                    for (auto& col_meta : index.cols) {
+                        memcpy(key + offset, record->data + col_meta.offset, col_meta.len);
+                        offset += col_meta.len;
+                    }
+                    ih->insert_entry(key, rid, nullptr);
+                }
+            } catch (...) {
+                // 单个索引重建失败不应阻断启动；redo/undo 仍会尽力增量维护
+            }
+            delete[] key;
+        }
+    }
 }
 
 /**
@@ -134,14 +207,24 @@ void SmManager::flush_meta() {
  * @description: 关闭数据库并把数据落盘
  */
 void SmManager::close_db() {
-    // 刷新数据库元数据到磁盘
-    flush_meta();
-    
-    // 关闭所有索引文件
+    // 1. 持久化所有索引：索引头 + 索引节点页，然后关闭文件
+    for (auto &entry : ihs_) {
+        ix_manager_->close_index(entry.second.get());
+    }
     ihs_.clear();
     
-    // 关闭所有表的数据文件
+    // 2. 持久化所有表：文件头 + 数据页，然后关闭文件
+    for (auto &entry : fhs_) {
+        rm_manager_->close_file(entry.second.get());
+    }
     fhs_.clear();
+    
+    // 3. 刷新数据库元数据到磁盘
+    flush_meta();
+    
+    // 4. 干净关闭标记：所有页已落盘，下次启动可跳过索引重建
+    std::ofstream clean_marker(DB_CLEAN_SHUTDOWN_MARKER, std::ios::trunc);
+    clean_marker.close();
     
     // 回到上级目录
     if (chdir("..") < 0) {

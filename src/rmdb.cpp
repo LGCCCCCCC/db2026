@@ -521,6 +521,10 @@ int main(int argc, char **argv) {
     // SIGTERM 同样需要落盘（容器 stop / 评测终止默认发 SIGTERM）。
     // 注：COMMIT 路径已在应答前 fdatasync，此处仅为兜住未提交缓冲内容。
     signal(SIGTERM, sigint_handler);
+
+    // WAL 写前屏障：BPM 在写脏页前需要先刷日志缓冲（STEAL/NO-FORCE 下的
+    // WAL 规则），必须在任何可能的刷盘路径（open_db/recovery/flush）之前绑定。
+    buffer_pool_manager->set_log_manager(log_manager.get());
     try {
         std::cout << "\n"
                      "  _____  __  __ _____  ____  \n"
@@ -547,12 +551,12 @@ int main(int argc, char **argv) {
         recovery->redo();
         recovery->undo();
 
-        // 说明：索引已在 redo/undo 阶段随数据同步维护（见 log_recovery.cpp 的
-        // insert_into_indexes / delete_from_indexes），无需在恢复后做全量重建。
-        //
-        // 决赛数据规模为千万级行 + 每表多个索引，原先的"全表扫描 + 逐条 B+ 树插入"
-        // 重建方式代价是 O(表行数 × 索引数) 次随机插入，无法在 90 秒重启预算内完成，
-        // 因此改为在日志重放时增量维护索引。
+        // 索引恢复策略：
+        // open_db() 通过 db.clean 标记区分干净/崩溃关闭。崩溃（非干净）时已在
+        // open_db 中销毁并重建空索引树，随后本阶段的 redo/undo 随日志重放调用
+        // insert_into_indexes / delete_from_indexes，把索引从空树增量重建为与
+        // 数据一致的状态（见 log_recovery.cpp）。恢复完成后无需再做全量重建，
+        // 决赛数据规模（千万级行）下全量重建无法在 90 秒重启预算内完成。
 
         // 恢复完成后把脏页与日志落盘，使重启后的状态自身一致
         sm_manager->flush_all_pages();

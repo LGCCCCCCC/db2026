@@ -23,6 +23,8 @@ See the Mulan PSL v2 for more details. */
 #include "replacer/lru_replacer.h"
 #include "replacer/replacer.h"
 
+class LogManager;  // 仅指针成员，避免循环包含
+
 class BufferPoolManager {
    private:
     size_t pool_size_;      // buffer_pool中可容纳页面的个数，即帧的个数
@@ -32,6 +34,7 @@ class BufferPoolManager {
     DiskManager *disk_manager_;
     Replacer *replacer_;    // buffer_pool的置换策略，当前赛题中为LRU置换策略
     std::mutex latch_;      // 用于共享数据结构的并发控制
+    LogManager *log_manager_ = nullptr;  // WAL 写前屏障：脏页落盘前先刷日志
 
    public:
     BufferPoolManager(size_t pool_size, DiskManager *disk_manager)
@@ -63,6 +66,9 @@ class BufferPoolManager {
      */
     static void mark_dirty(Page* page) { page->is_dirty_ = true; }
 
+    // 绑定日志管理器（构造时 LogManager 尚不存在，需在 rmdb.cpp 初始化后设置）
+    void set_log_manager(LogManager *lm) { log_manager_ = lm; }
+
    public: 
     Page* fetch_page(PageId page_id);
 
@@ -80,4 +86,8 @@ class BufferPoolManager {
     bool find_victim_page(frame_id_t* frame_id);
 
     void update_page(Page* page, PageId new_page_id, frame_id_t new_frame_id);
+
+    // WAL 写前屏障：若当前帧持有脏数据，先把日志缓冲刷入 WAL 文件再写数据页。
+    // 调用前提：已持有 latch_（或与对应帧的修改互斥）。见 buffer_pool_manager.cpp。
+    void ensure_wal_before_page_flush();
 };

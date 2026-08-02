@@ -10,6 +10,8 @@ See the Mulan PSL v2 for more details. */
 
 #include "buffer_pool_manager.h"
 
+#include "recovery/log_manager.h"  // WAL 写前屏障：flush_log_to_disk
+
 /**
  * @description: 从free_list或replacer中得到可淘汰帧页的 *frame_id
  * @return {bool} true: 可替换帧查找成功 , false: 可替换帧查找失败
@@ -28,6 +30,17 @@ bool BufferPoolManager::find_victim_page(frame_id_t* frame_id) {
     return replacer_->victim(frame_id);
 }
 
+// WAL 写前屏障：任意脏页写盘前，必须先把日志缓冲刷入 WAL 文件。
+// 否则崩溃（SIGKILL）时数据页上可能残留"日志缓冲里还没有"的改动，
+// 恢复时既无法 redo 也无法 undo，导致幽灵行/丢行的永久性数据损坏。
+// 注意：本函数在调用方持有 latch_ 的情况下执行；LogManager 的 latch_ 仅被
+// 日志相关路径获取，不存在 log-latch -> bpm-latch 的逆序，因此无死锁风险。
+void BufferPoolManager::ensure_wal_before_page_flush() {
+    if (log_manager_ != nullptr) {
+        log_manager_->flush_log_to_disk();
+    }
+}
+
 /**
  * @description: 更新页面数据, 如果为脏页则需写入磁盘，再更新为新页面，更新page元数据(data, is_dirty, page_id)和page table
  * @param {Page*} page 写回页指针
@@ -40,8 +53,9 @@ void BufferPoolManager::update_page(Page *page, PageId new_page_id, frame_id_t n
     // 2 更新page table
     // 3 重置page的data，更新page id
     PageId old_page_id = page->get_page_id();
-    // 如果是脏页，写回磁盘
+    // 如果是脏页，写回磁盘（WAL 写前屏障：先刷日志缓冲再落盘）
     if (page->is_dirty()) {
+        ensure_wal_before_page_flush();
         disk_manager_->write_page(old_page_id.fd, old_page_id.page_no, page->get_data(), PAGE_SIZE);
         page->is_dirty_ = false;
     }
@@ -179,9 +193,12 @@ bool BufferPoolManager::flush_page(PageId page_id) {
         return false;
     }
     
-    // 2. 无论P是否为脏都将其写回磁盘
+    // 2. 无论P是否为脏都将其写回磁盘（脏页需先刷 WAL）
     frame_id_t frame_id = it->second;
     Page* page = &pages_[frame_id];
+    if (page->is_dirty()) {
+        ensure_wal_before_page_flush();
+    }
     disk_manager_->write_page(page_id.fd, page_id.page_no, page->get_data(), PAGE_SIZE);
     
     // 3. 更新P的is_dirty_
@@ -249,8 +266,9 @@ bool BufferPoolManager::delete_page(PageId page_id) {
         return false;
     }
     
-    // 3. 将目标页数据写回磁盘，从页表中删除目标页，重置其元数据，将其加入free_list_
+    // 3. 将目标页数据写回磁盘（脏页需先刷 WAL），从页表中删除目标页，重置其元数据，将其加入free_list_
     if (page->is_dirty()) {
+        ensure_wal_before_page_flush();
         disk_manager_->write_page(page_id.fd, page_id.page_no, page->get_data(), PAGE_SIZE);
     }
     page_table_.erase(page_id);
@@ -268,6 +286,10 @@ bool BufferPoolManager::delete_page(PageId page_id) {
  */
 void BufferPoolManager::flush_all_pages(int fd) {
     std::scoped_lock lock{latch_};
+    
+    // WAL 写前屏障：批量刷脏页前先一次性把日志缓冲刷入 WAL，
+    // 避免大量脏页落盘时反复冲刷日志（一次足够覆盖全部待刷脏页）。
+    ensure_wal_before_page_flush();
     
     for (size_t i = 0; i < pool_size_; i++) {
         Page* page = &pages_[i];

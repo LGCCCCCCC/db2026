@@ -114,6 +114,18 @@ class DeleteExecutor : public AbstractExecutor {
                 WriteRecord *wr = new WriteRecord(WType::DELETE_TUPLE, tab_name_, rid, *rec);
                 context_->txn_->append_write_record(wr);
             }
+
+            // WAL: 写DELETE日志（commit时统一刷盘）。
+            // 【顺序要求】必须在索引删除 / delete_record 之前写入日志缓冲：
+            // 这两步都会弄脏并 unpin 页面，随后的 fetch 可能把脏页驱逐写盘，
+            // 若 WAL 记录尚未进缓冲，崩溃后删除无法被 redo/undo（永久丢行）。
+            // 提前写日志 + BPM 的写前屏障可彻底关闭此窗口。
+            if (context_->log_mgr_ != nullptr && context_->txn_ != nullptr) {
+                DeleteLogRecord log_rec(context_->txn_->get_transaction_id(), *rec, rid, tab_name_);
+                log_rec.prev_lsn_ = context_->txn_->get_prev_lsn();
+                lsn_t lsn = context_->log_mgr_->add_log_to_buffer(&log_rec);
+                context_->txn_->set_prev_lsn(lsn);
+            }
             
             // Delete from index first
             for (auto &index : tab_.indexes) {
@@ -130,14 +142,6 @@ class DeleteExecutor : public AbstractExecutor {
             
             // Delete from record file
             fh_->delete_record(rid, context_);
-            
-            // WAL: 写DELETE日志（commit时统一刷盘）
-            if (context_->log_mgr_ != nullptr && context_->txn_ != nullptr) {
-                DeleteLogRecord log_rec(context_->txn_->get_transaction_id(), *rec, rid, tab_name_);
-                log_rec.prev_lsn_ = context_->txn_->get_prev_lsn();
-                lsn_t lsn = context_->log_mgr_->add_log_to_buffer(&log_rec);
-                context_->txn_->set_prev_lsn(lsn);
-            }
         }
         return nullptr;
     }

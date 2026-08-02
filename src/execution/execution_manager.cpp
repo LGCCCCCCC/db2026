@@ -264,7 +264,7 @@ void QlManager::run_load(std::shared_ptr<LoadPlan> plan, Context *context, txn_i
         index_handles.emplace_back(sm_manager_->ihs_.at(ix_name).get(), &index);
     }
 
-    size_t line_no = 1;  // 数据行从 1 开始计数（表头已跳过）
+    size_t line_no = 0;  // 数据行从 1 开始计数（表头已跳过）
     while (std::getline(ifs, line)) {
         line_no++;
         if (line.empty()) {
@@ -348,6 +348,16 @@ void QlManager::run_load(std::shared_ptr<LoadPlan> plan, Context *context, txn_i
         // 插入记录文件
         Rid rid = fh->insert_record(rec.data, context);
 
+        // WAL: 写 INSERT 日志（恢复所需，必须保留）。
+        // 【顺序要求】必须在索引插入（会 fetch 页面并可能驱逐脏页）之前写入日志缓冲，
+        // 否则数据页可能先于 WAL 落盘，崩溃后出现日志里没有的幽灵行。
+        if (context->log_mgr_ != nullptr && context->txn_ != nullptr) {
+            InsertLogRecord log_rec(context->txn_->get_transaction_id(), rec, rid, tab_name);
+            log_rec.prev_lsn_ = context->txn_->get_prev_lsn();
+            lsn_t lsn = context->log_mgr_->add_log_to_buffer(&log_rec);
+            context->txn_->set_prev_lsn(lsn);
+        }
+
         // 插入索引
         for (const auto &ih_pair : index_handles) {
             IxIndexHandle *ih = ih_pair.first;
@@ -385,15 +395,8 @@ void QlManager::run_load(std::shared_ptr<LoadPlan> plan, Context *context, txn_i
         // LOAD 是装载阶段独占执行的批量导入，不存在并发读写，
         // 逐行维护这些并发控制结构在千万行规模下会直接耗尽内存并拖垮耗时，
         // 而它们对装载结果的正确性没有贡献。
-        // 持久性仍由下面的 WAL + 分批 COMMIT（含 fdatasync）保证。
-
-        // WAL: 写 INSERT 日志（恢复所需，必须保留）
-        if (context->log_mgr_ != nullptr && context->txn_ != nullptr) {
-            InsertLogRecord log_rec(context->txn_->get_transaction_id(), rec, rid, tab_name);
-            log_rec.prev_lsn_ = context->txn_->get_prev_lsn();
-            lsn_t lsn = context->log_mgr_->add_log_to_buffer(&log_rec);
-            context->txn_->set_prev_lsn(lsn);
-        }
+        // 持久性仍由上面的 WAL + 分批 COMMIT（含 fdatasync）保证。
+        // （WAL 记录已在索引插入之前写入，见上方）
 
         // 分批提交：控制单个事务的规模，避免长事务累积状态。
         // 题面明确建议"限制缓冲池及事务写集容量并分批COMMIT"。
