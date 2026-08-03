@@ -474,6 +474,14 @@ public:
         return disk_manager_->get_log_file_size() + log_buffer_.offset_;
     }
 
+    // 返回已持久化（写入 WAL 文件，未必 fdatasync）的最大 lsn。
+    // 供缓冲池页 LSN 屏障使用：page_lsn <= persist_lsn 说明该页的全部 WAL 记录已落盘，
+    // 淘汰该脏页时无需再刷日志缓冲（SIGKILL 崩溃模型下 write 已足够，进程死亡不丢内核页缓存）。
+    lsn_t get_persist_lsn() {
+        std::unique_lock<std::mutex> lock(latch_);
+        return persist_lsn_;
+    }
+
 private:
     // 组提交的核心刷盘：持 latch_ 快照缓冲区分一帧 write，再对同一 WAL 做
     // fdatasync，并把已稳定化的最新 lsn 记入 flushed_lsn_。由组内 leader 在

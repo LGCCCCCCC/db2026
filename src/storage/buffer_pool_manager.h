@@ -82,12 +82,19 @@ class BufferPoolManager {
 
     void flush_all_pages(int fd);
 
+    // 记录"页最后一次被修改时对应的 WAL 记录 lsn"（由写路径 executor 在写日志后调用）。
+    // 页不在缓冲池时返回 false（调用方忽略即可：未标记的页在屏障中按保守路径处理）。
+    bool set_page_lsn(PageId page_id, lsn_t page_lsn);
+
    private:
     bool find_victim_page(frame_id_t* frame_id);
 
     void update_page(Page* page, PageId new_page_id, frame_id_t new_frame_id);
 
     // WAL 写前屏障：若当前帧持有脏数据，先把日志缓冲刷入 WAL 文件再写数据页。
+    // 页 LSN 条件跳过：page 非空且其 page_lsn 已被写路径标记（>0）且已持久化
+    // （persist_lsn_ >= page_lsn）时，直接返回，不刷日志。page==nullptr（批量刷盘）
+    // 或 page_lsn==0（索引页等未标记页）时保守刷全部待刷日志。
     // 调用前提：已持有 latch_（或与对应帧的修改互斥）。见 buffer_pool_manager.cpp。
-    void ensure_wal_before_page_flush();
+    void ensure_wal_before_page_flush(Page *page);
 };

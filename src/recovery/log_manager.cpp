@@ -163,7 +163,6 @@ void LogManager::do_flush_and_sync_impl() {
             out.assign(log_buffer_.buffer_ + log_buffer_.flushed_offset_,
                        log_buffer_.buffer_ + log_buffer_.offset_);
             target_persist = global_lsn_ - 1;
-            persist_lsn_ = target_persist;
             log_buffer_.offset_ = 0;
             log_buffer_.flushed_offset_ = 0;
         } else {
@@ -187,4 +186,14 @@ void LogManager::do_flush_and_sync_impl() {
     }
     // 记录已稳定化的最大 lsn，供组内等待者判定自己的 commit record 是否已覆盖
     flushed_lsn_.store(target_persist);
+    // persist_lsn_ 必须在 write 实际完成之后才更新：eviction 用它判断某脏页的
+    // WAL 屏障是否已满足（get_persist_lsn()）。若在快照阶段（write 前）就赋值，
+    // 缓冲池可能误判 lsn 已落盘而跳过刷日志、直接把数据页写盘 —— SIGKILL 崩溃时
+    // 该页改动将无法 redo/undo（永久性数据损坏）。取 max 保证单调不减。
+    {
+        std::unique_lock<std::mutex> lock(latch_);
+        if (persist_lsn_ < target_persist) {
+            persist_lsn_ = target_persist;
+        }
+    }
 }

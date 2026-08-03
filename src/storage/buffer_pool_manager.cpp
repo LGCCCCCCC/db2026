@@ -18,7 +18,6 @@ See the Mulan PSL v2 for more details. */
  * @param {frame_id_t*} frame_id 帧页id指针,返回成功找到的可替换帧id
  */
 bool BufferPoolManager::find_victim_page(frame_id_t* frame_id) {
-    // Todo:
     // 1 使用BufferPoolManager::free_list_判断缓冲池是否已满需要淘汰页面
     // 1.1 未满获得frame
     // 1.2 已满使用lru_replacer中的方法选择淘汰页面
@@ -27,18 +26,68 @@ bool BufferPoolManager::find_victim_page(frame_id_t* frame_id) {
         free_list_.pop_front();
         return true;
     }
+    // 缺页风暴缓解：优先淘汰"干净页"（无需写盘、无需刷日志，O(1) 成本），
+    // 把脏页推迟回 LRU 队首（最近访问端），让其在内存中多停留、等提交刷盘后再廉价淘汰。
+    // 最多扫描 kMaxCandidates 个候选；若候选全是脏页，退回最近一个脏页（写盘前由
+    // ensure_wal_before_page_flush 完成 WAL 屏障）。
+    constexpr size_t kMaxCandidates = 64;
+    frame_id_t deferred = INVALID_FRAME_ID;
+    for (size_t i = 0; i < kMaxCandidates; ++i) {
+        frame_id_t cand;
+        if (!replacer_->victim(&cand)) {
+            // replacer 已空：若已持有脏页兜底，用之；否则无页可换
+            if (deferred != INVALID_FRAME_ID) break;
+            return false;
+        }
+        Page* page = &pages_[cand];
+        if (!page->is_dirty()) {
+            // 命中干净页：把先前摘除的脏页放回 LRU 队首（否则该帧永久漏出 replacer）
+            if (deferred != INVALID_FRAME_ID) {
+                replacer_->unpin(deferred);
+            }
+            *frame_id = cand;
+            return true;
+        }
+        // 脏页：保留最近一个作为兜底，更早的脏页放回 LRU 队首
+        if (deferred != INVALID_FRAME_ID) {
+            replacer_->unpin(deferred);
+        }
+        deferred = cand;
+    }
+    if (deferred != INVALID_FRAME_ID) {
+        *frame_id = deferred;
+        return true;
+    }
     return replacer_->victim(frame_id);
 }
 
-// WAL 写前屏障：任意脏页写盘前，必须先把日志缓冲刷入 WAL 文件。
+// WAL 写前屏障：任意脏页写盘前，必须先把覆盖该页改动的日志刷入 WAL 文件。
 // 否则崩溃（SIGKILL）时数据页上可能残留"日志缓冲里还没有"的改动，
 // 恢复时既无法 redo 也无法 undo，导致幽灵行/丢行的永久性数据损坏。
+// 页 LSN 条件跳过：数据页写路径已把 page_lsn 标记为最后一次改动的日志 lsn；
+// 若该 lsn 已持久化（persist_lsn_ >= page_lsn），说明此页的 WAL 屏障早已满足，
+// 无需重复刷日志缓冲 —— 缺页风暴下避免"每个脏页淘汰都刷一次日志"的累积开销。
+// page_lsn==0（索引页等未标记页）或 page==nullptr 时保守刷全部待刷日志，语义不变。
 // 注意：本函数在调用方持有 latch_ 的情况下执行；LogManager 的 latch_ 仅被
 // 日志相关路径获取，不存在 log-latch -> bpm-latch 的逆序，因此无死锁风险。
-void BufferPoolManager::ensure_wal_before_page_flush() {
-    if (log_manager_ != nullptr) {
-        log_manager_->flush_log_to_disk();
+void BufferPoolManager::ensure_wal_before_page_flush(Page *page) {
+    if (log_manager_ == nullptr) return;
+    if (page != nullptr) {
+        lsn_t page_lsn = page->get_page_lsn();
+        if (page_lsn != 0 && log_manager_->get_persist_lsn() >= page_lsn) {
+            return;
+        }
     }
+    log_manager_->flush_log_to_disk();
+}
+
+// 标记页的 WAL lsn（由写路径 executor 在 add_log_to_buffer 之后调用）。
+bool BufferPoolManager::set_page_lsn(PageId page_id, lsn_t page_lsn) {
+    auto it = page_table_.find(page_id);
+    if (it == page_table_.end()) return false;
+    Page* page = &pages_[it->second];
+    page->set_page_lsn(page_lsn);
+    return true;
 }
 
 /**
@@ -55,7 +104,7 @@ void BufferPoolManager::update_page(Page *page, PageId new_page_id, frame_id_t n
     PageId old_page_id = page->get_page_id();
     // 如果是脏页，写回磁盘（WAL 写前屏障：先刷日志缓冲再落盘）
     if (page->is_dirty()) {
-        ensure_wal_before_page_flush();
+        ensure_wal_before_page_flush(page);
         disk_manager_->write_page(old_page_id.fd, old_page_id.page_no, page->get_data(), PAGE_SIZE);
         page->is_dirty_ = false;
     }
@@ -197,7 +246,7 @@ bool BufferPoolManager::flush_page(PageId page_id) {
     frame_id_t frame_id = it->second;
     Page* page = &pages_[frame_id];
     if (page->is_dirty()) {
-        ensure_wal_before_page_flush();
+        ensure_wal_before_page_flush(page);
     }
     disk_manager_->write_page(page_id.fd, page_id.page_no, page->get_data(), PAGE_SIZE);
     
@@ -268,7 +317,7 @@ bool BufferPoolManager::delete_page(PageId page_id) {
     
     // 3. 将目标页数据写回磁盘（脏页需先刷 WAL），从页表中删除目标页，重置其元数据，将其加入free_list_
     if (page->is_dirty()) {
-        ensure_wal_before_page_flush();
+        ensure_wal_before_page_flush(page);
         disk_manager_->write_page(page_id.fd, page_id.page_no, page->get_data(), PAGE_SIZE);
     }
     page_table_.erase(page_id);
@@ -289,7 +338,7 @@ void BufferPoolManager::flush_all_pages(int fd) {
     
     // WAL 写前屏障：批量刷脏页前先一次性把日志缓冲刷入 WAL，
     // 避免大量脏页落盘时反复冲刷日志（一次足够覆盖全部待刷脏页）。
-    ensure_wal_before_page_flush();
+    ensure_wal_before_page_flush(nullptr);
     
     for (size_t i = 0; i < pool_size_; i++) {
         Page* page = &pages_[i];
