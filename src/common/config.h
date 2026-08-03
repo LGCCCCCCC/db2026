@@ -35,8 +35,11 @@ static constexpr int64_t TXN_START_ID = 1LL << 62;                            //
 static constexpr int64_t INVALID_TS = -1;                                     // invalid log sequence number
 static constexpr int HEADER_PAGE_ID = 0;                                      // the header page id
 static constexpr int PAGE_SIZE = 4096;                                        // size of a data page in byte  4KB
-static constexpr int BUFFER_POOL_SIZE = 65536;                                // size of buffer pool 256MB
-// static constexpr int BUFFER_POOL_SIZE = 262144;                                // size of buffer pool 1GB
+// 缓冲池容量对齐决赛数据规模：50 仓数据约 2-3GB，256MB（65536 页）会持续缺页抖动，
+// 使每个随机点查都叠加磁盘 I/O，32 客户端 + 全局执行锁下延迟爆炸导致 60s 响应超时
+// （RMDB-BENCHMARK-TIMEOUT）。参考实现（高性能参考）为 262144 页 × 8KB = 2GB；
+// 本实现 4KB 页，取 524288 页 = 2GB 容量对齐。
+static constexpr int BUFFER_POOL_SIZE = 524288;                               // size of buffer pool 2GB
 static constexpr int LOG_BUFFER_SIZE = (1024 * PAGE_SIZE);                    // size of a log buffer in byte
 static constexpr int BUCKET_SIZE = 50;                                        // size of extendible hash bucket
 

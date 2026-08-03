@@ -80,10 +80,20 @@ void TransactionManager::commit(Transaction* txn, LogManager* log_manager) {
     // ACK 一致（不会出现"ACK 已发但未持久化"）。
     lsn_t commit_lsn = INVALID_LSN;
     if (log_manager != nullptr) {
-        CommitLogRecord log_rec(txn->get_transaction_id());
-        log_rec.prev_lsn_ = txn->get_prev_lsn();
-        commit_lsn = log_manager->add_log_to_buffer(&log_rec);
-        txn->set_prev_lsn(commit_lsn);
+        // 只读事务捷径：write_set 为空说明本事务未做任何写操作（无数据 WAL 记录），
+        // 没有数据需要稳定化，因此跳过 COMMIT 日志与 fdatasync。
+        // 决赛 32 客户端混合负载中只读事务（OrderStatus/StockLevel 的 SELECT、
+        // Delivery 的 MIN/SUM 查询、隐式只读点查）占比高，若每个只读 COMMIT 都触发
+        // fdatasync，慢磁盘/虚拟化存储上单 op 延迟会被拉高几十毫秒，经全局执行锁
+        // 排队与热点写意向冲突放大后即表现为 60s 响应超时（RMDB-BENCHMARK-TIMEOUT）。
+        // 合规性：只读事务无数据变更，无 WAL 数据记录，跳过其稳定化不影响崩溃恢复
+        // 数据一致性（恢复时该事务无 undo 工作；后续写事务的刷盘会顺带覆盖其 BEGIN 记录）。
+        if (!txn->get_write_set()->empty()) {
+            CommitLogRecord log_rec(txn->get_transaction_id());
+            log_rec.prev_lsn_ = txn->get_prev_lsn();
+            commit_lsn = log_manager->add_log_to_buffer(&log_rec);
+            txn->set_prev_lsn(commit_lsn);
+        }
     }
     
     // MVCC: 分配提交时间戳并提交所有版本
@@ -107,7 +117,8 @@ void TransactionManager::commit(Transaction* txn, LogManager* log_manager) {
     // WAL: 把本事务 commit record 稳定化（组提交）。此时不持有写意向，
     // 其他事务可并发推进到自己的 commit 并汇入本组；fdatasync 与组内等待
     // 期间仍通过 g_flush_yield_hook 释放全局执行锁。
-    if (log_manager != nullptr) {
+    // 只读事务 commit_lsn == INVALID_LSN，跳过 fdatasync（见上方只读捷径注释）。
+    if (log_manager != nullptr && commit_lsn != INVALID_LSN) {
         log_manager->flush_and_sync(commit_lsn);
     }
     

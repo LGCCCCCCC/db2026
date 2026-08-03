@@ -24,6 +24,7 @@ See the Mulan PSL v2 for more details. */
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <utility>
 
 #include "net/wire_connection.h"
@@ -757,6 +758,25 @@ int main(int argc, char **argv) {
         sm_manager->flush_all_pages();
         log_manager->flush_and_sync();
         
+        // 诊断：RMDB_MVCC_STATS=1 时每 5s 打印一次 MVCC 结构规模（脏行/删除集合、
+        // 版本链总数、最长链、水位），用于观察长时负载下补充扫描遍历规模是否无界增长。
+        {
+            static const char *e = getenv("RMDB_MVCC_STATS");
+            if (e != nullptr && e[0] == '1') {
+                std::thread mvcc_monitor([]() {
+                    while (true) {
+                        std::this_thread::sleep_for(std::chrono::seconds(5));
+                        try {
+                            std::cerr << "[MVCC-PERIODIC] "
+                                      << txn_manager->get_mvcc_manager()->debug_stats()
+                                      << std::endl;
+                        } catch (...) { /* 诊断线程不得影响主流程 */ }
+                    }
+                });
+                mvcc_monitor.detach();
+            }
+        }
+
         // 开启服务端，开始接受客户端连接
         start_server();
     } catch (RMDBError &e) {
