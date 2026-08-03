@@ -180,6 +180,13 @@ file_path [^ \t\r\n;,'"()]+
     yylval->sv_int = atoi(yytext);
     return VALUE_INT;
 }
+    /* 预处理参数占位 $n（n>=1）：PREPARE_SET 模板专用。
+       必须放在 value_string / identifier 之前不冲突——$ 无其它规则匹配，
+       且字符串字面量内部的 $n 已由 value_string 整体吞掉，不影响。 */
+\$[0-9]+ {
+    yylval->sv_int = atoi(yytext + 1);
+    return PARAM;
+}
 {value_float} {
     /* 必须用 strtof 直接解析为 IEEE-754 binary32（一次 round-to-nearest, ties-to-even）。
        atof 返回 double，再赋给 float 会发生 decimal->double->float 的二次舍入，

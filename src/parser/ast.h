@@ -13,6 +13,7 @@ See the Mulan PSL v2 for more details. */
 #include <string>
 #include <memory>
 #include <map>
+#include <stdexcept>
 
 enum JoinType {
     INNER_JOIN, LEFT_JOIN, RIGHT_JOIN, FULL_JOIN
@@ -168,6 +169,14 @@ struct BoolLit : public Value {
     bool val;
 
     BoolLit(bool val_) : val(val_) {}
+};
+
+// 参数占位节点（$n）。仅出现在 PREPARE_SET 编译出的模板 AST 中，
+// EXEC_BATCH 时由 CloneAstNode 用实参字面量替换（替换后绝不进入 analyze/executor）。
+struct ParameterRef : public Value {
+    int ordinal;  // 1-based 参数序号
+
+    explicit ParameterRef(int o) : ordinal(o) {}
 };
 
 struct Col : public Expr {
@@ -454,6 +463,173 @@ struct SemValue {
 
 extern std::shared_ptr<ast::TreeNode> parse_tree;
 
+// 深拷贝 AST；param_bind 非空时把 ParameterRef 替换为对应序号的参数字面量。
+// 用途：PREPARE_SET 把 SQL 模板（含 $n）编译为模板 AST 并缓存；
+// EXEC_BATCH 每次用本次参数值实例化（跳过 flex/bison 解析，消除 parser_mutex convoy），
+// 再交给 analyze -> plan -> portal 执行。analyze 每次运行，天然感知 schema 变化。
+inline std::shared_ptr<TreeNode> CloneAstNode(const std::shared_ptr<TreeNode> &node,
+                                              const std::vector<std::shared_ptr<Value>> *param_bind = nullptr) {
+    if (node == nullptr) return nullptr;
+    if (param_bind != nullptr) {
+        if (auto pr = std::dynamic_pointer_cast<ParameterRef>(node)) {
+            int idx = pr->ordinal - 1;
+            if (idx < 0 || static_cast<size_t>(idx) >= param_bind->size()) {
+                throw std::runtime_error("prepared parameter marker out of range");
+            }
+            return (*param_bind)[static_cast<size_t>(idx)];  // 替换为本次参数字面量
+        }
+    }
+    if (auto lit = std::dynamic_pointer_cast<IntLit>(node)) {
+        return std::make_shared<IntLit>(lit->val);
+    }
+    if (auto lit = std::dynamic_pointer_cast<FloatLit>(node)) {
+        return std::make_shared<FloatLit>(lit->val);
+    }
+    if (auto lit = std::dynamic_pointer_cast<StringLit>(node)) {
+        return std::make_shared<StringLit>(lit->val);
+    }
+    if (auto lit = std::dynamic_pointer_cast<BoolLit>(node)) {
+        return std::make_shared<BoolLit>(lit->val);
+    }
+    if (auto c = std::dynamic_pointer_cast<Col>(node)) {
+        return std::make_shared<Col>(c->tab_name, c->col_name);
+    }
+    if (auto sc = std::dynamic_pointer_cast<SetClause>(node)) {
+        auto copy = std::make_shared<SetClause>(
+            sc->col_name,
+            std::static_pointer_cast<Value>(CloneAstNode(sc->val, param_bind)));
+        copy->ref_col = sc->ref_col == nullptr
+                            ? nullptr
+                            : std::static_pointer_cast<Col>(CloneAstNode(sc->ref_col, param_bind));
+        copy->arith_op = sc->arith_op;
+        copy->arith_val = sc->arith_val == nullptr
+                              ? nullptr
+                              : std::static_pointer_cast<Value>(CloneAstNode(sc->arith_val, param_bind));
+        copy->arith_terms.clear();
+        for (const auto &t : sc->arith_terms) {
+            copy->arith_terms.emplace_back(t.op,
+                std::static_pointer_cast<Value>(CloneAstNode(t.val, param_bind)));
+        }
+        return copy;
+    }
+    if (auto be = std::dynamic_pointer_cast<BinaryExpr>(node)) {
+        auto lhs = std::static_pointer_cast<Col>(CloneAstNode(be->lhs, param_bind));
+        auto rhs = std::static_pointer_cast<Expr>(CloneAstNode(be->rhs, param_bind));
+        return std::make_shared<BinaryExpr>(lhs, be->op, rhs);
+    }
+    if (auto bd = std::dynamic_pointer_cast<BoundExpr>(node)) {
+        auto col = std::static_pointer_cast<Col>(CloneAstNode(bd->col, param_bind));
+        return std::make_shared<BoundExpr>(col, bd->type, bd->alias, bd->is_distinct);
+    }
+    if (auto h = std::dynamic_pointer_cast<HavingExpr>(node)) {
+        auto lhs = std::static_pointer_cast<BoundExpr>(CloneAstNode(h->lhs, param_bind));
+        auto rhs = std::static_pointer_cast<Expr>(CloneAstNode(h->rhs, param_bind));
+        return std::make_shared<HavingExpr>(lhs, h->op, rhs);
+    }
+    if (auto ob = std::dynamic_pointer_cast<OrderBy>(node)) {
+        auto cols = std::static_pointer_cast<Col>(CloneAstNode(ob->cols, param_bind));
+        return std::make_shared<OrderBy>(cols, ob->orderby_dir);
+    }
+    if (auto ins = std::dynamic_pointer_cast<InsertStmt>(node)) {
+        std::vector<std::shared_ptr<Value>> vals;
+        vals.reserve(ins->vals.size());
+        for (const auto &v : ins->vals) {
+            vals.push_back(std::static_pointer_cast<Value>(CloneAstNode(v, param_bind)));
+        }
+        return std::make_shared<InsertStmt>(ins->tab_name, std::move(vals));
+    }
+    if (auto del = std::dynamic_pointer_cast<DeleteStmt>(node)) {
+        std::vector<std::shared_ptr<BinaryExpr>> conds;
+        conds.reserve(del->conds.size());
+        for (const auto &c : del->conds) {
+            conds.push_back(std::static_pointer_cast<BinaryExpr>(CloneAstNode(c, param_bind)));
+        }
+        return std::make_shared<DeleteStmt>(del->tab_name, std::move(conds));
+    }
+    if (auto upd = std::dynamic_pointer_cast<UpdateStmt>(node)) {
+        std::vector<std::shared_ptr<SetClause>> sets;
+        sets.reserve(upd->set_clauses.size());
+        for (const auto &s : upd->set_clauses) {
+            sets.push_back(std::static_pointer_cast<SetClause>(CloneAstNode(s, param_bind)));
+        }
+        std::vector<std::shared_ptr<BinaryExpr>> conds;
+        conds.reserve(upd->conds.size());
+        for (const auto &c : upd->conds) {
+            conds.push_back(std::static_pointer_cast<BinaryExpr>(CloneAstNode(c, param_bind)));
+        }
+        return std::make_shared<UpdateStmt>(upd->tab_name, std::move(sets), std::move(conds));
+    }
+    if (auto join = std::dynamic_pointer_cast<JoinExpr>(node)) {
+        std::vector<std::shared_ptr<BinaryExpr>> conds;
+        conds.reserve(join->conds.size());
+        for (const auto &c : join->conds) {
+            conds.push_back(std::static_pointer_cast<BinaryExpr>(CloneAstNode(c, param_bind)));
+        }
+        auto copy = std::make_shared<JoinExpr>(join->left, join->right, std::move(conds), join->type);
+        copy->left_alias = join->left_alias;
+        copy->right_alias = join->right_alias;
+        return copy;
+    }
+    if (auto sel = std::dynamic_pointer_cast<SelectStmt>(node)) {
+        std::vector<std::shared_ptr<BoundExpr>> sl;
+        sl.reserve(sel->select_list.size());
+        for (const auto &b : sel->select_list) {
+            sl.push_back(std::static_pointer_cast<BoundExpr>(CloneAstNode(b, param_bind)));
+        }
+        std::vector<std::shared_ptr<BinaryExpr>> conds;
+        conds.reserve(sel->conds.size());
+        for (const auto &c : sel->conds) {
+            conds.push_back(std::static_pointer_cast<BinaryExpr>(CloneAstNode(c, param_bind)));
+        }
+        std::vector<std::shared_ptr<Col>> gbs;
+        gbs.reserve(sel->group_bys.size());
+        for (const auto &g : sel->group_bys) {
+            gbs.push_back(std::static_pointer_cast<Col>(CloneAstNode(g, param_bind)));
+        }
+        std::vector<std::shared_ptr<HavingExpr>> hvs;
+        hvs.reserve(sel->havings.size());
+        for (const auto &h : sel->havings) {
+            hvs.push_back(std::static_pointer_cast<HavingExpr>(CloneAstNode(h, param_bind)));
+        }
+        std::vector<std::shared_ptr<OrderBy>> orders;
+        orders.reserve(sel->orders.size());
+        for (const auto &o : sel->orders) {
+            orders.push_back(std::static_pointer_cast<OrderBy>(CloneAstNode(o, param_bind)));
+        }
+        auto copy = std::make_shared<SelectStmt>(std::move(sl), sel->tabs, std::move(conds),
+                                                 std::move(gbs), std::move(hvs), std::move(orders),
+                                                 sel->limit);
+        for (const auto &j : sel->jointree) {
+            copy->jointree.push_back(std::static_pointer_cast<JoinExpr>(CloneAstNode(j, param_bind)));
+        }
+        copy->tab_aliases = sel->tab_aliases;
+        return copy;
+    }
+    if (auto u = std::dynamic_pointer_cast<UnionStmt>(node)) {
+        std::vector<std::shared_ptr<SelectStmt>> stmts;
+        stmts.reserve(u->select_stmts.size());
+        for (const auto &s : u->select_stmts) {
+            stmts.push_back(std::static_pointer_cast<SelectStmt>(CloneAstNode(s, param_bind)));
+        }
+        std::vector<std::shared_ptr<OrderBy>> orders;
+        orders.reserve(u->orders.size());
+        for (const auto &o : u->orders) {
+            orders.push_back(std::static_pointer_cast<OrderBy>(CloneAstNode(o, param_bind)));
+        }
+        return std::make_shared<UnionStmt>(std::move(stmts), std::move(orders));
+    }
+    if (auto e = std::dynamic_pointer_cast<ExplainStmt>(node)) {
+        auto s = std::static_pointer_cast<SelectStmt>(CloneAstNode(e->sel_stmt, param_bind));
+        return std::make_shared<ExplainStmt>(e->analyze, s);
+    }
+    // 事务控制语句（TPC-C 的 BEGIN/COMMIT/ABORT 也是 prepared op，无子节点）。
+    if (std::dynamic_pointer_cast<TxnBegin>(node)) return std::make_shared<TxnBegin>();
+    if (std::dynamic_pointer_cast<TxnCommit>(node)) return std::make_shared<TxnCommit>();
+    if (std::dynamic_pointer_cast<TxnAbort>(node)) return std::make_shared<TxnAbort>();
+    if (std::dynamic_pointer_cast<TxnRollback>(node)) return std::make_shared<TxnRollback>();
+    throw std::runtime_error("CloneAstNode: unsupported AST node");
 }
+
+}  // namespace ast
 
 #define YYSTYPE ast::SemValue

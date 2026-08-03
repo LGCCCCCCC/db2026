@@ -70,18 +70,31 @@ std::string bind_params(const std::string &tmpl,
     return out;
 }
 
-// 把一个 typed cell 解码为可拼回 SQL 的字面量字符串。
-// 从 ReadCursor 读取：INT32 -> "123"; FLOAT32 -> 十进制文本; CHAR -> '...'。
-static std::string decode_param_literal(ReadCursor &cur, SqlType type) {
+// 单个已解码参数：literal 用于拼回 SQL 文本（诊断/意向 key），value 是等价的 AST
+// 字面量节点（模板路径实参替换用）。present==0（NULL）时 literal="NULL"、
+// value=nullptr —— RMDB 不支持 NULL 参数，模板路径据此回退到文本绑定。
+struct DecodedParam {
+    std::string literal;
+    std::shared_ptr<ast::Value> value;
+};
+
+// 从一个 typed cell 解码参数（与旧 decode_param_literal 等价，另产出 AST 字面量节点）。
+// 注意：FLOAT32 的有限性检查（NaN/±Inf 直接失败）与格式化往返逻辑原样保留。
+static DecodedParam decode_param_cell(ReadCursor &cur, SqlType type) {
+    DecodedParam dp;
     // 每个 cell：u8 present; present==1 时后接值
     uint8_t present = cur.u8();
     if (present == 0) {
-        return "NULL";
+        dp.literal = "NULL";
+        return dp;
     }
     if (type == SqlType::INT32) {
         int32_t v = cur.i32();
-        return std::to_string(v);
-    } else if (type == SqlType::FLOAT32) {
+        dp.literal = std::to_string(v);
+        dp.value = std::make_shared<ast::IntLit>(v);
+        return dp;
+    }
+    if (type == SqlType::FLOAT32) {
         uint32_t bits = cur.u32();
         float f;
         std::memcpy(&f, &bits, sizeof(float));
@@ -109,20 +122,24 @@ static std::string decode_param_literal(ReadCursor &cur, SqlType type) {
         }
         // 确保含小数点（词法规则要求 digit+ '.' ...）
         if (lit.find('.') == std::string::npos) lit += ".0";
-        return neg ? ("-" + lit) : lit;
-    } else {  // CHAR
-        uint32_t n = cur.u32();
-        const char *p = cur.bytes(n);
-        std::string s(p, n);
-        // 单引号转义
-        std::string lit = "'";
-        for (char ch : s) {
-            if (ch == '\'') lit += "''";
-            else lit.push_back(ch);
-        }
-        lit.push_back('\'');
-        return lit;
+        dp.literal = neg ? ("-" + lit) : lit;
+        dp.value = std::make_shared<ast::FloatLit>(f);
+        return dp;
     }
+    // CHAR
+    uint32_t n = cur.u32();
+    const char *p = cur.bytes(n);
+    std::string s(p, n);
+    // 单引号转义（仅文本路径需要；AST 路径直接用原始字符串）
+    std::string lit = "'";
+    for (char ch : s) {
+        if (ch == '\'') lit += "''";
+        else lit.push_back(ch);
+    }
+    lit.push_back('\'');
+    dp.literal = std::move(lit);
+    dp.value = std::make_shared<ast::StringLit>(std::move(s));
+    return dp;
 }
 
 // ---------------------------------------------------------------------------
@@ -195,7 +212,8 @@ static void prepare_txn(WireSession &sess, Context *context, const WireDeps &dep
 static ExecOutcome execute_core(const std::string &sql, WireSession &sess,
                                 const WireDeps &deps, StreamResponse *stream,
                                 BatchResultCollector *batch, bool send_command_ok,
-                                std::string *diagnostic) {
+                                std::string *diagnostic,
+                                const std::shared_ptr<ast::TreeNode> *prebuilt_tree = nullptr) {
     // 并发执行（方向A）：不再持全局执行锁。线程安全审计已确认全部共享组件
     // （解析器 parser_mutex、MVCC version_latch_/latch_、SSI latch_、缓冲池 latch_、
     // 记录文件 latch_、B+ 树 root_latch_、日志 latch_+fsync_mutex_、txn_map latch_）
@@ -239,15 +257,23 @@ static ExecOutcome execute_core(const std::string &sql, WireSession &sess,
     bool is_query = false;
     ExecOutcome outcome = ExecOutcome::OK;
 
-    pthread_mutex_lock(deps.parser_mutex);
-    reset_lexer_state();   // 复位词法状态，避免上条语句残留影响切词
-    YY_BUFFER_STATE buf = yy_scan_string(sql.c_str());
-    bool parsed = (yyparse() == 0 && ast::parse_tree != nullptr);
-    std::shared_ptr<ast::TreeNode> tree = parsed ? ast::parse_tree : nullptr;
-    yy_delete_buffer(buf);
-    pthread_mutex_unlock(deps.parser_mutex);
+    std::shared_ptr<ast::TreeNode> tree;
+    if (prebuilt_tree != nullptr) {
+        // 模板路径（差异1对齐）：PREPARE_SET 已缓存模板 AST，这里直接用 clone+替换
+        // 后的实例化 AST，跳过 yy_scan_string/yyparse 与 parser_mutex 排队——
+        // 32 连接并发 EXEC_BATCH 不再在全局解析器上 convoy。
+        tree = *prebuilt_tree;
+    } else {
+        pthread_mutex_lock(deps.parser_mutex);
+        reset_lexer_state();   // 复位词法状态，避免上条语句残留影响切词
+        YY_BUFFER_STATE buf = yy_scan_string(sql.c_str());
+        bool parsed = (yyparse() == 0 && ast::parse_tree != nullptr);
+        tree = parsed ? ast::parse_tree : nullptr;
+        yy_delete_buffer(buf);
+        pthread_mutex_unlock(deps.parser_mutex);
+    }
 
-    if (!parsed) {
+    if (tree == nullptr) {
         // 语法错误：回滚活动事务并返回 ERROR
         if (context.txn_ != nullptr &&
             context.txn_->get_state() != TransactionState::COMMITTED &&
@@ -467,23 +493,28 @@ static bool send_batch_txn_abort(int fd, const std::string &msg, WireSession &se
 // operation_index + row_count + rows）。返回执行结果分类。
 // 附带单操作计时看门狗：任何 op 超过 SLOW_OP_MS 毫秒都打印诊断（连接id/事务id/
 // op下标/语句id/耗时/语句），用于定位"哪个 op 逼近 60s 响应超时"。
-static ExecOutcome execute_batch_op(const std::string &sql, bool is_query,
-                                    const PreparedStatement *ps, WireSession &sess,
-                                    const WireDeps &deps, uint16_t op_index,
+static ExecOutcome execute_batch_op(const std::string &sql,
+                                    const std::shared_ptr<ast::TreeNode> &tree,
+                                    bool is_query, const PreparedStatement *ps,
+                                    WireSession &sess, const WireDeps &deps,
+                                    uint16_t op_index,
                                     std::string &one_result, std::string &diagnostic) {
     auto t0 = std::chrono::steady_clock::now();
     ExecOutcome oc;
+    // tree 非空（模板路径）时零解析执行；为空回退 sql 文本解析（旧行为）。
     if (is_query) {
         BatchResultCollector collector;
         collector.begin_query(op_index);
         oc = execute_core(sql, sess, deps, nullptr, &collector,
-                          /*send_command_ok=*/false, &diagnostic);
+                          /*send_command_ok=*/false, &diagnostic,
+                          tree ? &tree : nullptr);
         if (oc == ExecOutcome::OK) {
             one_result = collector.finish();
         }
     } else {
         oc = execute_core(sql, sess, deps, nullptr, nullptr,
-                          /*send_command_ok=*/false, &diagnostic);
+                          /*send_command_ok=*/false, &diagnostic,
+                          tree ? &tree : nullptr);
     }
     auto us = std::chrono::duration_cast<std::chrono::microseconds>(
                   std::chrono::steady_clock::now() - t0).count();
@@ -732,6 +763,22 @@ static std::string validate_param_markers(const std::string &tmpl, size_t param_
     return std::string();
 }
 
+// 解析 PREPARE_SET 的模板 SQL（含 $n marker）为模板 AST（差异1对齐）。
+// 与 execute_core 的文本解析共用 parser_mutex + yy_scan_string/yyparse，
+// 但只在 PREPARE_SET 阶段跑一次；EXEC_BATCH 热路径不再触碰解析器。
+// 返回 nullptr 表示语法错误（调用方保留 template_ast=nullptr 并回退文本绑定）。
+static std::shared_ptr<ast::TreeNode> compile_template_ast(const std::string &sql,
+                                                           const WireDeps &deps) {
+    pthread_mutex_lock(deps.parser_mutex);
+    reset_lexer_state();
+    YY_BUFFER_STATE buf = yy_scan_string(sql.c_str());
+    bool parsed = (yyparse() == 0 && ast::parse_tree != nullptr);
+    std::shared_ptr<ast::TreeNode> tree = parsed ? ast::parse_tree : nullptr;
+    yy_delete_buffer(buf);
+    pthread_mutex_unlock(deps.parser_mutex);
+    return tree;
+}
+
 // ---------------------------------------------------------------------------
 // PREPARE_SET 处理
 // ---------------------------------------------------------------------------
@@ -784,6 +831,17 @@ static bool handle_prepare_set(int fd, const std::string &payload, WireSession &
 
             // 提取写意向元数据（表名 + WHERE 等值 $n 序号）
             analyze_write_intent(ps);
+
+            // 编译模板 AST（差异1对齐）：把 sql_template（含 $n）解析为 AST 并缓存，
+            // EXEC_BATCH 时 CloneAstNode + 实参替换即可零解析执行（消除 parser_mutex
+            // convoy）。语法失败不拒绝 PREPARE_SET：保留 template_ast=nullptr，
+            // EXEC_BATCH 自动回退到 bind_params + 文本解析（与旧行为完全一致）。
+            ps.template_ast = compile_template_ast(ps.sql_template, deps);
+            if (ps.template_ast == nullptr) {
+                std::cerr << "[PREPARE] WARN: template parse failed, will fall back to "
+                          << "text binding stmt_id=" << ps.statement_id
+                          << " tmpl=<" << ps.sql_template << ">" << std::endl;
+            }
 
             // 对 query 类型解析 schema
             if (ps.result_kind == ResultKind::QUERY) {
@@ -861,7 +919,8 @@ static bool handle_exec_batch(int fd, const std::string &payload, uint8_t flags,
     // 解析 operation 列表：每个 operation = statement_id + typed params
     struct Op {
         uint16_t statement_id;
-        std::string bound_sql;   // 已绑定参数的 SQL
+        std::string bound_sql;   // 已绑定参数的 SQL（诊断日志用）
+        std::shared_ptr<ast::TreeNode> tree;  // 模板路径的实例化 AST；nullptr 时回退 bound_sql 文本解析
         bool is_query;
         const PreparedStatement *ps;
         std::vector<std::string> literals;  // 绑定的参数字面量（用于算意向 key）
@@ -881,12 +940,27 @@ static bool handle_exec_batch(int fd, const std::string &payload, uint8_t flags,
                 return send_batch_error(fd, "EXEC_BATCH: unknown statement_id", sess, deps);
             }
             std::vector<std::string> literals;
+            std::vector<std::shared_ptr<ast::Value>> values;
+            bool has_null = false;
             for (SqlType t : ps->param_types) {
-                literals.push_back(decode_param_literal(cur, t));
+                DecodedParam dp = decode_param_cell(cur, t);
+                if (dp.value == nullptr) has_null = true;
+                literals.push_back(std::move(dp.literal));
+                values.push_back(std::move(dp.value));
             }
             Op op;
             op.statement_id = sid;
             op.bound_sql = bind_params(ps->sql_template, ps->param_types, literals);
+            // 差异1对齐：PREPARE_SET 已缓存模板 AST，这里 clone + 实参替换得到具体
+            // 语句 AST，零解析执行。NULL 参数或 clone 失败（模板含 CloneAstNode
+            // 不支持的结构）时回退 bound_sql 文本解析（与旧行为一致）。
+            if (ps->template_ast != nullptr && !has_null) {
+                try {
+                    op.tree = ast::CloneAstNode(ps->template_ast, &values);
+                } catch (std::exception &) {
+                    op.tree = nullptr;
+                }
+            }
             op.is_query = (ps->result_kind == ResultKind::QUERY);
             op.ps = ps;
             op.literals = std::move(literals);
@@ -1072,8 +1146,8 @@ static bool handle_exec_batch(int fd, const std::string &payload, uint8_t flags,
         }
         std::string one_result;   // 若为 query，收集本 op 的结果集
         auto op_t0 = std::chrono::steady_clock::now();
-        ExecOutcome oc = execute_batch_op(op.bound_sql, op.is_query, op.ps, sess, deps,
-                                          i, one_result, diagnostic);
+        ExecOutcome oc = execute_batch_op(op.bound_sql, op.tree, op.is_query, op.ps,
+                                          sess, deps, i, one_result, diagnostic);
         auto op_us = std::chrono::duration_cast<std::chrono::microseconds>(
                          std::chrono::steady_clock::now() - op_t0).count();
         // 单 op 起止计时（评测建议 #3：op 下标 + stmt id + 起止时间）。
