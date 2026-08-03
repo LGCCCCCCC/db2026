@@ -489,4 +489,10 @@ private:
     std::condition_variable gc_cv_;     // 等待本轮刷盘完成
     bool active_flush_ = false;         // 当前是否已有线程在执行刷盘
     std::atomic<lsn_t> flushed_lsn_{INVALID_LSN};  // 已 fdatasync 稳定的最大 lsn
+
+    // 刷盘执行互斥：do_flush_and_sync_impl 的 write+sync 必须互斥（write_log 是
+    // lseek+write，非原子 append，并发写盘会交错损坏 WAL）。该锁只串行化磁盘
+    // 写，不阻塞 add_log_to_buffer（后者只碰 latch_ 保护的 log_buffer_），
+    // 因此慢磁盘不会把新事务的 BEGIN/COMMIT 卡死。
+    std::mutex fsync_mutex_;
 }; 
