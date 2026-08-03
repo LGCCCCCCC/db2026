@@ -940,6 +940,14 @@ static bool handle_exec_batch(int fd, const std::string &payload, uint8_t flags,
         const char *e = getenv("RMDB_BATCH_DEBUG");
         return e != nullptr && e[0] == '1';
     }();
+    // 单 op 慢阈值（微秒）：RMDB_SLOW_OP_MS 覆盖，默认 1000ms。
+    // 用于 [BATCH][SLOW-OP]：慢 op（含全局锁排队+执行+可能的 commit fsync）无条件打印，
+    // 热路径开销仅一次 now() 差值 + 一次比较。
+    static const int64_t g_slow_op_us = [] {
+        const char *e = getenv("RMDB_SLOW_OP_MS");
+        int64_t ms = (e != nullptr && *e != '\0') ? atoll(e) : 1000;
+        return ms <= 0 ? 1000 : ms * 1000;
+    }();
 
     if (g_batch_debug) {
         std::cerr << "[BATCH] decoded " << ops.size() << " operations" << std::endl;
@@ -1095,8 +1103,32 @@ static bool handle_exec_batch(int fd, const std::string &payload, uint8_t flags,
                       << std::endl;
         }
         std::string one_result;   // 若为 query，收集本 op 的结果集
+        auto op_t0 = std::chrono::steady_clock::now();
         ExecOutcome oc = execute_batch_op(op.bound_sql, op.is_query, op.ps, sess, deps,
                                           i, one_result, diagnostic);
+        auto op_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                         std::chrono::steady_clock::now() - op_t0).count();
+        // 单 op 起止计时（评测建议 #3：op 下标 + stmt id + 起止时间）。
+        // 慢 op 无条件打印（默认 >1s，RMDB_SLOW_OP_MS 覆盖）；DEBUG 模式全量打印。
+        if (g_batch_debug) {
+            std::cerr << "[BATCH][OP-END] conn=" << sess.conn_fd
+                      << " batch_seq=" << sess.batch_seq
+                      << " txn=" << sess.txn_id
+                      << " op#" << i
+                      << " stmt_id=" << op.statement_id
+                      << " is_query=" << op.is_query
+                      << " elapsed_us=" << op_us
+                      << std::endl;
+        } else if (op_us >= g_slow_op_us) {
+            std::cerr << "[BATCH][SLOW-OP] conn=" << sess.conn_fd
+                      << " batch_seq=" << sess.batch_seq
+                      << " txn=" << sess.txn_id
+                      << " op#" << i
+                      << " stmt_id=" << op.statement_id
+                      << " is_query=" << op.is_query
+                      << " elapsed_ms=" << (op_us / 1000)
+                      << std::endl;
+        }
         if (oc == ExecOutcome::OK) {
             executed++;
             if (op.is_query) {

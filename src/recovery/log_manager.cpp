@@ -186,6 +186,10 @@ void LogManager::do_flush_and_sync_impl() {
     }
     // 记录已稳定化的最大 lsn，供组内等待者判定自己的 commit record 是否已覆盖
     flushed_lsn_.store(target_persist);
+    // 先释放 fsync_mutex_ 再取 latch_：add_log_to_buffer / flush_log_to_disk 都是
+    // 持 latch_ → 等 fsync_mutex_，若此处持 fsync_mutex_ → 等 latch_，形成 ABBA
+    // 死锁（组提交 leader 与缓冲池淘汰线程互相等锁，整库冻结、响应读超时）。
+    iolock.unlock();
     // persist_lsn_ 必须在 write 实际完成之后才更新：eviction 用它判断某脏页的
     // WAL 屏障是否已满足（get_persist_lsn()）。若在快照阶段（write 前）就赋值，
     // 缓冲池可能误判 lsn 已落盘而跳过刷日志、直接把数据页写盘 —— SIGKILL 崩溃时
