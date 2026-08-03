@@ -424,35 +424,20 @@ void *client_handler(void *sock_fd) {
             }
         };
 
-        // 语句级 MVCC 快照刷新已移至下方 g_text_execute_mutex 串行化锁区域内执行
-        // （与 wire 路径 execute_core 对齐：取得全局串行化锁、语句真正开始执行时才
-        // 刷新快照，避免多条语句排队期间快照过时引发热点行误判 WW 冲突）。
-
         // ===== 全局语句级串行化（文本协议路径）=====
         // 对齐 wire 路径的 g_execute_mutex 与参考实现的 request_mutex：任意时刻只有一条
         // 语句在 analyze/optimize/执行/自动提交。原版 tpcc-tester 走本路径，若无串行化，
         // 32 连接同时 UPDATE 热点行（warehouse/district，scale=1 全打 w_id=1）会形成
         // in-flight WW 冲突 + 重试雪崩（实测连续数百次 abort、成功率 ~1%）。串行化后
-        // 单条语句独占执行，配合下方语句级快照刷新，写冲突只发生在"整个显式事务窗口"
-        // 内的真并发写，abort 率降到与 wire 路径一致（<1%）。
+        // 单条语句独占执行，写冲突只发生在"整个显式事务窗口"内的真并发写。
         // 锁序：g_text_execute_mutex → buffer_mutex，与 wire 路径 g_execute_mutex →
         // parser_mutex 一致，二者互不交叉，无死锁环。
         {
         std::lock_guard<std::mutex> text_guard(g_text_execute_mutex);
 
-        // 语句级 MVCC 快照刷新（仅 SI，在已取得串行化锁后执行，对齐 wire execute_core）：
-        // 显式事务跨多条语句，BEGIN 语句里分配的快照在后续语句排队/执行间隔中已过时
-        // （并发事务持续提交、时间戳推进）。过时快照下，热点行（warehouse/district）UPDATE
-        // 的 mark_delete 会把"快照之后提交"的版本误判为 WW 冲突 → abort 风暴。
-        // 在每条语句真正开始执行时把快照推进到当前时间戳：语句内读最新已提交，
-        // 写冲突仅针对 in-flight 未提交写者；RMW（w_ytd = w_ytd + $1）也在语句内
-        // 读到最新值，杜绝过时快照引起的 lost update。
-        if (context->txn_ != nullptr &&
-            context->txn_->get_state() != TransactionState::COMMITTED &&
-            context->txn_->get_state() != TransactionState::ABORTED &&
-            context->txn_->get_isolation_level() == IsolationLevel::SNAPSHOT_ISOLATION) {
-            txn_manager->get_mvcc_manager()->refresh_snapshot(context->txn_);
-        }
+        // 注意：此处【不得】在每条语句执行时刷新事务快照（见 wire execute_core 同款说明）。
+        // SI 要求快照在事务 BEGIN 时固定并贯穿整个事务，逐语句推进 start_ts 会把 SI 降级
+        // 成读已提交，破坏 repeatable snapshot 契约（云端功能测试 RMDB-FUNCTIONAL-SEMANTIC）。
 
         // 用于判断是否已经调用了yy_delete_buffer来删除buf
         bool finish_analyze = false;

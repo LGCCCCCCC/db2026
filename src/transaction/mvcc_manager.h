@@ -147,25 +147,6 @@ public:
         txn_start_ts_[txn_id] = start_ts;
     }
 
-    // 语句级快照刷新（SI 显式事务）：把事务快照推进到"当前时间戳 + 当前活跃集"。
-    //
-    // 为什么需要：BEGIN 批里分配的快照（begin() 仅读取 next_ts_ 当前值、不递增）在多语句
-    // 排队等待全局执行锁 g_execute_mutex 期间已过时——排队时并发事务持续提交、next_ts_ 推进。
-    // 过时快照下，热点行（warehouse/district）UPDATE 的 mark_delete 会把"快照之后提交"的
-    // 版本误判为 WW 冲突而 abort 风暴（原版 tpcc-tester 实测成功率 ~1%、TPS 3.5）。
-    // 在每条语句真正开始执行（已取得 g_execute_mutex、位于队首）时刷新：
-    //   - 语句内读到的是最新已提交数据（RMW 如 w_ytd = w_ytd + $1 基于最新值求值，不丢更新）；
-    //   - 写写冲突只针对 in-flight 未提交写者（真并发写），已提交版本不再触发冲突。
-    // 锁序：仅取 latch_（同 add_active_txn_with_ts），不取 version_latch_，与
-    // mark_delete/commit_versions 的 version_latch_ → latch_ 顺序不冲突。
-    void refresh_snapshot(Transaction *txn) {
-        if (txn == nullptr) return;
-        std::lock_guard<std::mutex> lock(latch_);
-        txn->set_start_ts(next_ts_.load());
-        txn->set_active_at_begin(active_txns_);
-        txn_start_ts_[txn->get_transaction_id()] = txn->get_start_ts();
-    }
-
     void remove_active_txn(txn_id_t txn_id) {
         std::lock_guard<std::mutex> lock(latch_);
         active_txns_.erase(txn_id);

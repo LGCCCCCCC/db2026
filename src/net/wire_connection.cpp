@@ -269,20 +269,13 @@ static ExecOutcome execute_core(const std::string &sql, WireSession &sess,
 
     prepare_txn(sess, &context, deps);
 
-    // 语句级 MVCC 快照刷新（仅 SI）：
-    // 显式事务跨多条语句，BEGIN 批里分配的快照在多语句排队等待 g_execute_mutex 期间已过时
-    // （并发事务持续提交、next_ts_ 推进）。过时快照下，热点行（warehouse/district）UPDATE 的
-    // mark_delete 会按 "create_ts >= start_ts" 把"快照之后提交"的版本误判为 WW 冲突 →
-    // abort 风暴（原版 tpcc-tester 实测成功率 ~1%、TPS 3.5）。在每条语句真正开始执行
-    // （已取得 g_execute_mutex、位于队首）时把快照推进到当前：语句内读最新已提交，
-    // 写冲突只针对 in-flight 未提交写者；RMW（w_ytd = w_ytd + $1）也在语句内读到最新值，
-    // 杜绝过时快照引起的 lost update。
-    if (context.txn_ != nullptr &&
-        context.txn_->get_state() != TransactionState::COMMITTED &&
-        context.txn_->get_state() != TransactionState::ABORTED &&
-        context.txn_->get_isolation_level() == IsolationLevel::SNAPSHOT_ISOLATION) {
-        deps.txn_manager->get_mvcc_manager()->refresh_snapshot(context.txn_);
-    }
+    // 注意：此处【不得】在每条语句执行时刷新事务快照。SI 要求快照在事务
+    // BEGIN 时固定并贯穿整个事务（repeatable snapshot）：同一事务内的多次读
+    // 必须看到一致的版本。逐语句推进 start_ts 会把 SI 降级成读已提交，导致
+    // 云端功能测试 "repeatable snapshot" 场景下事务可见行集与 MVCC 契约不符
+    // （RMDB-FUNCTIONAL-SEMANTIC）。写入冲突由标准 SI 的 mark_delete 判定
+    // （create_ts >= start_ts 或写者 ∈ active_at_begin），热点行冲突应靠重试
+    // 而非放宽快照解决。
 
     bool is_query = false;
     ExecOutcome outcome = ExecOutcome::OK;
