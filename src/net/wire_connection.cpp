@@ -412,20 +412,30 @@ static void abort_active_txn(WireSession &sess, const WireDeps &deps) {
     release_session_intents(sess);
 }
 
-// 发送顶层 ERROR（0x13）用于 batch 的【解码前失败】：operation_count 越界、
-// 未知 statement_id、参数解码失败（如 NaN FLOAT32）、尾随字节等。
-// 附件 A §6.2：请求在执行任何 operation 前即无法解码时，服务器【可返回顶层 ERROR】；
-// AUTO_ABORT 下仍必须先清理已有活动事务。test_wire_v3 对 NaN 明确期望 0x13。
+// 发送 BATCH_RESULT，status = ERROR（批级失败，不可重试）。
+// 用于 batch 的【解码前失败】：operation_count 越界、未知 statement_id、
+// 参数解码失败（如 NaN FLOAT32）、尾随字节等。
+// 对齐参考实现 SendUnexpectedBatchFailure：EXEC_BATCH 请求【必须】以 BATCH_RESULT
+// 收尾——解码失败也回 BATCH_RESULT(0x15) 而非顶层 ERROR(0x13)，否则云端 harness
+// 在等待 BATCH_RESULT 时会把顶层 ERROR 帧当作传输故障（整轮测量直接失败）。
+// AUTO_ABORT 下仍必须先清理已有活动事务。executed=0 / status=ERROR / failed_op=0。
 static bool send_batch_error(int fd, const std::string &msg, WireSession &sess,
                             const WireDeps &deps) {
     abort_active_txn(sess, deps);
 
     std::string diag = msg;
     if (diag.size() > 60000) diag.resize(60000);
+    std::string body;
+    put_u16(body, 0);                                                    // executed_operations
+    body.push_back(static_cast<char>(BatchStatus::ERROR));               // status = 2
+    put_u16(body, 0);                                                    // failed_operation
+    put_u32(body, static_cast<uint32_t>(diag.size()));                   // diagnostic_bytes
+    body.append(diag);
+    put_u16(body, 0);                                                    // result_count
     std::string frame;
-    encode_frame_header(frame, static_cast<uint8_t>(RespTag::ERROR),
-                        static_cast<uint32_t>(diag.size()), 0);
-    frame.append(diag);
+    encode_frame_header(frame, static_cast<uint8_t>(RespTag::BATCH_RESULT),
+                        static_cast<uint32_t>(body.size()), 0);
+    frame.append(body);
     return write_all(fd, frame);
 }
 
@@ -1214,10 +1224,21 @@ void handle_wire_connection(int fd, const WireDeps &deps) {
                 ok = false;
             }
         } catch (std::exception &e) {
+            if (header.tag == static_cast<uint8_t>(ReqTag::EXEC_BATCH)) {
+                // 对齐参考 SendUnexpectedBatchFailure：EXEC_BATCH 的漏网异常也回
+                // BATCH_RESULT(0x15)，并保持连接打开，harness 才能重试而不是把
+                // EOF/0x13 当传输故障（整轮测量直接失败）。
+                send_batch_error(fd, std::string("internal error: ") + e.what(), sess, deps);
+                continue;
+            }
             StreamResponse resp(fd);
             resp.send_error(std::string("internal error: ") + e.what());
             ok = false;
         } catch (...) {
+            if (header.tag == static_cast<uint8_t>(ReqTag::EXEC_BATCH)) {
+                send_batch_error(fd, "internal error", sess, deps);
+                continue;
+            }
             StreamResponse resp(fd);
             resp.send_error("internal error");
             ok = false;
