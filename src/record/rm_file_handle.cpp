@@ -10,6 +10,10 @@ See the Mulan PSL v2 for more details. */
 
 #include "rm_file_handle.h"
 
+#include <atomic>
+#include <cstdio>
+#include <unordered_set>
+
 /**
  * @description: 获取当前表中记录号为rid的记录
  * @param {Rid&} rid 记录号，指定记录的位置
@@ -97,7 +101,19 @@ Rid RmFileHandle::insert_record(char* buf, Context* context,
 
     int prev_page_no = RM_NO_PAGE;
     int page_no = file_hdr_.first_free_page_no;
-    while (page_no != RM_NO_PAGE) {
+    // 【防环 + 防长链】空闲页链遍历带上限与防环：
+    // 持续并发 + 老事务滞留（g_execute_mutex 串行排队）时，MVCC 水位（最老活跃事务的
+    // start_ts）停滞，is_rid_reusable 会对链上所有空闲 slot 持续返回 false。此时若无限
+    // 遍历，单次 insert 会退化为 O(空闲链长) 甚至（链成环时）死循环 —— 持锁线程 100% CPU
+    // 不释放 g_execute_mutex，全库冻结（云端 RMDB-BENCHMARK-TIMEOUT）。
+    // 只遍历前 kMaxFreePagesScan 页，仍无可复用 slot 就直接新建页（新页 slot 无版本链，
+    // 必可复用），把单次 insert 的代价锁死为 O(kMaxFreePagesScan)；被水位阻塞的页仍留在
+    // 链上，水位推进后其 slot 自然可复用，不会造成空间泄漏。
+    const int kMaxFreePagesScan = 64;
+    int visited = 0;
+    std::unordered_set<int> visited_pages;
+    while (page_no != RM_NO_PAGE && visited < kMaxFreePagesScan) {
+        ++visited;
         RmPageHandle page_handle = fetch_page_handle(page_no);
 
         int slot_no = Bitmap::first_bit(false, page_handle.bitmap, file_hdr_.num_records_per_page);
@@ -114,12 +130,75 @@ Rid RmFileHandle::insert_record(char* buf, Context* context,
             return finalize(page_handle, page_no, slot_no, prev_page_no);
         }
 
-        // 本页没有可复用的空闲 slot：保留在空闲链中（阻塞是暂时的），继续找下一页
         int next_free = page_handle.page_hdr->next_free_page_no;
+
+        // 自愈：本页已满（无任何空闲 slot）却仍在空闲链上 —— 链维护异常。
+        // 摘除满页，防止满页滞留链上造成空间误判与链结构损坏（环的温床）。
+        if (page_handle.page_hdr->num_records >= file_hdr_.num_records_per_page) {
+            if (prev_page_no == RM_NO_PAGE) {
+                file_hdr_.first_free_page_no = next_free;  // 满页是链头
+            } else {
+                RmPageHandle prev_handle = fetch_page_handle(prev_page_no);
+                prev_handle.page_hdr->next_free_page_no = next_free;
+                buffer_pool_manager_->unpin_page(PageId{fd_, prev_page_no}, true);
+            }
+            page_handle.page_hdr->next_free_page_no = RM_NO_PAGE;
+            buffer_pool_manager_->unpin_page(PageId{fd_, page_no}, true);
+            static std::atomic<int> sh_log_cnt{0};
+            if (sh_log_cnt.fetch_add(1) < 10) {
+                fprintf(stderr, "[INSERT-SELFHEAL] 满页 %d 仍在空闲链，已摘除\n", page_no);
+            }
+            if (next_free == page_no) break;  // 防御性：自环
+            page_no = next_free;              // 前驱的 next 已指向 next_free，prev 保持不变
+            continue;
+        }
+
+        // 本页没有可复用的空闲 slot：保留在空闲链中（阻塞是暂时的），继续找下一页
         buffer_pool_manager_->unpin_page(PageId{fd_, page_no}, false);
         if (next_free == page_no) break;  // 防御性：自环
+
+        // 防御性：检测空闲链成环（A→B→A）。成环时打印链结构并截断，避免死循环。
+        if (!visited_pages.insert(page_no).second) {
+            {
+                // 诊断：沿链收集页号序列，定位环的形状（便于溯源成环根因）
+                int probe = file_hdr_.first_free_page_no;
+                int depth2 = 0;
+                std::unordered_set<int> seen;
+                fprintf(stderr, "[INSERT] 空闲页链成环 page=%d prev=%d first_free=%d 链结构:",
+                        page_no, prev_page_no, file_hdr_.first_free_page_no);
+                while (probe != RM_NO_PAGE && depth2 < 128 && seen.insert(probe).second) {
+                    fprintf(stderr, " %d", probe);
+                    RmPageHandle ph = fetch_page_handle(probe);
+                    int nx = ph.page_hdr->next_free_page_no;
+                    buffer_pool_manager_->unpin_page(PageId{fd_, probe}, false);
+                    probe = nx;
+                    ++depth2;
+                }
+                fprintf(stderr, " (stop=%d)\n", probe);
+            }
+            if (prev_page_no == RM_NO_PAGE) {
+                file_hdr_.first_free_page_no = RM_NO_PAGE;  // 环从链头开始，整链作废
+            } else {
+                RmPageHandle prev_handle = fetch_page_handle(prev_page_no);
+                prev_handle.page_hdr->next_free_page_no = RM_NO_PAGE;  // 截断环
+                buffer_pool_manager_->unpin_page(PageId{fd_, prev_page_no}, true);
+            }
+            fprintf(stderr, "[INSERT] 空闲页链成环，已截断 (page=%d)\n", page_no);
+            break;
+        }
         prev_page_no = page_no;
         page_no = next_free;
+    }
+
+    // 遍历受限（链前 kMaxFreePagesScan 页全被 MVCC 水位阻塞）时打印一次诊断，
+    // 用于确认"水位停滞 → 槽位不可复用"这一根因在真实负载下是否成立。
+    if (visited >= kMaxFreePagesScan) {
+        static std::atomic<int> scan_log_cnt{0};
+        if (scan_log_cnt.fetch_add(1) < 20) {
+            fprintf(stderr,
+                    "[INSERT] 空闲链前 %d 页均无可复用 slot（MVCC 水位阻塞），新建页。first_free=%d\n",
+                    kMaxFreePagesScan, file_hdr_.first_free_page_no);
+        }
     }
 
     // 空闲链上没有任何可复用 slot → 新建页（会被挂到空闲链头部）
@@ -152,6 +231,39 @@ void RmFileHandle::insert_record(const Rid& rid, char* buf) {
     // 更新bitmap和记录数
     Bitmap::set(page_handle.bitmap, rid.slot_no);
     page_handle.page_hdr->num_records++;
+
+    // 【空闲链维护】本函数（指定位置插入）此前不维护空闲链：DELETE abort 回滚
+    // （transaction_manager 回滚 WType::DELETE_TUPLE 时 insert_record(rid, old)）会把
+    // 刚因 delete_record 挂回链头的页重新填满，却不清除其链上成员身份 → 满页滞留链上。
+    // 该满页随后被 delete_record（was_full=true）重复挂链 → 空闲链成环 →
+    // insert_record 链遍历死循环（100% CPU 持锁不释放 → 全库冻结 → RMDB-BENCHMARK-TIMEOUT）。
+    // 此处插入后若页已满，则把该页从空闲链上摘除（与 insert_record(buf,...) 的 finalize 一致）。
+    if (page_handle.page_hdr->num_records >= file_hdr_.num_records_per_page) {
+        if (file_hdr_.first_free_page_no == rid.page_no) {
+            // 该页是链头：直接把链头指向它的 next
+            file_hdr_.first_free_page_no = page_handle.page_hdr->next_free_page_no;
+            page_handle.page_hdr->next_free_page_no = RM_NO_PAGE;
+        } else {
+            // 该页在链中间：沿链找前驱，改接其 next（有界遍历 + 防自环）
+            int prev = file_hdr_.first_free_page_no;
+            int guard = 0;
+            const int kMaxUnlinkWalk = 8192;
+            while (prev != RM_NO_PAGE && guard < kMaxUnlinkWalk) {
+                RmPageHandle h = fetch_page_handle(prev);
+                int cur = h.page_hdr->next_free_page_no;
+                if (cur == rid.page_no) {
+                    h.page_hdr->next_free_page_no = page_handle.page_hdr->next_free_page_no;
+                    buffer_pool_manager_->unpin_page(PageId{fd_, prev}, true);
+                    page_handle.page_hdr->next_free_page_no = RM_NO_PAGE;
+                    break;
+                }
+                buffer_pool_manager_->unpin_page(PageId{fd_, prev}, false);
+                if (cur == prev) break;  // 防御：自环
+                prev = cur;
+                ++guard;
+            }
+        }
+    }
     
     // 标记为脏页并unpin
     buffer_pool_manager_->unpin_page(PageId{fd_, rid.page_no}, true);
@@ -305,11 +417,33 @@ RmPageHandle RmFileHandle::create_page_handle() {
 /**
  * @description: 当一个页面从没有空闲空间的状态变为有空闲空间状态时，更新文件头和页头中空闲页面相关的元数据
  */
-void RmFileHandle::release_page_handle(RmPageHandle&page_handle) {
+void RmFileHandle::release_page_handle(RmPageHandle& page_handle) {
     // Todo:
     // 当page从已满变成未满，考虑如何更新：
     // 1. page_handle.page_hdr->next_free_page_no
     // 2. file_hdr_.first_free_page_no
+    //
+    // 【防重挂链】挂链头前先确认该页不在空闲链上：insert_record 填满某页并摘除后，
+    // 若紧接着唯一键冲突/写写冲突回滚 delete_record（was_full=true）重新挂链，这是正常
+    // 路径；但若某条路径使同一页被挂链两次（两个前驱指向它），空闲链即成环，
+    // 后续 insert_record 的链遍历将无限循环（100% CPU 持锁不释放 → 全库冻结 →
+    // RMDB-BENCHMARK-TIMEOUT）。此处做有界深度的幂等检查，发现已在链上则跳过挂链。
+    int pno = page_handle.page->get_page_id().page_no;
+    int probe = file_hdr_.first_free_page_no;
+    int depth = 0;
+    const int kMaxReleaseProbe = 512;
+    while (probe != RM_NO_PAGE && depth < kMaxReleaseProbe) {
+        if (probe == pno) {
+            fprintf(stderr, "[RELEASE-DUP] page=%d 已在空闲链上，跳过重复挂链\n", pno);
+            return;
+        }
+        RmPageHandle h = fetch_page_handle(probe);
+        int nx = h.page_hdr->next_free_page_no;
+        buffer_pool_manager_->unpin_page(PageId{fd_, probe}, false);
+        if (nx == probe) break;  // 防御：自环
+        probe = nx;
+        ++depth;
+    }
     page_handle.page_hdr->next_free_page_no = file_hdr_.first_free_page_no;
     file_hdr_.first_free_page_no = page_handle.page->get_page_id().page_no;
 }

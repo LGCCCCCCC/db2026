@@ -307,16 +307,70 @@ std::shared_ptr<Plan> Planner::physical_optimization(std::shared_ptr<Query> quer
     }
     
     if (has_aggregation || !query->group_by_cols.empty()) {
-        plan = std::make_shared<AggregatePlan>(
-            T_Aggregate,
-            std::move(plan),
-            query->cols,
-            query->agg_types,
-            query->group_by_cols,
-            query->having_conds,
-            query->col_aliases,
-            query->agg_is_distinct
-        );
+        // ---- MIN/MAX 索引直算优化 ----
+        // Delivery 的 SELECT MIN(no_o_id) ... WHERE no_w_id=? AND no_d_id=? 默认走
+        // "全索引扫描 + 逐行可见性 + 聚合"，云端 50 仓下单条就耗尽 60s 响应预算。
+        // 当聚合列是索引列、且其前方所有索引列都有等值常量条件时，从索引最小键开始
+        // 正向扫，第一个可见且满足谓词的行即 MIN（O(logN)）。仅在 SNAPSHOT_ISOLATION
+        // 下启用：该级别无逐行 SSI 点读要求，与"全扫描 + 聚合"语义完全等价。
+        if (query->tables.size() == 1 && query->group_by_cols.empty() &&
+            query->having_conds.empty() && query->cols.size() == 1 &&
+            !query->agg_is_distinct.empty() && !query->agg_is_distinct[0] &&
+            (query->agg_types[0] == AGG_MIN || query->agg_types[0] == AGG_MAX) &&
+            context != nullptr && context->txn_ != nullptr &&
+            context->txn_->get_isolation_level() == IsolationLevel::SNAPSHOT_ISOLATION) {
+            if (auto scan_plan = std::dynamic_pointer_cast<ScanPlan>(plan)) {
+                if (scan_plan->tag == T_IndexScan && !scan_plan->index_col_names_.empty()) {
+                    TabMeta& tab = sm_manager_->db_.get_table(query->tables[0]);
+                    auto im_it = tab.get_index_meta(scan_plan->index_col_names_);
+                    if (im_it != tab.indexes.end()) {
+                        const IndexMeta& im = *im_it;
+                        const std::string& agg_col_name = query->cols[0].col_name;
+                        // 聚合列在索引中的位置
+                        int agg_pos = -1;
+                        for (int i = 0; i < im.col_num; ++i) {
+                            if (im.cols[i].name == agg_col_name) { agg_pos = i; break; }
+                        }
+                        // 聚合列不能是索引第一列（前方必须存在可界定的等值前缀，否则退化为全索引扫）
+                        if (agg_pos > 0) {
+                            // 检查聚合列前方所有索引列都有等值常量条件
+                            bool all_prefix_eq = true;
+                            for (int i = 0; i < agg_pos; ++i) {
+                                bool has_eq = false;
+                                for (const auto& cond : scan_plan->conds_) {
+                                    if (cond.is_rhs_val && cond.op == OP_EQ &&
+                                        cond.lhs_col.col_name == im.cols[i].name) {
+                                        has_eq = true;
+                                        break;
+                                    }
+                                }
+                                if (!has_eq) { all_prefix_eq = false; break; }
+                            }
+                            if (all_prefix_eq) {
+                                plan = std::make_shared<MinMaxIndexAggPlan>(
+                                    query->tables[0], scan_plan->conds_,
+                                    scan_plan->index_col_names_, query->cols[0],
+                                    query->agg_types[0], query->col_aliases);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        
+        // 若未被 MIN/MAX 直算接管，走默认聚合计划
+        if (std::dynamic_pointer_cast<MinMaxIndexAggPlan>(plan) == nullptr) {
+            plan = std::make_shared<AggregatePlan>(
+                T_Aggregate,
+                std::move(plan),
+                query->cols,
+                query->agg_types,
+                query->group_by_cols,
+                query->having_conds,
+                query->col_aliases,
+                query->agg_is_distinct
+            );
+        }
     }
     
     // 其他物理优化
@@ -588,28 +642,33 @@ std::shared_ptr<Plan> Planner::generate_select_plan(std::shared_ptr<Query> query
     
     // 检查计划树顶层是否已经包含聚合节点（直接或被 Sort/Limit 包裹）
     // 如果有聚合节点，AggregateExecutor 已经处理了投影，不需要再包裹 ProjectionPlan
+    // （MinMaxIndexAggPlan 同样自带输出列，且其 NULL 标记依赖"自身为根"，不能被 Projection 覆盖）
+    auto is_agg_plan = [](const std::shared_ptr<Plan>& p) {
+        return std::dynamic_pointer_cast<AggregatePlan>(p) != nullptr ||
+               std::dynamic_pointer_cast<MinMaxIndexAggPlan>(p) != nullptr;
+    };
     bool has_aggregate_at_top = false;
-    if (std::dynamic_pointer_cast<AggregatePlan>(plannerRoot)) {
+    if (is_agg_plan(plannerRoot)) {
         has_aggregate_at_top = true;
     } else if (auto sort_plan = std::dynamic_pointer_cast<SortPlan>(plannerRoot)) {
-        if (std::dynamic_pointer_cast<AggregatePlan>(sort_plan->subplan_)) {
+        if (is_agg_plan(sort_plan->subplan_)) {
             has_aggregate_at_top = true;
         }
     } else if (auto msort_plan = std::dynamic_pointer_cast<MultiSortPlan>(plannerRoot)) {
-        if (std::dynamic_pointer_cast<AggregatePlan>(msort_plan->subplan_)) {
+        if (is_agg_plan(msort_plan->subplan_)) {
             has_aggregate_at_top = true;
         }
     } else if (auto limit_plan = std::dynamic_pointer_cast<LimitPlan>(plannerRoot)) {
         // Limit 下面可能是 Aggregate 或 Sort(Aggregate)
         auto sub = limit_plan->subplan_;
-        if (std::dynamic_pointer_cast<AggregatePlan>(sub)) {
+        if (is_agg_plan(sub)) {
             has_aggregate_at_top = true;
         } else if (auto msub = std::dynamic_pointer_cast<MultiSortPlan>(sub)) {
-            if (std::dynamic_pointer_cast<AggregatePlan>(msub->subplan_)) {
+            if (is_agg_plan(msub->subplan_)) {
                 has_aggregate_at_top = true;
             }
         } else if (auto ssub = std::dynamic_pointer_cast<SortPlan>(sub)) {
-            if (std::dynamic_pointer_cast<AggregatePlan>(ssub->subplan_)) {
+            if (is_agg_plan(ssub->subplan_)) {
                 has_aggregate_at_top = true;
             }
         }

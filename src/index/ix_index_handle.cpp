@@ -458,12 +458,23 @@ bool IxIndexHandle::delete_entry(const char *key, Transaction *transaction) {
         return false;
     }
     
-    // 删除后可能需要合并或重分配
-    bool is_delete = coalesce_or_redistribute(leaf_node, transaction, &is_root_locked);
+    // 删除后处理：仅在叶子为根节点时做收缩调整（空索引复位 / 根降层）。
+    // 非根节点一律跳过合并/重分配。原因：TPC-C Delivery 持续删除各 (w,d)
+    // 分区最左端订单，使最左叶子页持续下溢；coalesce_or_redistribute 会
+    // 递归向上合并父节点、全程持有 root_latch_，阻塞所有索引扫描
+    // （MIN 查询每次 scan.next() 也争抢 root_latch_），导致单批次响应
+    // 超过评测 60s 时限（RMDB-BENCHMARK-TIMEOUT）。
+    // 允许叶子页下溢只损失空间利用率，不违反 B+ 树搜索树性质，后续可
+    // 在空间紧张时统一收缩，或在后台线程惰性回收。
+    bool is_delete = false;
+    if (leaf_node->is_root_page()) {
+        is_delete = adjust_root(leaf_node);
+    }
     
     buffer_pool_manager_->unpin_page(leaf_node->get_page_id(), true);
     delete leaf_node;
     if (is_root_locked) root_latch_.unlock();
+    (void)is_delete;
     return true;
 }
 

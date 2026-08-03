@@ -236,6 +236,38 @@ class LimitPlan : public Plan
         int limit_;
 };
 
+// MIN/MAX 索引直算计划：单表、单聚合 MIN/MAX 且聚合列在索引中、其前方索引列都有等值
+// 条件时，直接从索引最小/最大键开始扫描（O(logN) 定位 + 首个可见行即答案），
+// 替代"全索引扫描 + 逐行可见性判断 + 聚合"的默认路径（Delivery 的 MIN(no_o_id) 在
+// 云端 50 仓下全扫数千万索引项会超过 60s 响应预算）。
+// 仅在 SNAPSHOT_ISOLATION 下由 planner 生成（该级别无需逐行 SSI 点读，语义与全扫描等价）。
+class MinMaxIndexAggPlan : public Plan
+{
+    public:
+        MinMaxIndexAggPlan(std::string tab_name,
+                           std::vector<Condition> conds,
+                           std::vector<std::string> index_col_names,
+                           TabCol agg_col,
+                           AggType agg_type,
+                           std::vector<std::string> col_aliases = {})
+        {
+            Plan::tag = T_Aggregate;  // 复用聚合 tag（EXPLAIN/portal 均按具体类型分发）
+            tab_name_ = std::move(tab_name);
+            conds_ = std::move(conds);
+            index_col_names_ = std::move(index_col_names);
+            agg_col_ = agg_col;
+            agg_type_ = agg_type;
+            col_aliases_ = std::move(col_aliases);
+        }
+        ~MinMaxIndexAggPlan(){}
+        std::string tab_name_;
+        std::vector<Condition> conds_;
+        std::vector<std::string> index_col_names_;
+        TabCol agg_col_;                     // 聚合列（query->cols[0]）
+        AggType agg_type_;                   // AGG_MIN / AGG_MAX
+        std::vector<std::string> col_aliases_;  // 输出列别名
+};
+
 // dml语句，包括insert; delete; update; select语句　
 class DMLPlan : public Plan
 {

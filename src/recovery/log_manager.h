@@ -27,6 +27,16 @@ See the Mulan PSL v2 for more details. */
 using FlushYieldHook = std::function<void(bool acquire)>;
 extern thread_local FlushYieldHook g_flush_yield_hook;
 
+// 提交时释放写意向的钩子（线程局部，由连接层 execute_core 注册）。
+// TransactionManager::commit 在分配 commit_ts、提交 MVCC 版本、移出活跃集之后、
+// 组提交 fdatasync 之前调用。目的：热点行写意向把整批事务（含 COMMIT 的 fdatasync）
+// 串行化，使组提交退化为"每笔 commit 一次 fdatasync"（探针实测吞吐塌 3 倍、
+// p99=800ms=intent 超时预算）。先在内存中完成 MVCC 提交再释放意向，可保证下一个
+// 争抢同一热点 key 的事务快照（start_ts）晚于本事务 commit_ts、不触发 WW 冲突，
+// 同时让多个事务并发进入 flush_and_sync 汇入同一轮组提交刷盘。
+using IntentReleaseHook = std::function<void()>;
+extern thread_local IntentReleaseHook g_intent_release_hook;
+
 /* 日志记录对应操作的类型 */
 enum LogType: int {
     UPDATE = 0,
@@ -424,6 +434,7 @@ class LogBuffer {
 public:
     LogBuffer() { 
         offset_ = 0; 
+        flushed_offset_ = 0; 
         memset(buffer_, 0, sizeof(buffer_));
     }
 
@@ -434,7 +445,8 @@ public:
     }
 
     char buffer_[LOG_BUFFER_SIZE+1];
-    int offset_;    // 写入log的offset
+    int offset_;         // 写入log的offset
+    int flushed_offset_; // 已刷到磁盘的offset：刷盘只写 [flushed_offset_, offset_)
 };
 
 /* 日志管理器，负责把日志写入日志缓冲区，以及把日志缓冲区中的内容写入磁盘中 */
@@ -462,6 +474,14 @@ public:
         return disk_manager_->get_log_file_size() + log_buffer_.offset_;
     }
 
+    // 返回已持久化（写入 WAL 文件，未必 fdatasync）的最大 lsn。
+    // 供缓冲池页 LSN 屏障使用：page_lsn <= persist_lsn 说明该页的全部 WAL 记录已落盘，
+    // 淘汰该脏页时无需再刷日志缓冲（SIGKILL 崩溃模型下 write 已足够，进程死亡不丢内核页缓存）。
+    lsn_t get_persist_lsn() {
+        std::unique_lock<std::mutex> lock(latch_);
+        return persist_lsn_;
+    }
+
 private:
     // 组提交的核心刷盘：持 latch_ 快照缓冲区分一帧 write，再对同一 WAL 做
     // fdatasync，并把已稳定化的最新 lsn 记入 flushed_lsn_。由组内 leader 在
@@ -479,4 +499,10 @@ private:
     std::condition_variable gc_cv_;     // 等待本轮刷盘完成
     bool active_flush_ = false;         // 当前是否已有线程在执行刷盘
     std::atomic<lsn_t> flushed_lsn_{INVALID_LSN};  // 已 fdatasync 稳定的最大 lsn
+
+    // 刷盘执行互斥：do_flush_and_sync_impl 的 write+sync 必须互斥（write_log 是
+    // lseek+write，非原子 append，并发写盘会交错损坏 WAL）。该锁只串行化磁盘
+    // 写，不阻塞 add_log_to_buffer（后者只碰 latch_ 保护的 log_buffer_），
+    // 因此慢磁盘不会把新事务的 BEGIN/COMMIT 卡死。
+    std::mutex fsync_mutex_;
 }; 

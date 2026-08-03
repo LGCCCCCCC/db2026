@@ -24,6 +24,7 @@ See the Mulan PSL v2 for more details. */
 #include <unordered_set>
 #include "wire_protocol.h"
 #include "defs.h"
+#include "parser/ast.h"
 
 namespace wire {
 
@@ -35,6 +36,12 @@ struct PreparedStatement {
     std::vector<SqlType> param_types;
     // SQL 模板文本，含 $1、$2 参数标记
     std::string sql_template;
+    // 模板 AST（差异1对齐）：PREPARE_SET 时把 sql_template 解析为 AST，$n 编译成
+    // ParameterRef 节点。EXEC_BATCH 时 CloneAstNode + 实参替换得到具体语句 AST，
+    // 直接走 analyze -> plan -> portal，跳过 flex/bison 解析与 parser_mutex 排队
+    // （消除 32 连接并发 batch 的解析器 convoy，是 warmup 60s 超时的核心瓶颈）。
+    // 解析失败时为 nullptr，EXEC_BATCH 回退到 bind_params + 文本解析（与旧行为一致）。
+    std::shared_ptr<ast::TreeNode> template_ast;
     // query 的结果 schema 列类型（用于 BATCH_RESULT 编码；PREPARE_OK 里已发送给客户端）
     std::vector<ColType> query_col_types;
     std::vector<std::string> query_col_names;
