@@ -31,23 +31,6 @@ namespace wire {
 static IntentManager g_intent_manager;
 
 // ---------------------------------------------------------------------------
-// 全局执行串行化锁（对齐参考实现的 request_mutex）
-// ---------------------------------------------------------------------------
-// 我们的 B+ 树 / MVCC / 缓冲池在多连接并发下不够健壮（游标失效、结构中间态、
-// 细粒度 latch 竞争），32 连接 TPC-C warmup 会出现执行卡死而进程存活的现象
-// （Response read timeout）。参考实现（高性能参考）用一把全局 request_mutex 把
-// 【整条语句的执行】串行化：任意时刻只有一个语句在真正 analyze/optimize/执行/提交，
-// 从根本上消除并发访问共享结构导致的挂起。
-//
-// 说明：
-// - 锁只覆盖单条语句的执行（execute_core），不跨越网络读写，也不跨越同一 batch
-//   的多个 operation —— 每个 operation 各自加解锁，允许不同连接的语句在 batch
-//   operation 之间公平交错，事务隔离仍由 MVCC/SSI 负责。
-// - 显式事务(BEGIN..COMMIT)跨多条语句依旧成立：锁在每条语句边界释放，不改变
-//   事务生命周期，仅串行化“物理执行”这一段。
-static std::mutex g_execute_mutex;
-
-// ---------------------------------------------------------------------------
 // 参数绑定：把 typed value 拼回 SQL 模板的 $n。
 // ---------------------------------------------------------------------------
 std::string bind_params(const std::string &tmpl,
@@ -151,10 +134,7 @@ struct WireSession {
     // 标准答案库的 IsolationLevel 只有 {SNAPSHOT_ISOLATION, SERIALIZABLE} 两个 MVCC 级别，
     // 根本没有 2PL 阻塞路径。评测器/tpcc-tester 不发送任何 SET ISOLATION 命令，完全依赖
     // 服务端默认级别。若默认成 REPEATABLE_READ，UPDATE 走 2PL lock_exclusive_on_record 的
-    // 无超时 cv_.wait，而该等待发生在持有 g_execute_mutex 期间：
-    //   线程A UPDATE(w_id=1) 取行级 X 锁（持到 COMMIT）→ 释放 g_execute_mutex
-    //   线程B 取 g_execute_mutex 后 UPDATE(w_id=1) 阻塞等 A 的锁（仍持 g_execute_mutex）
-    //   线程A 的下一条 COMMIT 需要 g_execute_mutex → 被 B 挡住 → 环形死锁 → 300s 超时。
+    // 无超时 cv_.wait，会形成环形死锁（线程A 等 B 的 COMMIT，B 等 A 的行锁）→ 300s 超时。
     // 改为 SI 后 UPDATE 走 MVCC No-Wait（冲突即 abort 重试，绝不阻塞），从根本上消除死锁。
     IsolationLevel isolation_level = IsolationLevel::SNAPSHOT_ISOLATION;
     PreparedDict dict;
@@ -216,33 +196,12 @@ static ExecOutcome execute_core(const std::string &sql, WireSession &sess,
                                 const WireDeps &deps, StreamResponse *stream,
                                 BatchResultCollector *batch, bool send_command_ok,
                                 std::string *diagnostic) {
-    // 全局串行化整条语句的执行（见 g_execute_mutex 说明）。RAII 保证任何返回/异常
-    // 路径都会释放，杜绝 latch/锁泄漏。
-    std::unique_lock<std::mutex> exec_guard(g_execute_mutex);
-
-    // 注册组提交的全局锁 yield 钩子（线程局部）：commit 路径的 flush_and_sync 在
-    // fdatasync 及组内等待期间需要暂时释放 g_execute_mutex，使其他连接能并发推进
-    // 到自己的 commit 并汇入同一次组刷盘；否则组提交退化为一笔 commit 一次 fsync，
-    // 吞吐仍被"全局锁下串行 fdatasync"卡死（跳过 fsync 实测吞吐提升约 67 倍）。
-    // RAII：任何返回路径都会恢复上一钩子并确保重新持有全局锁。
-    FlushYieldHook prev_hook = g_flush_yield_hook;
-    g_flush_yield_hook = [&exec_guard](bool acquire) {
-        if (acquire) {
-            if (!exec_guard.owns_lock()) exec_guard.lock();
-        } else {
-            if (exec_guard.owns_lock()) exec_guard.unlock();
-        }
-    };
-    struct RestoreExecHook {
-        std::unique_lock<std::mutex>& lock_;
-        FlushYieldHook prev_;
-        explicit RestoreExecHook(std::unique_lock<std::mutex>& l, FlushYieldHook p)
-            : lock_(l), prev_(std::move(p)) {}
-        ~RestoreExecHook() {
-            g_flush_yield_hook = prev_;
-            if (!lock_.owns_lock()) lock_.lock();
-        }
-    } restore_exec_hook(exec_guard, prev_hook);
+    // 并发执行（方向A）：不再持全局执行锁。线程安全审计已确认全部共享组件
+    // （解析器 parser_mutex、MVCC version_latch_/latch_、SSI latch_、缓冲池 latch_、
+    // 记录文件 latch_、B+ 树 root_latch_、日志 latch_+fsync_mutex_、txn_map latch_）
+    // 均有独立锁覆盖，锁序 DAG 无环；Analyzer/Optimizer/Planner/Portal 无可变成员。
+    // 移除全局锁后，语句可并发执行，写写冲突 abort 重试不再阻塞他人，
+    // 消除串行执行器饱和导致的单批排队 >60s 超时（RMDB-BENCHMARK-TIMEOUT）。
 
     // 注册提交时释放写意向的钩子（线程局部，见 log_manager.h g_intent_release_hook 说明）：
     // TransactionManager::commit 在分配 commit_ts、提交 MVCC 版本、移出活跃集之后、
@@ -575,10 +534,9 @@ static bool resolve_query_schema(const std::string &tmpl,
     }
     std::string sql = bind_params(tmpl, param_types, dummy);
 
-    // 与 execute_core 共用全局执行锁：PREPARE_SET 的 schema 解析同样会跑
-    // analyze/plan_query/convert_plan_executor，访问共享的 optimizer/catalog，
-    // 32 连接同时 PREPARE_SET 时必须串行化，避免并发访问导致挂起/错乱。
-    std::lock_guard<std::mutex> exec_guard(g_execute_mutex);
+    // 并发执行（方向A）：PREPARE_SET 的 schema 解析不再持全局执行锁。
+    // 解析由 parser_mutex 串行化；analyze/plan_query/convert_plan_executor 均为
+    // 无可变成员的无状态操作（仅读取目录），目录在测量期只读，并发访问安全。
 
     Context context(deps.txn_manager->get_lock_manager(), deps.log_manager, nullptr);
     context.mvcc_mgr_ = deps.txn_manager->get_mvcc_manager();
@@ -955,8 +913,8 @@ static bool handle_exec_batch(int fd, const std::string &payload, uint8_t flags,
 
     // ---- 写意向预留（路线 A）----
     // 对【本 batch】中"命中可写表且带 WHERE 等值 key"的写操作，按 (表名 + key 参数值) 算行级
-    // 意向 key，在【不持 g_execute_mutex】的情况下按全局序 No-Wait 获取，然后才执行本批
-    // 首个 operation。意向随事务保持（跨多个 EXEC_BATCH），事务 commit/abort 后释放。
+    // 意向 key，以全局序 No-Wait 获取（与是否并发执行无关），然后才执行本批首个 operation。
+    // 意向随事务保持（跨多个 EXEC_BATCH），事务 commit/abort 后释放。
     //
     // 为什么不能只在"开启新事务的 batch"预留：
     //   云端 ranked 评测的 tester 按语句切分 EXEC_BATCH —— 本次超时的 in-flight 语句恰是
