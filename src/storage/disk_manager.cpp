@@ -28,17 +28,18 @@ DiskManager::DiskManager() { memset(fd2pageno_, 0, MAX_FD * (sizeof(std::atomic<
  * @param {int} num_bytes 要写入磁盘的数据大小
  */
 void DiskManager::write_page(int fd, page_id_t page_no, const char *offset, int num_bytes) {
-    // Todo:
-    // 1.lseek()定位到文件头，通过(fd,page_no)可以定位指定页面及其在磁盘文件中的偏移量
-    // 2.调用write()函数
-    // 注意write返回值与num_bytes不等时 throw InternalError("DiskManager::write_page Error");
+    // 使用 pwrite（按偏移写，不改变文件游标）：缓冲池并发 I/O 改造后，多个线程可
+    // 同时对同一文件的不同页写盘，lseek+write 共享游标会交错损坏数据。
     off_t file_offset = static_cast<off_t>(page_no) * PAGE_SIZE;
-    if (lseek(fd, file_offset, SEEK_SET) == -1) {
-        throw UnixError();
-    }
-    ssize_t bytes_written = write(fd, offset, num_bytes);
-    if (bytes_written != num_bytes) {
-        throw InternalError("DiskManager::write_page Error");
+    size_t written = 0;
+    while (written < static_cast<size_t>(num_bytes)) {
+        ssize_t bytes_written = pwrite(fd, offset + written, num_bytes - written,
+                                       file_offset + static_cast<off_t>(written));
+        if (bytes_written < 0) {
+            if (errno == EINTR) continue;  // 被信号打断，重试
+            throw UnixError();
+        }
+        written += static_cast<size_t>(bytes_written);
     }
 }
 
@@ -50,17 +51,22 @@ void DiskManager::write_page(int fd, page_id_t page_no, const char *offset, int 
  * @param {int} num_bytes 读取的数据量大小
  */
 void DiskManager::read_page(int fd, page_id_t page_no, char *offset, int num_bytes) {
-    // Todo:
-    // 1.lseek()定位到文件头，通过(fd,page_no)可以定位指定页面及其在磁盘文件中的偏移量
-    // 2.调用read()函数
-    // 注意read返回值与num_bytes不等时，throw InternalError("DiskManager::read_page Error");
+    // 使用 pread（按偏移读，不改变文件游标）：缓冲池并发 I/O 改造后，多个线程可
+    // 同时读同一文件的不同页，lseek+read 共享游标会读到交错数据。
     off_t file_offset = static_cast<off_t>(page_no) * PAGE_SIZE;
-    if (lseek(fd, file_offset, SEEK_SET) == -1) {
-        throw UnixError();
-    }
-    ssize_t bytes_read = read(fd, offset, num_bytes);
-    if (bytes_read != num_bytes) {
-        throw InternalError("DiskManager::read_page Error");
+    size_t read_n = 0;
+    while (read_n < static_cast<size_t>(num_bytes)) {
+        ssize_t bytes_read = pread(fd, offset + read_n, num_bytes - read_n,
+                                   file_offset + static_cast<off_t>(read_n));
+        if (bytes_read < 0) {
+            if (errno == EINTR) continue;  // 被信号打断，重试
+            throw UnixError();
+        }
+        if (bytes_read == 0) {
+            // 文件提前结束：数据文件不完整
+            throw InternalError("DiskManager::read_page Error");
+        }
+        read_n += static_cast<size_t>(bytes_read);
     }
 }
 

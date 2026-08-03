@@ -36,14 +36,13 @@ static constexpr int64_t INVALID_TS = -1;                                     //
 static constexpr int HEADER_PAGE_ID = 0;                                      // the header page id
 static constexpr int PAGE_SIZE = 4096;                                        // size of a data page in byte  4KB
 // 缓冲池容量对齐决赛数据规模：正式性能库为 150 万订单 × 5-15 行 order_line
-// （750-2250 万行）+ 50 仓 stock 等，数据总量约 4-5GB。3GB（786432 页 × 4KB）在负载
-// 运行一段时间（缓冲池填满）后开始持续缺页抖动；且每次缺页（淘汰脏页写盘 + 读盘 +
-// WAL 刷日志）都在缓冲池的全局 latch_ 内执行，32 客户端并发时在单把锁上 convoy，
-// 单个 EXEC_BATCH 累计等待超过 60s 响应截止（warmup/measurement 均 RMDB-BENCHMARK-
-// TIMEOUT）。改为 8GB（2097152 页 × 4KB）以完全驻留 4-5GB 数据，消除缺页淘汰与
-// 锁上排队。注意：Page 数组构造时 memset 会实际触及全部内存，进程 RSS 约 +8GB，
-// 评测机内存需 ≥ 12-16GB，否则有 OOM 风险（若出现被 OOM-kill，需改回更小池）。
-static constexpr int BUFFER_POOL_SIZE = 2097152;                              // size of buffer pool 8GB
+// （750-2250 万行）+ 50 仓 stock 等，数据总量约 4-5GB。2GB（524288 页）在负载运行
+// 一段时间（缓冲池填满）后开始持续缺页抖动：StockLevel 全仓扫描单次访问数千页，
+// 每次缺页淘汰+读盘叠加全局执行锁排队，实测云端负载 153s 处单条 EXEC_BATCH 超过
+// 60s 响应截止（RMDB-BENCHMARK-TIMEOUT，卡在后续 NewOrder 的 BEGIN 排队等锁）。
+// 参考为 262144 页 × 8KB = 2GB 容量、8KB 页使缺页次数减半；
+// 本实现 4KB 页，取 786432 页 = 3GB，在评测机内存安全的前提下尽可能驻留热点数据。
+static constexpr int BUFFER_POOL_SIZE = 786432;                               // size of buffer pool 3GB
 static constexpr int LOG_BUFFER_SIZE = (1024 * PAGE_SIZE);                    // size of a log buffer in byte
 static constexpr int BUCKET_SIZE = 50;                                        // size of extendible hash bucket
 
