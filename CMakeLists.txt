@@ -9,7 +9,7 @@ set(CMAKE_CXX_STANDARD 17)
 # 性能关键：故障恢复大数据测试点（crash_recovery_without/with_checkpoint）需在 300s 内
 # 装载 ~109.8 万条 insert。-O0 未优化构建会使解析/执行/提交路径慢数倍，导致装载阶段超时
 # （表现为 "server stops running at normal running phase"）。改用 -O2 优化构建。
-set(CMAKE_CXX_FLAGS "-Wall -O2")
+set(CMAKE_CXX_FLAGS "-Wall -O3")
 # set(CMAKE_CXX_FLAGS "-Wall -O0 -g -ggdb3")
 # set(CMAKE_CXX_FLAGS "-Wall -O3")
 

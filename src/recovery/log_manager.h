@@ -434,6 +434,7 @@ class LogBuffer {
 public:
     LogBuffer() { 
         offset_ = 0; 
+        flushed_offset_ = 0; 
         memset(buffer_, 0, sizeof(buffer_));
     }
 
@@ -444,7 +445,8 @@ public:
     }
 
     char buffer_[LOG_BUFFER_SIZE+1];
-    int offset_;    // 写入log的offset
+    int offset_;         // 写入log的offset
+    int flushed_offset_; // 已刷到磁盘的offset：刷盘只写 [flushed_offset_, offset_)
 };
 
 /* 日志管理器，负责把日志写入日志缓冲区，以及把日志缓冲区中的内容写入磁盘中 */

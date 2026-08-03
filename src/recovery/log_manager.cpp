@@ -49,6 +49,7 @@ lsn_t LogManager::add_log_to_buffer(LogRecord* log_record) {
         disk_manager_->write_log(log_buffer_.buffer_, log_buffer_.offset_);
         persist_lsn_ = global_lsn_ - 1;  // 更新持久化 LSN
         log_buffer_.offset_ = 0;
+        log_buffer_.flushed_offset_ = 0;
     }
     
     // 序列化日志到缓冲区
@@ -64,11 +65,18 @@ lsn_t LogManager::add_log_to_buffer(LogRecord* log_record) {
 void LogManager::flush_log_to_disk() {
     std::unique_lock<std::mutex> lock(latch_);
     
-    if (log_buffer_.offset_ > 0) {
+    // 增量刷：只写出自上次刷盘以来新增的日志 [flushed_offset_, offset_)，而不是
+    // 重复 write 整个 4MB 日志缓冲。缓冲池缺页风暴下（云端 4-5GB 数据 > 缓冲池），
+    // 每次淘汰脏页都会调用本函数；若每次全量写 4MB，慢盘上单次 10-100ms，一个
+    // 扫描类 op 累积数千次淘汰即超过 60s 响应截止（RMDB-BENCHMARK-TIMEOUT）。
+    // 语义不变：本函数每次调用都把缓冲内全部日志写盘（增量部分 + 已刷部分，
+    // 已刷部分上次已写盘），因此 persist_lsn_ 仍取 global_lsn_ - 1。
+    if (log_buffer_.offset_ > log_buffer_.flushed_offset_) {
         std::unique_lock<std::mutex> iolock(fsync_mutex_);   // 与组提交写盘互斥，防交错
-        disk_manager_->write_log(log_buffer_.buffer_, log_buffer_.offset_);
+        disk_manager_->write_log(log_buffer_.buffer_ + log_buffer_.flushed_offset_,
+                                 log_buffer_.offset_ - log_buffer_.flushed_offset_);
         persist_lsn_ = global_lsn_ - 1;
-        log_buffer_.offset_ = 0;
+        log_buffer_.flushed_offset_ = log_buffer_.offset_;
     }
 }
 
@@ -149,11 +157,15 @@ void LogManager::do_flush_and_sync_impl() {
     lsn_t target_persist = INVALID_LSN;
     {
         std::unique_lock<std::mutex> lock(latch_);
-        if (log_buffer_.offset_ > 0) {
-            out.assign(log_buffer_.buffer_, log_buffer_.buffer_ + log_buffer_.offset_);
+        // 增量快照：只取 [flushed_offset_, offset_)。若此前 flush_log_to_disk 已
+        // 写出部分缓冲，此处只同步剩余新增部分，避免重复写盘。
+        if (log_buffer_.offset_ > log_buffer_.flushed_offset_) {
+            out.assign(log_buffer_.buffer_ + log_buffer_.flushed_offset_,
+                       log_buffer_.buffer_ + log_buffer_.offset_);
             target_persist = global_lsn_ - 1;
             persist_lsn_ = target_persist;
             log_buffer_.offset_ = 0;
+            log_buffer_.flushed_offset_ = 0;
         } else {
             target_persist = persist_lsn_;
         }
