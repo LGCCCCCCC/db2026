@@ -163,14 +163,10 @@ class InsertExecutor : public AbstractExecutor {
         }
         
         // MVCC: 创建新版本（在记录写操作之前，保证 abort 时版本链也会被清理）
-        // register_dirty=false：INSERT 行的索引项已写入 B+ 树，索引流自身能完成快照
-        // 可见性判定，无需补充扫描；不登记可避免 order_line/orders/new_orders 等
-        // 只插不更新的表在持续负载下 dirty_rids_ 无界膨胀（见 MvccManager::create_version）。
         if (context_->mvcc_mgr_ != nullptr && context_->txn_ != nullptr &&
             is_mvcc_level(context_->txn_->get_isolation_level())) {
             context_->mvcc_mgr_->create_version(tab_name_, rid_, rec,
-                                                 context_->txn_->get_transaction_id(),
-                                                 /*register_dirty=*/false);
+                                                 context_->txn_->get_transaction_id());
         }
         
         // 记录写操作到事务（用于回滚）— 必须在 SSI 检测之前，确保 abort 时能回滚物理插入

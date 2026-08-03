@@ -35,14 +35,8 @@ static constexpr int64_t TXN_START_ID = 1LL << 62;                            //
 static constexpr int64_t INVALID_TS = -1;                                     // invalid log sequence number
 static constexpr int HEADER_PAGE_ID = 0;                                      // the header page id
 static constexpr int PAGE_SIZE = 4096;                                        // size of a data page in byte  4KB
-// 缓冲池容量对齐决赛数据规模：正式性能库为 150 万订单 × 5-15 行 order_line
-// （750-2250 万行）+ 50 仓 stock 等，数据总量约 4-5GB。2GB（524288 页）在负载运行
-// 一段时间（缓冲池填满）后开始持续缺页抖动：StockLevel 全仓扫描单次访问数千页，
-// 每次缺页淘汰+读盘叠加全局执行锁排队，实测云端负载 153s 处单条 EXEC_BATCH 超过
-// 60s 响应截止（RMDB-BENCHMARK-TIMEOUT，卡在后续 NewOrder 的 BEGIN 排队等锁）。
-// 参考为 262144 页 × 8KB = 2GB 容量、8KB 页使缺页次数减半；
-// 本实现 4KB 页，取 786432 页 = 3GB，在评测机内存安全的前提下尽可能驻留热点数据。
-static constexpr int BUFFER_POOL_SIZE = 786432;                               // size of buffer pool 3GB
+static constexpr int BUFFER_POOL_SIZE = 65536;                                // size of buffer pool 256MB
+// static constexpr int BUFFER_POOL_SIZE = 262144;                                // size of buffer pool 1GB
 static constexpr int LOG_BUFFER_SIZE = (1024 * PAGE_SIZE);                    // size of a log buffer in byte
 static constexpr int BUCKET_SIZE = 50;                                        // size of extendible hash bucket
 

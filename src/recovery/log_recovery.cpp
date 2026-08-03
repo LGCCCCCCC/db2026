@@ -279,30 +279,17 @@ void RecoveryManager::redo() {
 
                     auto* fh = sm_manager_->fhs_.at(tab_name).get();
                     if (is_record_safe(buffer_pool_manager_, fh, log_rec.rid_)) {
-                        // 先读当前物理记录，判断其已是 new_value（上次重放已写入）还是
-                        // 仍是 old_value（本次才需写入），据此决定索引维护路径。
-                        // 关键：绝不能无条件 delete_from_indexes(new_value)——
-                        // 若物理记录仍是 old_value 且 new_value 的索引键恰好属于其他记录
-                        // （非唯一索引，如 customer(c_w_id,c_d_id,c_last)），会误删其他
-                        // 记录的索引项，导致恢复后索引缺失/树结构错乱（find_child 断言、
-                        // 恢复结果校验失败的直接根因）。
-                        std::unique_ptr<RmRecord> cur;
-                        try { cur = fh->get_record(log_rec.rid_, nullptr); } catch (...) { break; }
-                        if (cur == nullptr) break;
-                        int rec_size = cur->size;
-                        bool is_new = (memcmp(cur->data, log_rec.new_value_.data, rec_size) == 0);
-                        if (is_new) {
-                            // 数据已是 new_value：只需确保索引为 new_value（删旧插新，幂等）
-                            delete_from_indexes(sm_manager_, tab_name, log_rec.old_value_.data);
-                            insert_into_indexes(sm_manager_, tab_name,
-                                                log_rec.rid_, log_rec.new_value_.data);
-                        } else {
-                            // 数据仍是 old_value（或未知）：执行真实更新，只维护 old/new 各自的索引
-                            delete_from_indexes(sm_manager_, tab_name, log_rec.old_value_.data);
-                            fh->update_record(log_rec.rid_, log_rec.new_value_.data, nullptr);
-                            insert_into_indexes(sm_manager_, tab_name,
-                                                log_rec.rid_, log_rec.new_value_.data);
-                        }
+                        // 读出当前物理记录（可能是 old_value 也可能已经是 new_value）
+                        // 用当前值删旧索引（幂等：key 不存在时 delete_entry 返回 false）
+                        // 先尝试删除 old_value 对应的索引 key
+                        delete_from_indexes(sm_manager_, tab_name, log_rec.old_value_.data);
+                        // 再尝试删除当前物理值对应的索引 key（处理数据已是 new_value 但索引未更新的情况）
+                        delete_from_indexes(sm_manager_, tab_name, log_rec.new_value_.data);
+                        // 写入 new_value
+                        fh->update_record(log_rec.rid_, log_rec.new_value_.data, nullptr);
+                        // 插入 new_value 对应的索引 key（幂等：key 重复时 insert_entry 返回 IX_NO_PAGE）
+                        insert_into_indexes(sm_manager_, tab_name,
+                                            log_rec.rid_, log_rec.new_value_.data);
                     }
                     break;
                 }

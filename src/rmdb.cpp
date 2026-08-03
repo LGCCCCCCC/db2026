@@ -16,20 +16,12 @@ See the Mulan PSL v2 for more details. */
 #include <setjmp.h>
 #include <signal.h>
 #include <unistd.h>
-#include <algorithm>
 #include <atomic>
-#include <cctype>
-#include <chrono>
-#include <cstdlib>
 #include <cstring>
 #include <mutex>
-#include <string>
-#include <thread>
-#include <utility>
 
 #include "net/wire_connection.h"
 #include "net/wire_io.h"
-#include "net/wire_intent.h"
 
 #include "errors.h"
 #include "optimizer/optimizer.h"
@@ -64,100 +56,6 @@ pthread_mutex_t *buffer_mutex;
 pthread_mutex_t *sockfd_mutex;
 
 static jmp_buf jmpbuf;
-
-// 文本协议路径的全局语句级串行化锁（见 client_handler 内说明）。
-// 与 wire 路径的 g_execute_mutex 相互独立：一条连接只会走其中一种协议，
-// 二者从不交叉持锁，不会形成死锁环。
-static std::mutex g_text_execute_mutex;
-
-// 文本协议路径的写意向表（与 wire 路径的 g_intent_manager 相互独立，见 wire_intent.h）。
-// 原版 tpcc-tester 走本文本路径，语句为内联字面量 SQL。SI 无等待语义下，热点行
-// （warehouse/district/customer，scale=1 全打 w_id=1）在"整个显式事务窗口"内隐式持写，
-// 纯语句级串行化无法消除跨语句窗口的 in-flight 冲突 → abort 重试雪崩（实测连续数百次
-// abort、成功率 ~1%）。与 wire 路径相同的写意向机制：写语句执行前对 WHERE 等值 key
-// 有界等待持有者 release，超预算才 abort；意向跨事务保持（跨多条语句），事务
-// commit/abort 时释放。
-static wire::IntentManager g_text_intent_manager;
-static std::atomic<uint64_t> g_text_intent_owner_seq{1};
-
-// 从裸 SQL 文本提取写意向 key（文本协议路径专用；wire 路径用模板 + $n 序号）。
-// 支持 UPDATE/DELETE 的 WHERE 等值条件 → hash(表名 + 按列名排序的 col=val 对)。
-// INSERT/SELECT/无 WHERE 的语句返回空（与 wire 路径一致：INSERT 为追加写、
-// SELECT 不抢意向）。
-static std::vector<wire::intent_key_t> text_compute_intent_keys(const std::string &sql) {
-    std::vector<wire::intent_key_t> keys;
-    auto trim = [](std::string t) {
-        size_t b = 0, e = t.size();
-        while (b < e && std::isspace((unsigned char)t[b])) ++b;
-        while (e > b && std::isspace((unsigned char)t[e - 1])) --e;
-        return t.substr(b, e - b);
-    };
-    std::string s = sql;
-    while (!s.empty() && (s.back() == ';' || std::isspace((unsigned char)s.back()))) s.pop_back();
-    std::string low;
-    low.reserve(s.size());
-    for (char c : s) low.push_back((char)std::tolower((unsigned char)c));
-
-    std::string table;
-    bool is_write = false;
-    size_t p = 0;
-    while (p < low.size() && std::isspace((unsigned char)low[p])) ++p;
-    if (low.compare(p, 6, "update") == 0) {
-        p += 6;
-        while (p < low.size() && std::isspace((unsigned char)low[p])) ++p;
-        size_t ts = p;
-        while (p < low.size() && (std::isalnum((unsigned char)low[p]) || low[p] == '_')) ++p;
-        table = low.substr(ts, p - ts);
-        is_write = true;
-    } else if (low.compare(p, 6, "delete") == 0) {
-        size_t fpos = low.find("from", p);
-        if (fpos == std::string::npos) return keys;
-        fpos += 4;
-        while (fpos < low.size() && std::isspace((unsigned char)low[fpos])) ++fpos;
-        size_t ts = fpos;
-        while (fpos < low.size() && (std::isalnum((unsigned char)low[fpos]) || low[fpos] == '_')) ++fpos;
-        table = low.substr(ts, fpos - ts);
-        is_write = true;
-    }
-    if (!is_write || table.empty()) return keys;
-
-    size_t wpos = low.find("where", p);
-    if (wpos == std::string::npos) return keys;  // 无 WHERE 的全表写，不锁行
-    wpos += 5;
-    std::vector<std::pair<std::string, std::string>> eqs;
-    std::string clause = low.substr(wpos);
-    size_t start = 0;
-    for (;;) {
-        size_t apos = clause.find(" and ", start);
-        std::string seg = (apos == std::string::npos) ? clause.substr(start)
-                                                      : clause.substr(start, apos - start);
-        seg = trim(seg);
-        size_t eqp = seg.find('=');
-        if (eqp != std::string::npos) {
-            std::string l = trim(seg.substr(0, eqp));
-            std::string r = trim(seg.substr(eqp + 1));
-            bool l_col = !l.empty() && l[0] != '\'' && !(l[0] >= '0' && l[0] <= '9') && l[0] != '-';
-            bool r_col = !r.empty() && r[0] != '\'' && !(r[0] >= '0' && r[0] <= '9') && r[0] != '-';
-            if (l_col && !r_col) eqs.emplace_back(l, r);
-            else if (r_col && !l_col) eqs.emplace_back(r, l);
-            // 范围/其他条件忽略（TPC-C 排名语句都是等值点写）
-        }
-        if (apos == std::string::npos) break;
-        start = apos + 5;
-    }
-    if (eqs.empty()) return keys;
-    std::sort(eqs.begin(), eqs.end());
-    wire::intent_key_t h = wire::intent_hash_init();
-    h = wire::intent_hash_str(h, table);
-    for (const auto &kv : eqs) {
-        h = wire::intent_hash_bytes(h, "\x1f", 1);
-        h = wire::intent_hash_str(h, kv.first);
-        h = wire::intent_hash_bytes(h, "\x00", 1);
-        h = wire::intent_hash_str(h, kv.second);
-    }
-    keys.push_back(h);
-    return keys;
-}
 
 // 信号处理函数必须只做 async-signal-safe 的操作。
 // 原实现在此调用 flush_log_to_disk()（内部加 std::mutex）并写 std::cout，
@@ -272,18 +170,6 @@ void *client_handler(void *sock_fd) {
     // 受 "set output_file off" 命令控制，默认开启
     bool session_output_file_on = true;
 
-    // 当前会话持有的写意向（跨语句保持，事务 commit/abort 时释放）。
-    // 与 wire 路径 WireSession::held_intents 语义一致。
-    std::vector<wire::intent_key_t> held_intents;
-    uint64_t intent_owner = 0;
-    auto release_session_intents = [&]() {
-        if (!held_intents.empty()) {
-            g_text_intent_manager.release(held_intents, intent_owner);
-            held_intents.clear();
-            intent_owner = 0;
-        }
-    };
-
     std::string output = "establish client connection, sockfd: " + std::to_string(fd) + "\n";
     std::cout << output;
 
@@ -353,57 +239,6 @@ void *client_handler(void *sock_fd) {
         memset(data_send, '\0', BUFFER_LENGTH);
         offset = 0;
 
-        // ===== 写意向预留（文本协议路径，对齐 wire 路径 handle_exec_batch）=====
-        // 对 UPDATE/DELETE 的 WHERE 等值 key，在语句执行前【不持 g_text_execute_mutex】
-        // 有界等待获取（默认 800ms，RMDB_TEXT_INTENT_TIMEOUT_MS 可覆盖）。意向跨事务保持
-        // （跨多条语句），commit/abort 时释放。命中已被其他事务持有的 key 时排队等待而非
-        // 立即 abort；超预算才 abort 重试——既消除热点行的 abort 雪崩（旧实现 32 连接全打
-        // w_id=1 时连续数百次 abort），又保证任何请求的总等待不超过预算（远小于 60s 截止）。
-        {
-            std::vector<wire::intent_key_t> stmt_intents = text_compute_intent_keys(data_recv);
-            if (!stmt_intents.empty()) {
-                if (intent_owner == 0) intent_owner = g_text_intent_owner_seq.fetch_add(1);
-                std::vector<wire::intent_key_t> to_acquire;
-                for (wire::intent_key_t k : stmt_intents) {
-                    if (std::find(held_intents.begin(), held_intents.end(), k) == held_intents.end()) {
-                        to_acquire.push_back(k);
-                    }
-                }
-                bool intent_ok = true;
-                if (!to_acquire.empty()) {
-                    static const int64_t intent_timeout_ms = [] {
-                        const char *e = getenv("RMDB_TEXT_INTENT_TIMEOUT_MS");
-                        return (e != nullptr && *e != '\0') ? atoll(e) : 800;
-                    }();
-                    intent_ok = g_text_intent_manager.acquire(
-                        to_acquire, intent_owner, std::chrono::milliseconds(intent_timeout_ms));
-                    if (intent_ok) {
-                        held_intents.insert(held_intents.end(), to_acquire.begin(), to_acquire.end());
-                    }
-                }
-                if (!intent_ok) {
-                    // 写意向冲突超预算：中止当前事务并返回 abort（tester 收到后整体重试）。
-                    if (txn_id != INVALID_TXN_ID) {
-                        Transaction *itxn = txn_manager->get_transaction(txn_id);
-                        if (itxn != nullptr) {
-                            txn_manager->abort(itxn, log_manager.get());
-                            txn_manager->cleanup_txn(txn_id);
-                        }
-                        txn_id = INVALID_TXN_ID;
-                    }
-                    release_session_intents();
-                    std::string str = "abort\n";
-                    memcpy(data_send, str.c_str(), str.length());
-                    data_send[str.length()] = '\0';
-                    offset = str.length();
-                    if (write(fd, data_send, offset + 1) == -1) {
-                        break;
-                    }
-                    continue;
-                }
-            }
-        }
-
         // 开启事务，初始化系统所需的上下文信息（包括事务对象指针、锁管理器指针、日志管理器指针、存放结果的buffer、记录结果长度的变量）
         Context *context = new Context(lock_manager.get(), log_manager.get(), nullptr, data_send, &offset);
         context->mvcc_mgr_ = txn_manager->get_mvcc_manager();
@@ -416,29 +251,11 @@ void *client_handler(void *sock_fd) {
             context->txn_->set_isolation_level(session_isolation_level);
         }
 
-        // 事务进入终态（COMMITTED/ABORTED，含隐式事务自动提交）时释放本会话写意向。
-        auto maybe_release_session_intents = [&]() {
-            if (context->txn_ == nullptr ||
-                context->txn_->get_state() == TransactionState::COMMITTED ||
-                context->txn_->get_state() == TransactionState::ABORTED) {
-                release_session_intents();
-            }
-        };
-
-        // ===== 全局语句级串行化（文本协议路径）=====
-        // 对齐 wire 路径的 g_execute_mutex 与参考实现的 request_mutex：任意时刻只有一条
-        // 语句在 analyze/optimize/执行/自动提交。原版 tpcc-tester 走本路径，若无串行化，
-        // 32 连接同时 UPDATE 热点行（warehouse/district，scale=1 全打 w_id=1）会形成
-        // in-flight WW 冲突 + 重试雪崩（实测连续数百次 abort、成功率 ~1%）。串行化后
-        // 单条语句独占执行，写冲突只发生在"整个显式事务窗口"内的真并发写。
-        // 锁序：g_text_execute_mutex → buffer_mutex，与 wire 路径 g_execute_mutex →
-        // parser_mutex 一致，二者互不交叉，无死锁环。
-        {
-        std::lock_guard<std::mutex> text_guard(g_text_execute_mutex);
-
-        // 注意：此处【不得】在每条语句执行时刷新事务快照（见 wire execute_core 同款说明）。
-        // SI 要求快照在事务 BEGIN 时固定并贯穿整个事务，逐语句推进 start_ts 会把 SI 降级
-        // 成读已提交，破坏 repeatable snapshot 契约（云端功能测试 RMDB-FUNCTIONAL-SEMANTIC）。
+        // 并发控制说明：
+        // MVCC 的写写冲突检测和版本管理由 MvccManager 内部的 version_latch_ 保护，
+        // SSI 的依赖图由 SsiManager 内部的 latch_ 保护。
+        // 两者的锁顺序固定（version_latch_ → ssi latch_），不会产生死锁。
+        // 无需语句级全局串行锁，真正的并发冲突检测由 MVCC No-Wait 策略完成。
 
         // 用于判断是否已经调用了yy_delete_buffer来删除buf
         bool finish_analyze = false;
@@ -460,10 +277,7 @@ void *client_handler(void *sock_fd) {
                     std::shared_ptr<PortalStmt> portalStmt = portal->start(plan, context);
                     portal->run(portalStmt, ql_manager.get(), &txn_id, context);
                     portal->drop();
-
-                    // 显式 COMMIT/ROLLBACK 语句执行后事务已进入终态 → 释放本会话写意向
-                    maybe_release_session_intents();
-
+                    
                     // 如果隔离级别被修改了，更新会话级别
                     session_isolation_level = context->session_isolation_level_;
                 } catch (TransactionAbortException &e) {
@@ -481,8 +295,6 @@ void *client_handler(void *sock_fd) {
                     txn_manager->cleanup_txn(aborted_id);
                     context->txn_ = nullptr;
                     txn_id = INVALID_TXN_ID;
-                    // 事务已中止 → 释放本会话持有的写意向
-                    release_session_intents();
                     // 同步更新会话隔离级别（确保 SET TRANSACTION ISOLATION LEVEL 的效果不因 abort 而丢失）
                     session_isolation_level = context->session_isolation_level_;
                     std::cout << e.GetInfo() << std::endl;
@@ -518,8 +330,6 @@ void *client_handler(void *sock_fd) {
                         txn_manager->cleanup_txn(failed_id);
                         context->txn_ = nullptr;
                         txn_id = INVALID_TXN_ID;
-                        // 事务已回滚 → 释放本会话持有的写意向
-                        release_session_intents();
                     }
 
                     // 将报错信息写入output.txt
@@ -584,12 +394,8 @@ void *client_handler(void *sock_fd) {
             txn_manager->cleanup_txn(finished_txn->get_transaction_id());
             context->txn_ = nullptr;
             txn_id = INVALID_TXN_ID;
-            // 隐式事务自动提交完成 → 释放本会话持有的写意向
-            release_session_intents();
         }
         
-        }  // end text_guard 全局串行化锁作用域（覆盖 refresh+parse+exec+自动提交）
-
         // 释放本次请求创建的 Context（每个请求都 new 一个，必须显式释放）
         delete context;
         context = nullptr;
@@ -609,8 +415,6 @@ void *client_handler(void *sock_fd) {
         txn_manager->cleanup_txn(txn_id);
         txn_id = INVALID_TXN_ID;
     }
-    // 连接关闭：释放该会话可能仍持有的写意向
-    release_session_intents();
 
     // Clear
     std::cout << "Terminating current client_connection..." << std::endl;
@@ -758,25 +562,6 @@ int main(int argc, char **argv) {
         sm_manager->flush_all_pages();
         log_manager->flush_and_sync();
         
-        // 诊断：RMDB_MVCC_STATS=1 时每 5s 打印一次 MVCC 结构规模（脏行/删除集合、
-        // 版本链总数、最长链、水位），用于观察长时负载下补充扫描遍历规模是否无界增长。
-        {
-            static const char *e = getenv("RMDB_MVCC_STATS");
-            if (e != nullptr && e[0] == '1') {
-                std::thread mvcc_monitor([]() {
-                    while (true) {
-                        std::this_thread::sleep_for(std::chrono::seconds(5));
-                        try {
-                            std::cerr << "[MVCC-PERIODIC] "
-                                      << txn_manager->get_mvcc_manager()->debug_stats()
-                                      << std::endl;
-                        } catch (...) { /* 诊断线程不得影响主流程 */ }
-                    }
-                });
-                mvcc_monitor.detach();
-            }
-        }
-
         // 开启服务端，开始接受客户端连接
         start_server();
     } catch (RMDBError &e) {

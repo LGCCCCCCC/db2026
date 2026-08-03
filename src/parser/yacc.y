@@ -28,11 +28,11 @@ TRANSACTION ISOLATION LEVEL SNAPSHOT SERIALIZABLE STATIC_CHECKPOINT
 READ UNCOMMITTED COMMITTED REPEATABLE
 LOAD OUTPUT_FILE OFF
 // non-keywords
-%token LEQ NEQ GEQ T_EOF PARAM
+%token LEQ NEQ GEQ T_EOF
 
 // type-specific tokens
 %token <sv_str> IDENTIFIER VALUE_STRING FILE_PATH
-%token <sv_int> VALUE_INT PARAM
+%token <sv_int> VALUE_INT
 %token <sv_float> VALUE_FLOAT
 %token <sv_bool> VALUE_BOOL
 
@@ -453,12 +453,6 @@ value:
     |   VALUE_BOOL
     {
         $$ = std::make_shared<BoolLit>($1);
-    }
-    |   PARAM
-    {
-        /* 预处理参数占位 $n。仅出现在 PREPARE_SET 的模板 SQL 里；
-           EXEC_BATCH 时由 CloneAstNode 用实参字面量替换，替换后不进入 analyzer。 */
-        $$ = std::make_shared<ParameterRef>($1);
     }
     ;
 
