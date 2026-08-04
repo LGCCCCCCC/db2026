@@ -23,6 +23,8 @@ See the Mulan PSL v2 for more details. */
 #include "replacer/lru_replacer.h"
 #include "replacer/replacer.h"
 
+class LogManager;  // 仅指针引用，用于驱逐前强制 WAL 先行
+
 class BufferPoolManager {
    private:
     size_t pool_size_;      // buffer_pool中可容纳页面的个数，即帧的个数
@@ -32,6 +34,7 @@ class BufferPoolManager {
     DiskManager *disk_manager_;
     Replacer *replacer_;    // buffer_pool的置换策略，当前赛题中为LRU置换策略
     std::mutex latch_;      // 用于共享数据结构的并发控制
+    LogManager *log_manager_ = nullptr;  // 驱逐/刷盘脏页前先刷 WAL（WAL 先行规则）
 
    public:
     BufferPoolManager(size_t pool_size, DiskManager *disk_manager)
@@ -56,6 +59,15 @@ class BufferPoolManager {
         delete[] pages_;
         delete replacer_;
     }
+
+    /**
+     * @description: 注入日志管理器。任何脏页写盘（驱逐/显式刷盘）前必须先调用
+     * log_manager_->flush_log_to_disk()，把内存日志缓冲写入 OS 文件缓存，
+     * 保证"日志先于数据页落盘"（WAL 先行规则）：
+     * 否则 SIGKILL 后数据页已在磁盘而对应 WAL 日志随进程内存丢失，
+     * 恢复时无法 undo/redo，导致未提交修改生效（少行/残留）。
+     */
+    void set_log_manager(LogManager *log_manager) { log_manager_ = log_manager; }
 
     /**
      * @description: 将目标页面标记为脏页

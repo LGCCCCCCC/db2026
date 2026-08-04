@@ -242,6 +242,11 @@ void RecoveryManager::analyze() {
             break;
         }
 
+        // 记录日志中出现过的最大事务 ID（供重启后推进事务 ID 计数器，避免 ID 复用）
+        if (header.log_tid_ > max_txn_id_) {
+            max_txn_id_ = header.log_tid_;
+        }
+
         switch (header.log_type_) {
             case LogType::begin:
                 undo_list_.insert(header.log_tid_);
@@ -251,7 +256,14 @@ void RecoveryManager::analyze() {
                 redo_list_.insert(header.log_tid_);
                 break;
             case LogType::ABORT:
-                undo_list_.erase(header.log_tid_);
+                // 关键修复：已 abort 的事务不能从 undo_list_ 中移除。
+                // 事务 abort 时，物理回滚只发生在内存（buffer pool）中；若回滚后的
+                // 脏页在崩溃（SIGKILL）前未被驱逐落盘，磁盘上仍保留该事务的物理效果
+                // （如被 DELETE 删除的行、被 INSERT 插入的行）。ABORT 日志只证明
+                // "该事务未提交"，不证明"回滚已持久化"。
+                // ARIES 语义：只要没有 COMMIT 日志，undo 阶段就必须撤销该事务的
+                // 全部效果。undo 各分支（INSERT/DELETE/UPDATE）均按 slot 当前状态
+                // 幂等执行，重复撤销已回滚的事务是安全的。
                 break;
             case LogType::CHECKPOINT:
                 break;

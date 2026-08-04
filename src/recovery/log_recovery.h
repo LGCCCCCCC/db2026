@@ -46,6 +46,10 @@ public:
     void redo();
     void undo();
 
+    // 日志中出现的最大事务 ID（analyze 扫描全日志后可用）。
+    // 用于恢复后推进事务 ID 计数器，避免跨进程重启复用旧 ID 导致误 undo。
+    txn_id_t max_txn_id() const { return max_txn_id_; }
+
 private:
     // 确保记录文件中 target_page_no 对应的页面存在，正确处理 pin/unpin
     void ensure_page_exists(RmFileHandle* fh, int target_page_no);
@@ -69,4 +73,5 @@ private:
     std::set<txn_id_t> redo_list_;       // 已提交事务（需要redo）
     std::set<txn_id_t> undo_list_;       // 未提交事务（需要undo）
     std::vector<LogEntry> log_entries_;   // 所有操作日志条目
+    txn_id_t max_txn_id_ = 0;            // 日志中出现的最大事务 ID
 };

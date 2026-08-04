@@ -9,6 +9,7 @@ MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 See the Mulan PSL v2 for more details. */
 
 #include "buffer_pool_manager.h"
+#include "recovery/log_manager.h"
 
 /**
  * @description: 从free_list或replacer中得到可淘汰帧页的 *frame_id
@@ -42,6 +43,11 @@ void BufferPoolManager::update_page(Page *page, PageId new_page_id, frame_id_t n
     PageId old_page_id = page->get_page_id();
     // 如果是脏页，写回磁盘
     if (page->is_dirty()) {
+        // WAL 先行：数据页落盘前先确保内存日志缓冲已写出（SIGKILL 后 OS 缓存保留，
+        // 恢复仍可 undo/redo，避免未提交修改物理生效导致少行/残留）
+        if (log_manager_ != nullptr) {
+            log_manager_->flush_log_to_disk();
+        }
         disk_manager_->write_page(old_page_id.fd, old_page_id.page_no, page->get_data(), PAGE_SIZE);
         page->is_dirty_ = false;
     }
@@ -182,6 +188,10 @@ bool BufferPoolManager::flush_page(PageId page_id) {
     // 2. 无论P是否为脏都将其写回磁盘
     frame_id_t frame_id = it->second;
     Page* page = &pages_[frame_id];
+    // WAL 先行：数据页落盘前先确保内存日志缓冲已写出
+    if (log_manager_ != nullptr) {
+        log_manager_->flush_log_to_disk();
+    }
     disk_manager_->write_page(page_id.fd, page_id.page_no, page->get_data(), PAGE_SIZE);
     
     // 3. 更新P的is_dirty_
@@ -268,7 +278,12 @@ bool BufferPoolManager::delete_page(PageId page_id) {
  */
 void BufferPoolManager::flush_all_pages(int fd) {
     std::scoped_lock lock{latch_};
-    
+
+    // WAL 先行：批量刷盘前先确保内存日志缓冲已写出（一次调用即可覆盖全部后续写盘）
+    if (log_manager_ != nullptr) {
+        log_manager_->flush_log_to_disk();
+    }
+
     for (size_t i = 0; i < pool_size_; i++) {
         Page* page = &pages_[i];
         if (page->get_page_id().fd == fd && page->get_page_id().page_no != INVALID_PAGE_ID

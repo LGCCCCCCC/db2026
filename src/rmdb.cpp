@@ -511,6 +511,9 @@ void start_server() {
 }
 
 int main(int argc, char **argv) {
+    // WAL 先行：数据页驱逐/刷盘前必须先刷日志缓冲，注入日志管理器
+    buffer_pool_manager->set_log_manager(log_manager.get());
+
     if (argc != 2) {
         // 需要指定数据库名称
         std::cerr << "Usage: " << argv[0] << " <database>" << std::endl;
@@ -546,6 +549,13 @@ int main(int argc, char **argv) {
         recovery->analyze();
         recovery->redo();
         recovery->undo();
+
+        // 事务 ID 跨进程重启复用：每进程计数器都从 1 开始，而恢复扫描的是跨多个
+        // 进程运行累积的整个日志文件。若本次运行存在未提交/未 abort 的事务恰好复用
+        // 了旧进程已提交事务（如 LOAD 批次）的 ID，undo 会把旧进程的日志一并撤销，
+        // 导致整批数据被误删（本地 crash_del_probe 复现：两个 5 万行 LOAD 批次消失）。
+        // 修复：恢复完成后把事务 ID 计数器推进到日志中最大 ID 之后，保证全局唯一。
+        txn_manager->set_next_txn_id(recovery->max_txn_id() + 1);
 
         // 说明：索引已在 redo/undo 阶段随数据同步维护（见 log_recovery.cpp 的
         // insert_into_indexes / delete_from_indexes），无需在恢复后做全量重建。

@@ -69,6 +69,11 @@ public:
 
     void set_concurrency_mode(ConcurrencyMode concurrency_mode) { concurrency_mode_ = concurrency_mode; }
 
+    // 设置下一个事务 ID 起点。恢复完成后由启动流程调用，把计数器推进到
+    // 日志中最大 ID 之后，避免跨进程重启复用旧 ID（复用会导致恢复误 undo
+    // 旧进程已提交的日志，如 LOAD 批次被整批撤销）。
+    void set_next_txn_id(txn_id_t v) { next_txn_id_.store(v); }
+
     LockManager* get_lock_manager() { return lock_manager_; }
 
     // 语句级并发控制串行锁（仅 MVCC：SI/SER 使用）。
