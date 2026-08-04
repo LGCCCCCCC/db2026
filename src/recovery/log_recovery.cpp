@@ -435,9 +435,28 @@ void RecoveryManager::undo() {
                     auto* fh = sm_manager_->fhs_.at(tab_name).get();
                     ensure_page_exists(fh, log_rec.rid_.page_no);
                     if (!is_record_safe(buffer_pool_manager_, fh, log_rec.rid_)) {
+                        // 原 slot 仍空闲：恢复原位置
                         fh->insert_record(log_rec.rid_, log_rec.delete_value_.data);
                         insert_into_indexes(sm_manager_, tab_name,
                                             log_rec.rid_, log_rec.delete_value_.data);
+                    } else {
+                        // 原 slot 被占用：很可能是"未提交 DELETE 释放的 slot 已被其它
+                        // 已提交 INSERT 复用"。该事务的删除必须撤销 —— 被删除的已提交行
+                        // 必须恢复，否则恢复后 COUNT 少 1、关键点查询返回 0 行。
+                        // 若当前占用者正是被删除的记录本身（物理删除未落盘），数据已恢复，
+                        // 只需幂等补齐索引；否则将其恢复到新的空闲 slot（不能覆盖已提交行）。
+                        auto cur = fh->get_record(log_rec.rid_, nullptr);
+                        size_t rec_size = fh->get_file_hdr().record_size;
+                        if (cur == nullptr ||
+                            std::memcmp(cur->data, log_rec.delete_value_.data, rec_size) != 0) {
+                            Rid new_rid = fh->insert_record(log_rec.delete_value_.data, nullptr);
+                            insert_into_indexes(sm_manager_, tab_name,
+                                                new_rid, log_rec.delete_value_.data);
+                        } else {
+                            // 记录已在原位置，补齐可能缺失的索引项（幂等）
+                            insert_into_indexes(sm_manager_, tab_name,
+                                                log_rec.rid_, log_rec.delete_value_.data);
+                        }
                     }
                     break;
                 }
