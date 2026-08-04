@@ -67,46 +67,34 @@ class IndexScanExecutor : public AbstractExecutor {
     constexpr static float float_max_ = FLT_MAX;
     
     // 根据不同的列值类型设置不同的最大值
-    // 注意：index_meta_.cols[i].offset 是【表记录布局】偏移，不是索引键布局偏移。
-    // 索引键按索引列序在 key 头部顺序排布（0,len0,len0+len1,...），此处必须用
-    // 累计键偏移写入，否则会用表偏移把已填充的前缀列覆盖成极值，导致
-    // lower/upper_bound 退化为全树范围（部分前缀条件查询扫描整树）。
     void set_remaining_all_max(int last_idx, char*& key) {
-        int key_off = 0;
-        for (size_t i = 0; i < index_meta_.cols.size(); ++i) {
+        for (size_t i = last_idx; i < index_meta_.cols.size(); ++i) {
             auto& col = index_meta_.cols[i];
-            if ((int)i >= last_idx) {
-                if (col.type == TYPE_INT) {
-                    memcpy(key + key_off, &int_max_, sizeof(int));
-                } else if (col.type == TYPE_FLOAT) {
-                    memcpy(key + key_off, &float_max_, sizeof(float));
-                } else if (col.type == TYPE_STRING) {
-                    memset(key + key_off, 0xff, col.len);
-                } else {
-                    throw InternalError("Unexpected data type！");
-                }
+            if (col.type == TYPE_INT) {
+                memcpy(key + col.offset, &int_max_, sizeof(int));
+            } else if (col.type == TYPE_FLOAT) {
+                memcpy(key + col.offset, &float_max_, sizeof(float));
+            } else if (col.type == TYPE_STRING) {
+                memset(key + col.offset, 0xff, col.len);
+            } else {
+                throw InternalError("Unexpected data type！");
             }
-            key_off += col.len;
         }
     }
     
     // 根据不同的列值类型设置不同的最小值
     void set_remaining_all_min(int last_idx, char*& key) {
-        int key_off = 0;
-        for (size_t i = 0; i < index_meta_.cols.size(); ++i) {
+        for (size_t i = last_idx; i < index_meta_.cols.size(); ++i) {
             auto& col = index_meta_.cols[i];
-            if ((int)i >= last_idx) {
-                if (col.type == TYPE_INT) {
-                    memcpy(key + key_off, &int_min_, sizeof(int));
-                } else if (col.type == TYPE_FLOAT) {
-                    memcpy(key + key_off, &float_min_, sizeof(float));
-                } else if (col.type == TYPE_STRING) {
-                    memset(key + key_off, 0, col.len);
-                } else {
-                    throw InternalError("Unexpected data type！");
-                }
+            if (col.type == TYPE_INT) {
+                memcpy(key + col.offset, &int_min_, sizeof(int));
+            } else if (col.type == TYPE_FLOAT) {
+                memcpy(key + col.offset, &float_min_, sizeof(float));
+            } else if (col.type == TYPE_STRING) {
+                memset(key + col.offset, 0, col.len);
+            } else {
+                throw InternalError("Unexpected data type！");
             }
-            key_off += col.len;
         }
     }
     

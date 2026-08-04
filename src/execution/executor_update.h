@@ -102,8 +102,18 @@ class UpdateExecutor : public AbstractExecutor {
             // Copy old record
             memcpy(new_rec.data, rec->data, fh_->get_file_hdr().record_size);
             
-            // （旧索引键的删除已移到 update_record + WAL 之后，见下方 "Update index"，
-            //   确保任何脏页落盘前其 WAL 记录已写入日志缓冲）
+            // Update index: delete old key
+            for (auto &index : tab_.indexes) {
+                auto ih = sm_manager_->ihs_.at(sm_manager_->get_ix_manager()->get_index_name(tab_name_, index.cols)).get();
+                char* old_key = new char[index.col_tot_len];
+                int offset = 0;
+                for (size_t i = 0; i < index.col_num; ++i) {
+                    memcpy(old_key + offset, rec->data + index.cols[i].offset, index.cols[i].len);
+                    offset += index.cols[i].len;
+                }
+                ih->delete_entry(old_key, context_->txn_);
+                delete[] old_key;
+            }
             
             // Apply set clauses
             for (auto &set_clause : set_clauses_) {
@@ -207,20 +217,6 @@ class UpdateExecutor : public AbstractExecutor {
             }
             fh_->update_record(rid, new_rec.data, context_);
 
-            // WAL: 写UPDATE日志（commit时统一刷盘）。
-            // 【顺序要求】必须在后续索引维护（会 fetch 页面并可能驱逐脏页）之前写入日志缓冲：
-            // 数据页此刻已被 update_record 弄脏，索引页此前/此后也会被弄脏；若 WAL 记录
-            // 尚未进缓冲而脏页先落盘，崩溃后更新无法被 redo/undo（数据与索引不一致）。
-            // 提前写日志 + BPM 的写前屏障可彻底关闭此窗口。
-            if (context_ != nullptr && context_->log_mgr_ != nullptr && context_->txn_ != nullptr) {
-                RmRecord old_rec_copy(*rec);
-                UpdateLogRecord log_rec(context_->txn_->get_transaction_id(), 
-                                       old_rec_copy, new_rec, rid, tab_name_);
-                log_rec.prev_lsn_ = context_->txn_->get_prev_lsn();
-                lsn_t lsn = context_->log_mgr_->add_log_to_buffer(&log_rec);
-                context_->txn_->set_prev_lsn(lsn);
-            }
-
             // SSI: 检查更新是否与其他事务的读产生 rw 反依赖（仅 SER 级别）
             // UPDATE 需要同时检查更新前的旧记录和更新后的新记录
             if (context_ != nullptr && context_->ssi_mgr_ != nullptr && context_->txn_ != nullptr &&
@@ -241,19 +237,6 @@ class UpdateExecutor : public AbstractExecutor {
                     throw TransactionAbortException(context_->txn_->get_transaction_id(),
                                                     AbortReason::SSI_DANGEROUS_STRUCTURE);
                 }
-            }
-            
-            // Update index: delete old key（在 WAL 写入之后执行，所有脏页落盘前日志已进缓冲）
-            for (auto &index : tab_.indexes) {
-                auto ih = sm_manager_->ihs_.at(sm_manager_->get_ix_manager()->get_index_name(tab_name_, index.cols)).get();
-                char* old_key = new char[index.col_tot_len];
-                int offset = 0;
-                for (size_t i = 0; i < index.col_num; ++i) {
-                    memcpy(old_key + offset, rec->data + index.cols[i].offset, index.cols[i].len);
-                    offset += index.cols[i].len;
-                }
-                ih->delete_entry(old_key, context_->txn_);
-                delete[] old_key;
             }
             
             // Update index: insert new key
@@ -287,7 +270,15 @@ class UpdateExecutor : public AbstractExecutor {
                 }
             }
             
-            // WAL 记录已在 update_record 之后、索引维护之前写入（见上方）
+            // WAL: 写UPDATE日志（commit时统一刷盘）
+            if (context_ != nullptr && context_->log_mgr_ != nullptr && context_->txn_ != nullptr) {
+                RmRecord old_rec_copy(*rec);
+                UpdateLogRecord log_rec(context_->txn_->get_transaction_id(), 
+                                       old_rec_copy, new_rec, rid, tab_name_);
+                log_rec.prev_lsn_ = context_->txn_->get_prev_lsn();
+                lsn_t lsn = context_->log_mgr_->add_log_to_buffer(&log_rec);
+                context_->txn_->set_prev_lsn(lsn);
+            }
         }
         return nullptr;
     }

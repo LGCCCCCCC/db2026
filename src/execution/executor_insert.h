@@ -90,18 +90,6 @@ class InsertExecutor : public AbstractExecutor {
             ~PublishGuard() { if (armed) fh->publish_insert(*rid); }
         } publish_guard{fh_, &rid_, mvcc_mode};
         
-        // WAL: 写INSERT日志（commit时统一刷盘）。
-        // 【顺序要求】必须在任何可能驱逐缓冲页的后续 fetch（如索引插入）之前写入日志缓冲：
-        // 数据页此刻已被 insert_record 弄脏并 unpin，若先做索引插入，其内部 fetch_page 可能
-        // 把该数据页当 LRU victim 写盘，而 WAL 记录尚未进缓冲 —— 崩溃后数据页残留日志里
-        // 没有的改动，恢复无法撤销（幽灵行）。提前写日志 + BPM 的写前屏障可彻底关闭此窗口。
-        if (context_->log_mgr_ != nullptr && context_->txn_ != nullptr) {
-            InsertLogRecord log_rec(context_->txn_->get_transaction_id(), rec, rid_, tab_name_);
-            log_rec.prev_lsn_ = context_->txn_->get_prev_lsn();
-            lsn_t lsn = context_->log_mgr_->add_log_to_buffer(&log_rec);
-            context_->txn_->set_prev_lsn(lsn);
-        }
-        
         // Insert into index
         for(size_t i = 0; i < tab_.indexes.size(); ++i) {
             auto& index = tab_.indexes[i];
@@ -163,14 +151,10 @@ class InsertExecutor : public AbstractExecutor {
         }
         
         // MVCC: 创建新版本（在记录写操作之前，保证 abort 时版本链也会被清理）
-        // register_dirty=false：INSERT 行的索引项已写入 B+ 树，索引流自身能完成快照
-        // 可见性判定，无需补充扫描；不登记可避免 order_line/orders/new_orders 等
-        // 只插不更新的表在持续负载下 dirty_rids_ 无界膨胀（见 MvccManager::create_version）。
         if (context_->mvcc_mgr_ != nullptr && context_->txn_ != nullptr &&
             is_mvcc_level(context_->txn_->get_isolation_level())) {
             context_->mvcc_mgr_->create_version(tab_name_, rid_, rec,
-                                                 context_->txn_->get_transaction_id(),
-                                                 /*register_dirty=*/false);
+                                                 context_->txn_->get_transaction_id());
         }
         
         // 记录写操作到事务（用于回滚）— 必须在 SSI 检测之前，确保 abort 时能回滚物理插入
@@ -198,7 +182,13 @@ class InsertExecutor : public AbstractExecutor {
             }
         }
         
-        // WAL 记录已在索引插入之前写入（见上方），避免索引/数据页先于日志落盘。
+        // WAL: 写INSERT日志（commit时统一刷盘）
+        if (context_->log_mgr_ != nullptr && context_->txn_ != nullptr) {
+            InsertLogRecord log_rec(context_->txn_->get_transaction_id(), rec, rid_, tab_name_);
+            log_rec.prev_lsn_ = context_->txn_->get_prev_lsn();
+            lsn_t lsn = context_->log_mgr_->add_log_to_buffer(&log_rec);
+            context_->txn_->set_prev_lsn(lsn);
+        }
         
         return nullptr;
     }
