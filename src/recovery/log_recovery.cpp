@@ -312,6 +312,18 @@ void RecoveryManager::redo() {
                     if (!is_record_safe(buffer_pool_manager_, fh, log_rec.rid_)) {
                         // slot 空闲：执行数据插入
                         fh->insert_record(log_rec.rid_, log_rec.insert_value_.data);
+                    } else {
+                        // slot 已占用：若当前记录不是本日志插入的记录（说明该 slot 在
+                        // 崩溃前被某未提交事务的写入占用、随后被释放又复用），
+                        // 已提交的插入必须获胜——覆盖旧记录并清理其索引项，
+                        // 否则已提交行会因 redo 跳过而丢失。
+                        auto cur = fh->get_record(log_rec.rid_, nullptr);
+                        if (cur != nullptr &&
+                            std::memcmp(cur->data, log_rec.insert_value_.data,
+                                        fh->get_file_hdr().record_size) != 0) {
+                            delete_from_indexes(sm_manager_, tab_name, cur->data);
+                            fh->update_record(log_rec.rid_, log_rec.insert_value_.data, nullptr);
+                        }
                     }
                     // 无论 slot 是否有记录，都尝试维护索引
                     // （索引 insert_entry 在 key 重复时幂等安全，处理数据已持久化但索引丢失的情况）
@@ -395,10 +407,21 @@ void RecoveryManager::undo() {
                     if (!sm_manager_->db_.is_table(tab_name)) break;
 
                     auto* fh = sm_manager_->fhs_.at(tab_name).get();
-                    // 无论 slot 是否存在，都清理索引（幂等安全）
-                    delete_from_indexes(sm_manager_, tab_name, log_rec.insert_value_.data);
+                    // 仅当 slot 中当前记录正是本事务插入的记录时才撤销（删除）：
+                    // 若 slot 已被其它（已提交）事务复用，删除会误伤已提交行，
+                    // 这正是云端"关键点查询返回 0 行"（SQL result shape mismatch）的根因。
                     if (is_record_safe(buffer_pool_manager_, fh, log_rec.rid_)) {
-                        fh->delete_record(log_rec.rid_, nullptr);
+                        auto cur = fh->get_record(log_rec.rid_, nullptr);
+                        if (cur != nullptr &&
+                            std::memcmp(cur->data, log_rec.insert_value_.data,
+                                        fh->get_file_hdr().record_size) == 0) {
+                            delete_from_indexes(sm_manager_, tab_name, log_rec.insert_value_.data);
+                            fh->delete_record(log_rec.rid_, nullptr);
+                        } else {
+                            // slot 被复用：清理本事务可能残留的悬挂索引项（key 唯一，
+                            // 不可能与复用记录同 key），但不动数据记录。
+                            delete_from_indexes(sm_manager_, tab_name, log_rec.insert_value_.data);
+                        }
                     }
                     break;
                 }
@@ -426,11 +449,19 @@ void RecoveryManager::undo() {
                     if (!sm_manager_->db_.is_table(tab_name)) break;
 
                     auto* fh = sm_manager_->fhs_.at(tab_name).get();
+                    // 仅当 slot 当前记录仍是本事务写入的 new_value 时才恢复旧值；
+                    // 已是 old_value → 重复撤销，幂等跳过；被其它记录占用 → slot 复用，跳过。
                     if (is_record_safe(buffer_pool_manager_, fh, log_rec.rid_)) {
-                        delete_from_indexes(sm_manager_, tab_name, log_rec.new_value_.data);
-                        fh->update_record(log_rec.rid_, log_rec.old_value_.data, nullptr);
-                        insert_into_indexes(sm_manager_, tab_name,
-                                            log_rec.rid_, log_rec.old_value_.data);
+                        auto cur = fh->get_record(log_rec.rid_, nullptr);
+                        if (cur != nullptr) {
+                            size_t rec_size = fh->get_file_hdr().record_size;
+                            if (std::memcmp(cur->data, log_rec.new_value_.data, rec_size) == 0) {
+                                delete_from_indexes(sm_manager_, tab_name, log_rec.new_value_.data);
+                                fh->update_record(log_rec.rid_, log_rec.old_value_.data, nullptr);
+                                insert_into_indexes(sm_manager_, tab_name,
+                                                    log_rec.rid_, log_rec.old_value_.data);
+                            }
+                        }
                     }
                     break;
                 }
