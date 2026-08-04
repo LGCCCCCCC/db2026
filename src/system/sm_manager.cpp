@@ -112,6 +112,15 @@ void SmManager::open_db(const std::string& db_name) {
         // 打开表上的所有索引文件
         for (auto &index : tab.indexes) {
             auto index_name = ix_manager_->get_index_name(tab.name, index.cols);
+            // 无检查点（db.log.ckpt 不存在）→ 恢复将重放整个 WAL 重建索引。
+            // 旧索引树可能是崩溃时"父节点已刷盘、子节点尚未落盘"的不完整状态，
+            // redo 重放期间沿树导航会撞上空白页导致 find_child 断言崩溃（SIGABRT）。
+            // 因此在打开前直接把索引文件重建为空树，由 redo 全量重放逐条重建。
+            if (!disk_manager_->is_file(CHECKPOINT_META_NAME) &&
+                ix_manager_->exists(tab.name, index.cols)) {
+                ix_manager_->destroy_index(tab.name, index.cols);
+                ix_manager_->create_index(tab.name, index.cols);
+            }
             ihs_.emplace(index_name, ix_manager_->open_index(tab.name, index.cols));
         }
     }

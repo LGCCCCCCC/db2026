@@ -10,6 +10,8 @@ See the Mulan PSL v2 for more details. */
 
 #include "ix_index_handle.h"
 
+#include <algorithm>
+
 #include "ix_scan.h"
 
 /**
@@ -203,9 +205,15 @@ IxIndexHandle::IxIndexHandle(DiskManager *disk_manager, BufferPoolManager *buffe
     file_hdr_ = new IxFileHdr();
     file_hdr_->deserialize(buf);
     
-    // disk_manager管理的fd对应的文件中，设置从file_hdr_->num_pages开始分配page_no
-    int now_page_no = disk_manager_->get_fd2pageno(fd);
-    disk_manager_->set_fd2pageno(fd, now_page_no + 1);
+    // 崩溃恢复的关键：fd2pageno 是纯内存计数器，进程重启后归零。
+    // 若恢复后仍从 0/1 开始分配页号，redo 重放索引插入触发分裂时，
+    // 新节点会复用磁盘上已有的 B+ 树节点页（页1叶子链表头、页2根节点、
+    // 以及所有既有数据页），父节点 child 指针被打乱 → find_child 断言失败
+    // （SIGABRT，即"中断数据库后直接重启"的崩溃）。因此分配起点取
+    // "磁盘上既有树的实际范围"：max(文件头记录的 num_pages, 物理文件页数)，
+    // 保证新分配的节点永远落在既有数据之外。
+    int physical_pages = disk_manager_->get_file_size(disk_manager_->get_file_name(fd)) / PAGE_SIZE;
+    disk_manager_->set_fd2pageno(fd, std::max(file_hdr_->num_pages_, physical_pages));
 }
 
 /**
@@ -797,7 +805,24 @@ IxNodeHandle *IxIndexHandle::create_node() {
     // 从3开始分配page_no，第一次分配之后，new_page_id.page_no=3，file_hdr_.num_pages=4
     Page *page = buffer_pool_manager_->new_page(&new_page_id);
     node = new IxNodeHandle(file_hdr_, page);
+
+    // 新节点立即落盘 + 同步索引文件头（page 0）：
+    // 1) 保证任何已被刷盘的节点引用的子节点都存在于物理文件——崩溃后 redo 导航
+    //    绝不会遇到"父节点指向但磁盘缺失"的空白页（否则会把零页当内部节点继续下钻）；
+    // 2) 文件头 num_pages 随分配持久化，配合构造函数中 max(num_pages, 物理页数)
+    //    的分配起点，重启后新节点永远落在既有节点范围之外。
+    buffer_pool_manager_->flush_page(new_page_id);
+    flush_file_hdr();
+
     return node;
+}
+
+void IxIndexHandle::flush_file_hdr() {
+    int len = file_hdr_->tot_len_;
+    char* buf = new char[len];
+    file_hdr_->serialize(buf);
+    disk_manager_->write_page(fd_, IX_FILE_HDR_PAGE, buf, len);
+    delete[] buf;
 }
 
 /**

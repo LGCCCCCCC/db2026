@@ -175,6 +175,11 @@ class IxIndexHandle {
 
     int GetFd() const { return fd_; }
 
+    // 持久化索引文件头（page 0），记录 num_pages_ 等字段。
+    // 每次 create_node() 分配新页后调用，保证崩溃后重启时
+    // 分配起点（构造函数中 max(num_pages_, 物理页数)）始终落在既有树之外。
+    void flush_file_hdr();
+
     // for search
     bool get_value(const char *key, std::vector<Rid> *result, Transaction *transaction);
 

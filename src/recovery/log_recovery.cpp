@@ -101,6 +101,7 @@ static void delete_from_indexes(SmManager* sm_manager,
 // 确保 target_page_no 对应的页面已存在，正确处理 pin/unpin
 // ============================================================
 void RecoveryManager::ensure_page_exists(RmFileHandle* fh, int target_page_no) {
+    bool created = false;
     while (target_page_no >= fh->get_file_hdr().num_pages) {
         // create_new_page_handle 内部调用 new_page，pin_count=1，
         // 必须手动 unpin，否则 buffer pool 耗尽后 new_page 返回 nullptr 崩溃
@@ -108,8 +109,14 @@ void RecoveryManager::ensure_page_exists(RmFileHandle* fh, int target_page_no) {
         int new_page_no = ph.page->get_page_id().page_no;
         int fd = fh->GetFd();
         buffer_pool_manager_->unpin_page(PageId{fd, new_page_no}, true);
+        created = true;
     }
-    fh->flush_file_hdr();
+    // 仅当实际新建了页时才刷文件头。原先每条 INSERT 日志都无条件 flush_file_hdr()，
+    // 无检查点全量重放 60 万条日志时会产生 60 万次小写入（每次 lseek+write），
+    // 在慢盘/virtiofs 上会拖垮 90 秒重启预算。未建页时文件头未变化，无需刷写。
+    if (created) {
+        fh->flush_file_hdr();
+    }
 }
 
 // ============================================================

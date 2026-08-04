@@ -66,6 +66,7 @@ class SmManager {
         // 刷新所有索引文件
         for (auto& [ix_name, ih] : ihs_) {
             (void)ix_name;
+            ih->flush_file_hdr();
             buffer_pool_manager_->flush_all_pages(ih->GetFd());
         }
         // 刷新元数据
