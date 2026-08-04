@@ -50,6 +50,38 @@ void LogManager::flush_log_to_disk() {
     }
 }
 
+int LogManager::write_checkpoint_log() {
+    std::unique_lock<std::mutex> lock(latch_);
+
+    // (1) 先把日志缓冲区已有内容刷盘（含其它事务尚未刷出的记录）
+    if (log_buffer_.offset_ > 0) {
+        disk_manager_->write_log(log_buffer_.buffer_, log_buffer_.offset_);
+        persist_lsn_ = global_lsn_ - 1;
+        log_buffer_.offset_ = 0;
+    }
+
+    // (2) 记录 CHECKPOINT 日志写入前的文件偏移。此刻持有 latch_，
+    //     所有日志文件的写入（write_log 的 SEEK_END + write）都在锁内进行，
+    //     因此该偏移稳定，不会与并发事务的追加交错。
+    int ckpt_log_offset = disk_manager_->get_log_file_size();
+
+    // (3) 写 CHECKPOINT 日志记录并立刻刷盘（该记录长度固定为 LOG_HEADER_SIZE）
+    CheckpointLogRecord ckpt_log;
+    ckpt_log.lsn_ = global_lsn_++;
+    ckpt_log.log_tid_ = INVALID_TXN_ID;
+    ckpt_log.prev_lsn_ = INVALID_LSN;
+    ckpt_log.serialize(log_buffer_.buffer_ + log_buffer_.offset_);
+    log_buffer_.offset_ += ckpt_log.log_tot_len_;
+    disk_manager_->write_log(log_buffer_.buffer_, log_buffer_.offset_);
+    persist_lsn_ = global_lsn_ - 1;
+    log_buffer_.offset_ = 0;
+
+    // CHECKPOINT 记录本身无需 fdatasync：只有 db.log.ckpt 写入成功之后恢复才
+    // 会使用新起点，而该文件的写入发生在 flush_all_pages 之后（见执行端时序）。
+
+    return ckpt_log_offset + ckpt_log.log_tot_len_;
+}
+
 /**
  * @description: 把日志缓冲区写出并对 WAL 执行 fdatasync。
  * COMMIT 成功应答前必须调用，确保 commit record 已被同一 ACK 窗口内的
