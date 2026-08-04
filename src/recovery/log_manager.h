@@ -434,13 +434,6 @@ public:
     
     lsn_t add_log_to_buffer(LogRecord* log_record);
     void flush_log_to_disk();
-    // 原子完成静态检查点的日志侧工作：在持有 latch_ 期间完成
-    // "刷日志缓冲 → 记录写入前偏移 → 写入并刷盘 CHECKPOINT 记录"，
-    // 返回 CHECKPOINT 记录之后的偏移（恢复时从此处开始扫描）。
-    // 必须在锁内完成三步：否则并发事务在"读偏移"与"写 CHECKPOINT 记录"
-    // 之间追加日志，会使返回的偏移指向某条日志记录中间，
-    // 恢复时 analyze 从错误偏移解析失败、丢日志。
-    int write_checkpoint_log();
     // 把日志缓冲区写出并对 WAL 执行 fdatasync（COMMIT 应答前必须调用）。
     // 决赛持久化审计契约：先正字节写入，再同步同一存储对象。
     void flush_and_sync();

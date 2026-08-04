@@ -163,20 +163,28 @@ void QlManager::run_cmd_utility(std::shared_ptr<Plan> plan, txn_id_t *txn_id, Co
             {
                 // 创建静态检查点（静态检查点要求无活跃事务，此处直接执行）
                 if (context->log_mgr_ != nullptr) {
-                    // (1)(2)(3) 原子完成：刷日志缓冲 → 记录 CHECKPOINT 写入前偏移
-                    // → 写入并刷盘 CHECKPOINT 记录，返回检查点之后的偏移（恢复起点）。
-                    // 必须整体持日志锁：否则并发事务在"读偏移"与"写 CHECKPOINT 记录"
-                    // 之间追加日志，会使返回的偏移指向某条日志记录中间，
-                    // 恢复时 analyze 从错误偏移解析失败、丢日志。
-                    int after_ckpt_offset = context->log_mgr_->write_checkpoint_log();
-
+                    // (1) 先把日志缓冲区已有内容刷盘
+                    context->log_mgr_->flush_log_to_disk();
+                    
+                    // (2) 记录 CHECKPOINT 日志写入前的文件偏移
+                    //     此偏移即为本次检查点在日志文件中的起始位置
+                    int ckpt_log_offset = sm_manager_->get_disk_manager()->get_log_file_size();
+                    
+                    // (3) 写 CHECKPOINT 日志记录并立刻刷盘
+                    CheckpointLogRecord ckpt_log;
+                    context->log_mgr_->add_log_to_buffer(&ckpt_log);
+                    context->log_mgr_->flush_log_to_disk();
+                    
                     // (4) 将所有缓冲池中的脏页刷入磁盘
                     sm_manager_->flush_all_pages();
-
-                    // (5) 把检查点日志之后的偏移写入重启文件（db.log.ckpt）
+                    
+                    // (5) 把检查点日志的起始偏移写入重启文件（db.log.ckpt）
                     //     恢复时从此偏移开始扫描，跳过 CHECKPOINT 记录本身后继续
                     std::ofstream ckpt_file(CHECKPOINT_META_NAME, std::ios::trunc);
                     if (ckpt_file.is_open()) {
+                        // 保存 CHECKPOINT 日志之后的偏移（即下一条日志的起始位置）
+                        // 因为静态检查点时无活跃事务，从该点之后开始扫描即可
+                        int after_ckpt_offset = ckpt_log_offset + LOG_HEADER_SIZE;
                         ckpt_file << after_ckpt_offset;
                         ckpt_file.close();
                     }
@@ -401,23 +409,6 @@ void QlManager::run_load(std::shared_ptr<LoadPlan> plan, Context *context, txn_i
             if (txn_id != nullptr) {
                 *txn_id = context->txn_->get_transaction_id();
             }
-        }
-    }
-
-    // 装载结束后：提交剩余不足一批（< LOAD_BATCH_ROWS）的行。
-    // 否则这批插入会留在未提交事务中，崩溃恢复时被 undo 物理删除；
-    // 提前在装载语句内提交并 fdatasync，可消除"语句返回后、execute_core
-    // 自动提交前被 SIGKILL"的丢行窗口。与分批提交保持一致的收尾方式。
-    if (context->txn_ != nullptr) {
-        txn_id_t done_id = context->txn_->get_transaction_id();
-        txn_mgr_->commit(context->txn_, context->log_mgr_);
-        txn_mgr_->cleanup_txn(done_id);
-        // 开启新事务承接后续语句（与分批提交一致），保持与原会话相同的隔离级别
-        context->txn_ = txn_mgr_->begin(nullptr, context->log_mgr_);
-        context->txn_->set_txn_mode(false);
-        context->txn_->set_isolation_level(context->session_isolation_level_);
-        if (txn_id != nullptr) {
-            *txn_id = context->txn_->get_transaction_id();
         }
     }
 

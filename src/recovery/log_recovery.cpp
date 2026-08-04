@@ -176,50 +176,7 @@ void RecoveryManager::analyze() {
     // 把日志一次性读入内存，后续 analyze/redo/undo 都直接在内存上定位
     load_log_into_memory(start_offset);
 
-    // 检查 offset 处是否是一条结构合法的日志记录头：
-    // log_type 取值合法 + 记录总长合理 + 整条记录完整落在日志镜像内。
-    auto is_valid_header_at = [&](int offset) -> bool {
-        const char* header_buf = log_at(offset, LOG_HEADER_SIZE);
-        if (header_buf == nullptr) return false;
-        LogRecord header;
-        header.deserialize(header_buf);
-        if (header.log_tot_len_ < LOG_HEADER_SIZE ||
-            header.log_tot_len_ > LOG_BUFFER_SIZE) return false;
-        if (header.log_type_ < LogType::UPDATE ||
-            header.log_type_ > LogType::CHECKPOINT) return false;
-        if (log_at(offset, header.log_tot_len_) == nullptr) return false;
-        return true;
-    };
-
     int offset = start_offset;
-
-    // 起点校验/重同步：db.log.ckpt 若因旧版静态检查点竞态而指向某条日志记录
-    // 中间，起点处的头部会非法。此时向前逐字节扫描，对齐到下一条结构合法的
-    // 日志记录边界，避免"起点错一位 → 整段日志被丢弃"的灾难性恢复失败。
-    // 合法头部的组合校验（类型 ∈ [UPDATE, CHECKPOINT]、长度 ∈ [20, 4MiB]、
-    // 整条记录落在镜像内）误判概率极低，可放心用于对齐。
-    if (!log_image_.empty() && !is_valid_header_at(offset)) {
-        std::cerr << "[Recovery] analyze: invalid log header at start_offset="
-                  << offset << ", resyncing forward" << std::endl;
-        int image_end = image_base_ + static_cast<int>(log_image_.size());
-        int resync = offset + 1;
-        bool found = false;
-        while (resync < image_end) {
-            if (is_valid_header_at(resync)) {
-                found = true;
-                break;
-            }
-            ++resync;
-        }
-        if (found) {
-            std::cerr << "[Recovery] analyze: resynced to offset=" << resync << std::endl;
-            offset = resync;
-        } else {
-            std::cerr << "[Recovery] analyze: no valid log header found after start_offset="
-                      << start_offset << ", skip recovery" << std::endl;
-            return;
-        }
-    }
 
     while (true) {
         const char* header_buf = log_at(offset, LOG_HEADER_SIZE);
