@@ -12,6 +12,7 @@ See the Mulan PSL v2 for more details. */
 
 #include <map>
 #include <set>
+#include <tuple>
 #include <vector>
 #include <unordered_map>
 #include "log_manager.h"
@@ -74,4 +75,11 @@ private:
     std::set<txn_id_t> undo_list_;       // 未提交事务（需要undo）
     std::vector<LogEntry> log_entries_;   // 所有操作日志条目
     txn_id_t max_txn_id_ = 0;            // 日志中出现的最大事务 ID
+
+    // redo 阶段为已提交 INSERT 占用的 rid（记录文件 fd + page + slot）。
+    // 解决纯 key 表（如 new_orders：仅 3 个 int 列）的 slot 复用问题：多个中止
+    // 事务与已提交事务可能向同一 slot 插入字节完全相同的记录，undo 的 memcmp
+    // 无法区分记录归属，会把已提交行误判为自己的行而物理删除。若该 rid 已被
+    // 已提交事务的 INSERT 占用，undo 必须跳过（当前记录必属已提交事务）。
+    std::set<std::tuple<int, int, int>> committed_insert_rids_;
 };

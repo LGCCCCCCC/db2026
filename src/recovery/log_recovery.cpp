@@ -70,6 +70,115 @@ static void insert_into_indexes(SmManager* sm_manager,
 }
 
 // ============================================================
+// 辅助函数：仅当索引项指向 target_rid 时才删除该 key 的索引项
+//
+// IxIndexHandle::delete_entry 只按 key 删除、不校验 rid。而同一索引 key 可能
+// 同时属于"本（中止）事务插入的行"和"另一个已提交事务插入的行"（排名期两个
+// 事务并发读到同一 d_next_o_id，插入相同 o_id，一个中止一个提交）。按 key
+// 无条件删除会误删已提交行的索引项，导致恢复后 MAX/COUNT 走索引查不到。
+// 因此删除前先 get_value 查该 key 当前指向的 rid，只有指向 target_rid 才删。
+// ============================================================
+static void delete_index_points_to(SmManager* sm_manager,
+                                   const std::string& tab_name,
+                                   const char* rec_data,
+                                   const Rid& target_rid) {
+    if (!sm_manager->db_.is_table(tab_name)) return;
+    TabMeta& tab = sm_manager->db_.get_table(tab_name);
+    for (auto& index : tab.indexes) {
+        std::string ix_name = sm_manager->get_ix_manager()->get_index_name(tab_name, index.cols);
+        auto it = sm_manager->ihs_.find(ix_name);
+        if (it == sm_manager->ihs_.end()) continue;
+        auto* ih = it->second.get();
+        std::vector<char> key(index.col_tot_len);
+        int offset = 0;
+        for (int i = 0; i < index.col_num; ++i) {
+            memcpy(key.data() + offset, rec_data + index.cols[i].offset, index.cols[i].len);
+            offset += index.cols[i].len;
+        }
+        std::vector<Rid> rids;
+        try {
+            ih->get_value(key.data(), &rids, nullptr);
+        } catch (...) {
+            continue;
+        }
+        bool points_to_target = false;
+        for (auto& r : rids) {
+            if (r.page_no == target_rid.page_no && r.slot_no == target_rid.slot_no) {
+                points_to_target = true;
+                break;
+            }
+        }
+        if (points_to_target) {
+            try {
+                ih->delete_entry(key.data(), nullptr);
+            } catch (...) {
+                // key 不存在：幂等跳过
+            }
+        }
+    }
+}
+
+// ============================================================
+// 辅助函数：确保索引项指向 rid（redo INSERT 专用）
+//
+// 已提交事务的 INSERT 必须保证索引最终指向自己的行。崩溃前磁盘上可能残留
+// 已中止事务遗留的同 key 悬挂条目（指向旧 slot），此时直接 insert_entry 会
+// 因 key 重复而失败（被 insert_into_indexes 静默吞掉），已提交行将无索引项。
+// 这里先清理所有"不指向本行"的旧条目，再插入本行条目，保证幂等收敛。
+// ============================================================
+static void ensure_index_points_to(SmManager* sm_manager,
+                                   const std::string& tab_name,
+                                   const char* rec_data,
+                                   const Rid& rid) {
+    if (!sm_manager->db_.is_table(tab_name)) return;
+    TabMeta& tab = sm_manager->db_.get_table(tab_name);
+    for (auto& index : tab.indexes) {
+        std::string ix_name = sm_manager->get_ix_manager()->get_index_name(tab_name, index.cols);
+        auto it = sm_manager->ihs_.find(ix_name);
+        if (it == sm_manager->ihs_.end()) continue;
+        auto* ih = it->second.get();
+        std::vector<char> key(index.col_tot_len);
+        int offset = 0;
+        for (int i = 0; i < index.col_num; ++i) {
+            memcpy(key.data() + offset, rec_data + index.cols[i].offset, index.cols[i].len);
+            offset += index.cols[i].len;
+        }
+        bool has_mine = false;
+        // 循环清理旧条目：get_value 每次只返回一个 rid，需反复查询直至
+        // 条目全部指向本行（或清空）。正常情况至多清理一个悬挂条目。
+        for (int guard = 0; guard < 8; ++guard) {
+            std::vector<Rid> rids;
+            try {
+                ih->get_value(key.data(), &rids, nullptr);
+            } catch (...) {
+                break;
+            }
+            if (rids.empty()) break;
+            has_mine = false;
+            for (auto& r : rids) {
+                if (r.page_no == rid.page_no && r.slot_no == rid.slot_no) {
+                    has_mine = true;
+                    break;
+                }
+            }
+            if (has_mine) break;
+            try {
+                ih->delete_entry(key.data(), nullptr);
+            } catch (...) {
+                break;
+            }
+        }
+        if (!has_mine) {
+            try {
+                ih->insert_entry(key.data(), rid, nullptr);
+            } catch (...) {
+                // 仍未插入成功（极端情况）：保持现状，避免恢复中断
+            }
+        }
+    }
+}
+
+// ============================================================
 // 辅助函数：从索引删除 key（幂等安全，key 不存在时忽略）
 // ============================================================
 static void delete_from_indexes(SmManager* sm_manager,
@@ -325,10 +434,17 @@ void RecoveryManager::redo() {
                             fh->update_record(log_rec.rid_, log_rec.insert_value_.data, nullptr);
                         }
                     }
-                    // 无论 slot 是否有记录，都尝试维护索引
-                    // （索引 insert_entry 在 key 重复时幂等安全，处理数据已持久化但索引丢失的情况）
-                    insert_into_indexes(sm_manager_, tab_name,
-                                        log_rec.rid_, log_rec.insert_value_.data);
+                    // 关键修复：确保索引项指向已提交行的 rid。磁盘上可能残留
+                    // 已中止事务遗留的同 key 悬挂条目（指向旧 slot），直接
+                    // insert_into_indexes 会因 key 重复而静默失败，已提交行将
+                    // 在恢复后的索引扫描（MAX/COUNT）中丢失——云端 0 行根因之一。
+                    // ensure_index_points_to 先清掉不指向本行的旧条目再插入。
+                    ensure_index_points_to(sm_manager_, tab_name,
+                                           log_rec.insert_value_.data, log_rec.rid_);
+                    // 记录该 rid 已被已提交事务的 INSERT 占用，undo 阶段据此
+                    // 判断 slot 上的记录归属（纯 key 表字节相同无法用 memcmp 区分）。
+                    committed_insert_rids_.insert(
+                        {fh->GetFd(), log_rec.rid_.page_no, log_rec.rid_.slot_no});
                     break;
                 }
                 case LogType::DELETE: {
@@ -407,6 +523,14 @@ void RecoveryManager::undo() {
                     if (!sm_manager_->db_.is_table(tab_name)) break;
 
                     auto* fh = sm_manager_->fhs_.at(tab_name).get();
+                    // 若该 rid 已被已提交事务的 INSERT 占用（纯 key 表如 new_orders：
+                    // 多个中止/已提交事务复用同一 slot，记录字节完全相同，memcmp
+                    // 无法区分归属），当前记录必属已提交事务，撤销会误删已提交行
+                    // ——恢复后该分区 COUNT/MAX 少行的根因。必须跳过。
+                    if (committed_insert_rids_.count(
+                            {fh->GetFd(), log_rec.rid_.page_no, log_rec.rid_.slot_no})) {
+                        break;
+                    }
                     // 仅当 slot 中当前记录正是本事务插入的记录时才撤销（删除）：
                     // 若 slot 已被其它（已提交）事务复用，删除会误伤已提交行，
                     // 这正是云端"关键点查询返回 0 行"（SQL result shape mismatch）的根因。
@@ -415,12 +539,37 @@ void RecoveryManager::undo() {
                         if (cur != nullptr &&
                             std::memcmp(cur->data, log_rec.insert_value_.data,
                                         fh->get_file_hdr().record_size) == 0) {
-                            delete_from_indexes(sm_manager_, tab_name, log_rec.insert_value_.data);
+                            // 本事务的记录仍在原 slot：仅当索引项指向本 rid 时才删除。
+                            // 同名 key 可能已被另一个已提交事务占用（并发 NewOrder
+                            // 读到同一 d_next_o_id，一个中止一个提交），按 key 无条件
+                            // 删除会误删已提交行的索引项——云端 0 行的根因。
+                            delete_index_points_to(sm_manager_, tab_name,
+                                                   log_rec.insert_value_.data, log_rec.rid_);
                             fh->delete_record(log_rec.rid_, nullptr);
-                        } else {
-                            // slot 被复用：清理本事务可能残留的悬挂索引项（key 唯一，
-                            // 不可能与复用记录同 key），但不动数据记录。
-                            delete_from_indexes(sm_manager_, tab_name, log_rec.insert_value_.data);
+                        } else if (cur != nullptr) {
+                            // slot 被复用：复用者可能就是与本日志同 key 的已提交行
+                            // （并发 NewOrder 读到同一 d_next_o_id，一个中止一个提交），
+                            // 该 key 的索引项属于它，必须保留。仅当复用者的索引 key
+                            // 与本日志记录不同时，指向本 rid 的条目才是本事务的悬挂项，
+                            // 才可删除（同样按 rid 校验）。
+                            bool same_key = true;
+                            TabMeta& tab = sm_manager_->db_.get_table(tab_name);
+                            for (auto& index : tab.indexes) {
+                                for (int i = 0; i < index.col_num; ++i) {
+                                    if (memcmp(cur->data + index.cols[i].offset,
+                                               log_rec.insert_value_.data + index.cols[i].offset,
+                                               index.cols[i].len) != 0) {
+                                        same_key = false;
+                                        break;
+                                    }
+                                }
+                                if (!same_key) break;
+                            }
+                            if (!same_key) {
+                                delete_index_points_to(sm_manager_, tab_name,
+                                                       log_rec.insert_value_.data,
+                                                       log_rec.rid_);
+                            }
                         }
                     }
                     break;
@@ -437,8 +586,8 @@ void RecoveryManager::undo() {
                     if (!is_record_safe(buffer_pool_manager_, fh, log_rec.rid_)) {
                         // 原 slot 仍空闲：恢复原位置
                         fh->insert_record(log_rec.rid_, log_rec.delete_value_.data);
-                        insert_into_indexes(sm_manager_, tab_name,
-                                            log_rec.rid_, log_rec.delete_value_.data);
+                        ensure_index_points_to(sm_manager_, tab_name,
+                                               log_rec.delete_value_.data, log_rec.rid_);
                     } else {
                         // 原 slot 被占用：很可能是"未提交 DELETE 释放的 slot 已被其它
                         // 已提交 INSERT 复用"。该事务的删除必须撤销 —— 被删除的已提交行
@@ -450,12 +599,12 @@ void RecoveryManager::undo() {
                         if (cur == nullptr ||
                             std::memcmp(cur->data, log_rec.delete_value_.data, rec_size) != 0) {
                             Rid new_rid = fh->insert_record(log_rec.delete_value_.data, nullptr);
-                            insert_into_indexes(sm_manager_, tab_name,
-                                                new_rid, log_rec.delete_value_.data);
+                            ensure_index_points_to(sm_manager_, tab_name,
+                                                   log_rec.delete_value_.data, new_rid);
                         } else {
-                            // 记录已在原位置，补齐可能缺失的索引项（幂等）
-                            insert_into_indexes(sm_manager_, tab_name,
-                                                log_rec.rid_, log_rec.delete_value_.data);
+                            // 记录已在原位置，补齐可能缺失的索引项（确保指向本行 rid）
+                            ensure_index_points_to(sm_manager_, tab_name,
+                                                   log_rec.delete_value_.data, log_rec.rid_);
                         }
                     }
                     break;
@@ -475,10 +624,13 @@ void RecoveryManager::undo() {
                         if (cur != nullptr) {
                             size_t rec_size = fh->get_file_hdr().record_size;
                             if (std::memcmp(cur->data, log_rec.new_value_.data, rec_size) == 0) {
-                                delete_from_indexes(sm_manager_, tab_name, log_rec.new_value_.data);
+                                // 仅当 new_value 的索引项指向本 rid 时才删除（避免误删
+                                // 同 key 的已提交行条目）；恢复旧值后确保旧值索引项存在。
+                                delete_index_points_to(sm_manager_, tab_name,
+                                                       log_rec.new_value_.data, log_rec.rid_);
                                 fh->update_record(log_rec.rid_, log_rec.old_value_.data, nullptr);
-                                insert_into_indexes(sm_manager_, tab_name,
-                                                    log_rec.rid_, log_rec.old_value_.data);
+                                ensure_index_points_to(sm_manager_, tab_name,
+                                                       log_rec.old_value_.data, log_rec.rid_);
                             }
                         }
                     }
