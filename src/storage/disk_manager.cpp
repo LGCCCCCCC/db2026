@@ -303,3 +303,13 @@ bool DiskManager::sync_log() {
     }
     return true;
 }
+
+void DiskManager::truncate_log() {
+    if (log_fd_ == -1) {
+        log_fd_ = open_file(LOG_FILE_NAME);
+    }
+    if (ftruncate(log_fd_, 0) != 0) {
+        throw UnixError();
+    }
+    lseek(log_fd_, 0, SEEK_SET);
+}

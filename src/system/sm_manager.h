@@ -100,4 +100,11 @@ class SmManager {
     void drop_index(const std::string& tab_name, const std::vector<ColMeta>& col_names, Context* context);
     
     void show_index(const std::string& tab_name, Context* context);
+
+    // 崩溃恢复专用：从数据页全量重建所有索引。
+    // 进程被强制终止（SIGKILL 等）后，磁盘上的旧索引树可能处于半落盘状态
+    // （父节点已刷盘、子节点未落盘），直接打开会导致恢复后的索引扫描缺行。
+    // 因此崩溃后先销毁所有索引、再从数据页逐条重建，保证索引与数据一致。
+    // 前提：调用时 fhs_ 中所有表的数据文件已打开。
+    void rebuild_indexes_after_crash();
 };

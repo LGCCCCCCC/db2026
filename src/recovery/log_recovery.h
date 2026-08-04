@@ -61,6 +61,13 @@ private:
     // 返回文件偏移 offset 处的日志起始指针；越界返回 nullptr。
     const char* log_at(int offset, int need_bytes) const;
 
+    // 全量扫描整个 WAL（含 checkpoint 前），收集所有已提交事务的 INSERT 占用的 rid。
+    // log_entries_ 只覆盖 checkpoint 之后的日志，redo 阶段收集的 committed_insert_rids_
+    // 因此漏掉 checkpoint 前已提交、已落盘的行；而崩溃前的 STATIC_CHECKPOINT 会把
+    // 活跃事务的脏页一并刷盘，checkpoint 后未提交事务可能复用这些行的 slot（纯 key 表
+    // 字节相同，undo 的 memcmp 无法区分归属），导致 undo 误删已提交行。
+    void collect_committed_insert_rids();
+
     LogBuffer buffer_;
     DiskManager* disk_manager_;
     BufferPoolManager* buffer_pool_manager_;

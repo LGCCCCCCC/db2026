@@ -90,6 +90,12 @@ class RmFileHandle {
         disk_manager_->write_page(fd_, RM_FILE_HDR_PAGE, (char*)&file_hdr_, sizeof(file_hdr_));
     }
 
+    // 崩溃恢复专用：以磁盘文件实际大小为准修正内存中的文件头（num_pages），
+    // 丢弃 buffer pool 中可能未落盘的页分配信息，保证全表扫描（重建索引）
+    // 能覆盖所有已落盘的数据页。崩溃时新分配的页若已随脏页驱逐落盘但文件头
+    // 未刷写，磁盘文件头的 num_pages 会小于实际页数，导致扫描漏页。
+    void rebuild_file_hdr_from_disk();
+
     /* 判断指定位置上是否已经存在一条记录，通过Bitmap来判断 */
     bool is_record(const Rid &rid) const {
         std::lock_guard<std::mutex> guard(latch_);

@@ -13,12 +13,15 @@ See the Mulan PSL v2 for more details. */
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <cstdio>
+#include <chrono>
 #include <fstream>
 
 #include <algorithm>
 
 #include "index/ix.h"
 #include "record/rm.h"
+#include "record/rm_scan.h"
 #include "record_printer.h"
 #include "net/wire_response.h"
 
@@ -63,6 +66,10 @@ void SmManager::create_db(const std::string& db_name) {
     // 创建日志文件
     disk_manager_->create_file(LOG_FILE_NAME);
 
+    // 创建干净关闭标记：数据库刚创建，没有任何崩溃历史
+    std::ofstream clean_marker(DB_CLEAN_SHUTDOWN_MARKER, std::ios::trunc);
+    clean_marker.close();
+
     // 回到根目录
     if (chdir("..") < 0) {
         throw UnixError();
@@ -104,25 +111,38 @@ void SmManager::open_db(const std::string& db_name) {
     }
     ifs >> db_;  // 使用重载的>>操作符读取数据库元数据
     
+    // 崩溃检测：正常关闭（close_db）会创建 DB_CLEAN_SHUTDOWN_MARKER；
+    // SIGKILL 等强制终止不会创建。marker 缺失 => 上次进程未正常关闭，
+    // 磁盘上的旧索引树可能处于"父节点已刷盘、子节点未落盘"的半落盘状态，
+    // 必须从数据页全量重建索引，而不是直接打开旧索引树。
+    bool crashed = !disk_manager_->is_file(DB_CLEAN_SHUTDOWN_MARKER);
+    if (!crashed) {
+        // 正常关闭：消费 marker，避免下次启动重复判断
+        std::remove(DB_CLEAN_SHUTDOWN_MARKER.c_str());
+    }
+    
     // 打开数据库中所有表的数据文件
     for (auto &entry : db_.tabs_) {
         auto &tab = entry.second;
         fhs_.emplace(tab.name, rm_manager_->open_file(tab.name));
         
+        if (crashed) {
+            // 崩溃恢复：以磁盘文件实际大小修正数据文件头，覆盖崩溃时
+            // buffer pool 中已落盘但文件头未刷写的页分配信息
+            fhs_.at(tab.name)->rebuild_file_hdr_from_disk();
+        }
+        
         // 打开表上的所有索引文件
         for (auto &index : tab.indexes) {
             auto index_name = ix_manager_->get_index_name(tab.name, index.cols);
-            // 无检查点（db.log.ckpt 不存在）→ 恢复将重放整个 WAL 重建索引。
-            // 旧索引树可能是崩溃时"父节点已刷盘、子节点尚未落盘"的不完整状态，
-            // redo 重放期间沿树导航会撞上空白页导致 find_child 断言崩溃（SIGABRT）。
-            // 因此在打开前直接把索引文件重建为空树，由 redo 全量重放逐条重建。
-            if (!disk_manager_->is_file(CHECKPOINT_META_NAME) &&
-                ix_manager_->exists(tab.name, index.cols)) {
-                ix_manager_->destroy_index(tab.name, index.cols);
-                ix_manager_->create_index(tab.name, index.cols);
-            }
             ihs_.emplace(index_name, ix_manager_->open_index(tab.name, index.cols));
         }
+    }
+
+    // 崩溃恢复：丢弃可能半落盘的旧索引树，从数据页全量重建索引。
+    // 索引初始与数据页一致后，redo/undo 阶段的增量索引修正全部幂等安全。
+    if (crashed) {
+        rebuild_indexes_after_crash();
     }
     
     // 打开日志文件（用于故障恢复）
@@ -143,8 +163,8 @@ void SmManager::flush_meta() {
  * @description: 关闭数据库并把数据落盘
  */
 void SmManager::close_db() {
-    // 刷新数据库元数据到磁盘
-    flush_meta();
+    // 正常关闭：所有脏页（数据 + 索引 + 文件头）落盘
+    flush_all_pages();
     
     // 关闭所有索引文件
     ihs_.clear();
@@ -152,10 +172,83 @@ void SmManager::close_db() {
     // 关闭所有表的数据文件
     fhs_.clear();
     
+    // 刷新数据库元数据到磁盘
+    flush_meta();
+    
+    // 正常关闭后所有脏页已落盘，WAL 不再需要：
+    // 截断日志 + 删除检查点元数据，避免下次启动重复重放陈旧日志
+    disk_manager_->truncate_log();
+    disk_manager_->sync_log();
+    if (disk_manager_->is_file(CHECKPOINT_META_NAME)) {
+        std::remove(CHECKPOINT_META_NAME.c_str());
+    }
+    
+    // 写干净关闭标记：下次 open_db 据此判断无需走崩溃恢复
+    std::ofstream clean_marker(DB_CLEAN_SHUTDOWN_MARKER, std::ios::trunc);
+    clean_marker.close();
+    
     // 回到上级目录
     if (chdir("..") < 0) {
         throw UnixError();
     }
+}
+
+void SmManager::rebuild_indexes_after_crash() {
+    auto build_started = std::chrono::steady_clock::now();
+    size_t total_entries = 0;
+    for (auto &entry : db_.tabs_) {
+        auto &tab = entry.second;
+        auto *fh = fhs_.at(tab.name).get();
+        for (auto &index : tab.indexes) {
+            auto ix_name = ix_manager_->get_index_name(tab.name, index.cols);
+            
+            // 1. 丢弃可能半落盘的旧索引树（崩溃时父节点已刷盘、子节点未落盘，
+            //    直接打开会导致恢复后的索引扫描缺行/报错），重建为空树
+            auto it = ihs_.find(ix_name);
+            if (it != ihs_.end()) {
+                ix_manager_->close_index(it->second.get());  // 释放 fd 后再销毁文件
+                ihs_.erase(it);
+            }
+            if (ix_manager_->exists(tab.name, index.cols)) {
+                ix_manager_->destroy_index(tab.name, index.cols);
+            }
+            ix_manager_->create_index(tab.name, index.cols);
+            auto ih = ix_manager_->open_index(tab.name, index.cols);
+            
+            // 2. 全表扫描数据页，逐条构建 key 插入索引。
+            //    数据页是 SIGKILL 后磁盘上最可靠的事实来源，索引因此与数据一致。
+            size_t entries = 0;
+            for (RmScan scan(fh); !scan.is_end(); scan.next()) {
+                Rid rid = scan.rid();
+                std::unique_ptr<RmRecord> rec;
+                try {
+                    rec = fh->get_record(rid, nullptr);
+                } catch (...) {
+                    continue;
+                }
+                if (rec == nullptr) continue;
+                std::string key(index.col_tot_len, '\0');
+                int offset = 0;
+                for (int i = 0; i < index.col_num; ++i) {
+                    memcpy(key.data() + offset, rec->data + index.cols[i].offset, index.cols[i].len);
+                    offset += index.cols[i].len;
+                }
+                try {
+                    ih->insert_entry(key.data(), rid, nullptr);
+                    ++entries;
+                } catch (...) {
+                    // 重复 key：理论不应出现，跳过即可
+                }
+            }
+            total_entries += entries;
+            
+            ihs_.emplace(ix_name, std::move(ih));
+        }
+    }
+    auto built = std::chrono::steady_clock::now();
+    std::cerr << "[Recovery] index rebuild done: entries=" << total_entries
+              << " ms=" << std::chrono::duration_cast<std::chrono::milliseconds>(built - build_started).count()
+              << std::endl;
 }
 
 /**

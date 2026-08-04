@@ -503,8 +503,75 @@ void RecoveryManager::redo() {
 // undo 阶段
 // ============================================================
 
+void RecoveryManager::collect_committed_insert_rids() {
+    int size = disk_manager_->get_log_file_size();
+    if (size <= LOG_HEADER_SIZE) return;
+    std::vector<char> buf(static_cast<size_t>(size));
+    int done = 0;
+    constexpr int CHUNK = 4 * 1024 * 1024;
+    while (done < size) {
+        int want = std::min(CHUNK, size - done);
+        int got = disk_manager_->read_log(buf.data() + done, want, done);
+        if (got <= 0) break;
+        done += got;
+    }
+    if (done < size) {
+        buf.resize(static_cast<size_t>(done));
+    }
+
+    // 第一遍：确定哪些事务已提交
+    std::set<txn_id_t> committed;
+    int offset = 0;
+    while (offset + LOG_HEADER_SIZE <= done) {
+        LogRecord header;
+        header.deserialize(buf.data() + offset);
+        if (header.log_tot_len_ < LOG_HEADER_SIZE ||
+            static_cast<int64_t>(offset) + header.log_tot_len_ > done) {
+            break;
+        }
+        if (header.log_type_ == LogType::commit) {
+            committed.insert(header.log_tid_);
+        }
+        offset += header.log_tot_len_;
+    }
+
+    // 第二遍：收集已提交事务的 INSERT 占用的 rid
+    offset = 0;
+    while (offset + LOG_HEADER_SIZE <= done) {
+        LogRecord header;
+        header.deserialize(buf.data() + offset);
+        if (header.log_tot_len_ < LOG_HEADER_SIZE ||
+            static_cast<int64_t>(offset) + header.log_tot_len_ > done) {
+            break;
+        }
+        if (header.log_type_ == LogType::INSERT && committed.count(header.log_tid_)) {
+            InsertLogRecord log_rec;
+            log_rec.deserialize(buf.data() + offset);
+            std::string tab_name(log_rec.table_name_, log_rec.table_name_size_);
+            if (sm_manager_->db_.is_table(tab_name)) {
+                auto* fh = sm_manager_->fhs_.at(tab_name).get();
+                committed_insert_rids_.insert(
+                    {fh->GetFd(), log_rec.rid_.page_no, log_rec.rid_.slot_no});
+            }
+        }
+        offset += header.log_tot_len_;
+    }
+}
+
 void RecoveryManager::undo() {
     size_t error_count = 0;
+
+    // 预收集：所有已提交事务的 INSERT 占用的 rid（覆盖整个 WAL，含 checkpoint 前）。
+    // 崩溃前的 STATIC_CHECKPOINT 会把活跃事务的脏页一并刷盘，因此 checkpoint 前
+    // 已提交、已落盘的行可能与 checkpoint 后未提交事务复用同一 slot（纯 key 表如
+    // new_orders 字节完全相同，undo 的 memcmp 无法区分记录归属）。redo 阶段只能
+    // 收集"checkpoint 后重放过的已提交 INSERT"（log_entries_ 从 checkpoint 偏移
+    // 开始）；有 checkpoint 时必须全量扫描补齐，否则 undo 会把 checkpoint 前已
+    // 落盘的已提交行误判为自己的行而物理删除（恢复后该分区 COUNT/MAX 少行）。
+    if (image_base_ > 0) {
+        collect_committed_insert_rids();
+    }
+
     for (int i = static_cast<int>(log_entries_.size()) - 1; i >= 0; --i) {
         auto& entry = log_entries_[i];
         if (undo_list_.find(entry.txn_id) == undo_list_.end()) continue;

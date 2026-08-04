@@ -74,6 +74,11 @@ class DiskManager {
     // 稳定化操作覆盖。返回 true 表示同步成功。
     bool sync_log();
 
+    // 截断 WAL 日志文件到 0 字节（正常关闭时调用）。
+    // 正常关闭（close_db）已将所有脏页落盘，WAL 不再需要；截断可避免下次启动
+    // 重复重放陈旧日志，也让崩溃恢复只在真正崩溃后发生。
+    void truncate_log();
+
     void SetLogFd(int log_fd) { log_fd_ = log_fd; }
 
     int GetLogFd() { return log_fd_; }

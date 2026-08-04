@@ -51,6 +51,19 @@ std::unique_ptr<RmRecord> RmFileHandle::get_record(const Rid& rid, Context* cont
  * @param {Context*} context
  * @return {Rid} 插入的记录的记录号（位置）
  */
+void RmFileHandle::rebuild_file_hdr_from_disk() {
+    std::lock_guard<std::mutex> guard(latch_);
+    int64_t file_size = disk_manager_->get_file_size(disk_manager_->get_file_name(fd_));
+    int actual_num_pages =
+        file_size <= 0 ? 1 : static_cast<int>((file_size + PAGE_SIZE - 1) / PAGE_SIZE);
+    if (actual_num_pages < 1) {
+        actual_num_pages = 1;
+    }
+    file_hdr_.num_pages = actual_num_pages;
+    // 让后续无指定 rid 的插入从实际文件末尾之后分配新页（磁盘 free list 可能不可信）
+    disk_manager_->set_fd2pageno(fd_, actual_num_pages);
+}
+
 Rid RmFileHandle::insert_record(char* buf, Context* context,
                                 const std::function<bool(const Rid&)>* can_reuse,
                                 bool defer_visibility) {
