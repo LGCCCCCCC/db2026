@@ -59,8 +59,20 @@ void DiskManager::read_page(int fd, page_id_t page_no, char *offset, int num_byt
         throw UnixError();
     }
     ssize_t bytes_read = read(fd, offset, num_bytes);
-    if (bytes_read != num_bytes) {
-        throw InternalError("DiskManager::read_page Error");
+    if (bytes_read < 0) {
+        throw UnixError();
+    }
+    if (bytes_read < num_bytes) {
+        // 两种情况：
+        //   1) bytes_read == 0：页面位于物理文件末尾之后（该页从未写入过数据）；
+        //   2) 0 < bytes_read < num_bytes：页面"部分存在"（文件大小恰好落在该页中间，
+        //      如整页写入只完成了一部分便崩溃）。
+        // 二者都按稀疏文件语义把缺失部分补零返回，而不是抛异常。崩溃恢复时会遇到
+        // "文件头声称页面存在、但数据未落盘"的页面（如崩溃前刚分配、尚未刷盘的新页），
+        // 此时全零页是唯一合理的内容——redo 读取后按 bitmap 全空判断该 slot 空闲并
+        // 重新插入记录（自愈），避免整条 INSERT 日志被外层 catch 吞掉导致已提交行永久丢失。
+        memset(offset + bytes_read, 0, num_bytes - bytes_read);
+        return;
     }
 }
 
