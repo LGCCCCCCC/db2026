@@ -505,7 +505,7 @@ void IxIndexHandle::bulk_load(std::vector<std::pair<std::string, Rid>> &entries,
     size_t idx = 0;
     page_id_t prev_leaf = IX_LEAF_HEADER_PAGE;
     while (idx < entries.size()) {
-        IxNodeHandle *leaf = create_node();
+        IxNodeHandle *leaf = create_node(/*flush_immediately=*/false);
         leaf->page_hdr->next_free_page_no = IX_NO_PAGE;
         leaf->page_hdr->parent = IX_NO_PAGE;
         leaf->page_hdr->num_key = 0;
@@ -550,7 +550,7 @@ void IxIndexHandle::bulk_load(std::vector<std::pair<std::string, Rid>> &entries,
         size_t i = 0;
         page_id_t prev_internal = IX_NO_PAGE;
         while (i < current_level.size()) {
-            IxNodeHandle *internal = create_node();
+            IxNodeHandle *internal = create_node(/*flush_immediately=*/false);
             internal->page_hdr->next_free_page_no = IX_NO_PAGE;
             internal->page_hdr->parent = IX_NO_PAGE;
             internal->page_hdr->num_key = 0;
@@ -961,7 +961,7 @@ IxNodeHandle *IxIndexHandle::fetch_node(int page_no) const {
  * 在最开始插入时，一直是create node，那么first_page_no一直没变，一直是IX_NO_PAGE
  * 与Record的处理不同，Record将未插入满的记录页认为是free_page
  */
-IxNodeHandle *IxIndexHandle::create_node() {
+IxNodeHandle *IxIndexHandle::create_node(bool flush_immediately) {
     IxNodeHandle *node;
     file_hdr_->num_pages_++;
 
@@ -970,13 +970,15 @@ IxNodeHandle *IxIndexHandle::create_node() {
     Page *page = buffer_pool_manager_->new_page(&new_page_id);
     node = new IxNodeHandle(file_hdr_, page);
 
-    // 新节点立即落盘 + 同步索引文件头（page 0）：
-    // 1) 保证任何已被刷盘的节点引用的子节点都存在于物理文件——崩溃后 redo 导航
-    //    绝不会遇到"父节点指向但磁盘缺失"的空白页（否则会把零页当内部节点继续下钻）；
-    // 2) 文件头 num_pages 随分配持久化，配合构造函数中 max(num_pages, 物理页数)
-    //    的分配起点，重启后新节点永远落在既有节点范围之外。
-    buffer_pool_manager_->flush_page(new_page_id);
-    flush_file_hdr();
+    if (flush_immediately) {
+        // 新节点立即落盘 + 同步索引文件头（page 0）：
+        // 1) 保证任何已被刷盘的节点引用的子节点都存在于物理文件——崩溃后 redo 导航
+        //    绝不会遇到"父节点指向但磁盘缺失"的空白页（否则会把零页当内部节点继续下钻）；
+        // 2) 文件头 num_pages 随分配持久化，配合构造函数中 max(num_pages, 物理页数)
+        //    的分配起点，重启后新节点永远落在既有节点范围之外。
+        buffer_pool_manager_->flush_page(new_page_id);
+        flush_file_hdr();
+    }
 
     return node;
 }

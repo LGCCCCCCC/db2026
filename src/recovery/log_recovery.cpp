@@ -144,6 +144,18 @@ static void ensure_index_points_to(SmManager* sm_manager,
             offset += index.cols[i].len;
         }
         bool has_mine = false;
+        // 快速路径：直接插入。key 不存在时一次完成（绝大多数已提交日志走这里），
+        // 避免每条 INSERT 都做一次 get_value 树查找 + vector 分配的开销——
+        // 千万级日志量下这是 redo 阶段索引维护的关键加速。
+        page_id_t inserted = IX_NO_PAGE;
+        try {
+            inserted = ih->insert_entry(key.data(), rid, nullptr);
+        } catch (...) {
+            // 插入异常：交给下方慢路径兜底
+        }
+        if (inserted != IX_NO_PAGE) continue;
+
+        // 慢路径：key 已存在（被同 key 悬挂条目占用），循环清理后重插。
         // 循环清理旧条目：get_value 每次只返回一个 rid，需反复查询直至
         // 条目全部指向本行（或清空）。正常情况至多清理一个悬挂条目。
         for (int guard = 0; guard < 8; ++guard) {

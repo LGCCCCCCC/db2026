@@ -226,7 +226,9 @@ class IxIndexHandle {
     // for get/create node
     IxNodeHandle *fetch_node(int page_no) const;
 
-    IxNodeHandle *create_node();
+    // flush_immediately=false：不逐节点强制写盘，由调用方（如 bulk_load）在
+    // 结束时统一 flush_all_pages + flush_file_hdr，避免建树期间每次同步写盘。
+    IxNodeHandle *create_node(bool flush_immediately = true);
 
     // for maintain data structure
     void maintain_parent(IxNodeHandle *node);
