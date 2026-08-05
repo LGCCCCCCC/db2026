@@ -215,30 +215,37 @@ void SmManager::rebuild_indexes_after_crash() {
             ix_manager_->create_index(tab.name, index.cols);
             auto ih = ix_manager_->open_index(tab.name, index.cols);
             
-            // 2. 全表扫描数据页，逐条构建 key 插入索引。
+            // 2. 全表扫描数据页，收集 (key, rid) 后批量建树。
             //    数据页是 SIGKILL 后磁盘上最可靠的事实来源，索引因此与数据一致。
+            //    批量构建（排序 + 自底向上建树，O(N)）取代逐条 insert_entry 的 O(N log N)；
+            //    收集阶段用 scan_records 每页只 fetch 一次，避免 RmScan+get_record
+            //    逐条 fetch_page/堆分配，千万级行 × 多索引场景下重建耗时可降到秒级。
             size_t entries = 0;
-            for (RmScan scan(fh); !scan.is_end(); scan.next()) {
-                Rid rid = scan.rid();
-                std::unique_ptr<RmRecord> rec;
-                try {
-                    rec = fh->get_record(rid, nullptr);
-                } catch (...) {
-                    continue;
-                }
-                if (rec == nullptr) continue;
-                std::string key(index.col_tot_len, '\0');
-                int offset = 0;
-                for (int i = 0; i < index.col_num; ++i) {
-                    memcpy(key.data() + offset, rec->data + index.cols[i].offset, index.cols[i].len);
-                    offset += index.cols[i].len;
-                }
-                try {
-                    ih->insert_entry(key.data(), rid, nullptr);
-                    ++entries;
-                } catch (...) {
-                    // 重复 key：理论不应出现，跳过即可
-                }
+            {
+                // 预分配：按"页数 × 每页记录数"估算行数，避免千万级 vector 反复扩容搬运
+                const RmFileHdr fhdr = fh->get_file_hdr();
+                std::vector<std::pair<std::string, Rid>> key_rids;
+                key_rids.reserve(static_cast<size_t>(fhdr.num_pages) * fhdr.num_records_per_page);
+                std::string key(index.col_tot_len, '\0');  // 复用缓冲，避免逐条分配
+                auto t_collect0 = std::chrono::steady_clock::now();
+                fh->scan_records([&](const char *slot, const Rid &rid) {
+                    int offset = 0;
+                    for (int i = 0; i < index.col_num; ++i) {
+                        memcpy(key.data() + offset, slot + index.cols[i].offset, index.cols[i].len);
+                        offset += index.cols[i].len;
+                    }
+                    key_rids.emplace_back(key, rid);
+                });
+                auto t_collect1 = std::chrono::steady_clock::now();
+                // 重复 key：bulk_load 内部保留最先出现者（与原逐条插入的"重复即跳过"语义一致）
+                ih->bulk_load(key_rids, /*enforce_unique=*/false);
+                auto t_bulk1 = std::chrono::steady_clock::now();
+                std::cerr << "[Recovery]   " << tab.name << "." << ix_name
+                          << " entries=" << key_rids.size()
+                          << " collect_ms=" << std::chrono::duration_cast<std::chrono::milliseconds>(t_collect1 - t_collect0).count()
+                          << " bulk_ms=" << std::chrono::duration_cast<std::chrono::milliseconds>(t_bulk1 - t_collect1).count()
+                          << std::endl;
+                entries = key_rids.size();
             }
             total_entries += entries;
             

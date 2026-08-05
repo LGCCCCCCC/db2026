@@ -108,6 +108,11 @@ class RmFileHandle {
 
     std::unique_ptr<RmRecord> get_record(const Rid &rid, Context *context) const;
 
+    // 崩溃恢复专用：全表扫描。每页只 fetch 一次，对每个 bitmap 置位的槽位调用
+    // fn(slot_data, rid)，避免 RmScan + get_record 逐条 fetch_page / 堆分配的开销
+    // （千万级行重建索引时这是收集阶段的关键加速）。
+    void scan_records(const std::function<void(const char *, const Rid &)> &fn) const;
+
     /**
      * @param can_reuse 可选谓词：判断某个空闲 slot 是否允许被本次插入复用。
      *        MVCC 下由 InsertExecutor 传入 MvccManager::is_rid_reusable，

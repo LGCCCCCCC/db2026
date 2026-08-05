@@ -11,6 +11,7 @@ See the Mulan PSL v2 for more details. */
 #include "ix_index_handle.h"
 
 #include <algorithm>
+#include <chrono>
 
 #include "ix_scan.h"
 
@@ -442,6 +443,169 @@ page_id_t IxIndexHandle::insert_entry(const char *key, const Rid &value, Transac
     delete leaf_node;
     if (is_root_locked) root_latch_.unlock();
     return return_page_id;
+}
+
+/**
+ * @brief 从 (key, rid) 列表批量构建整棵 B+ 树（自底向上，O(N)）
+ *
+ * 取代崩溃恢复阶段"全表扫描 + 逐条 insert_entry"的 O(N log N) 重建：
+ * 排序后先填叶子层，再逐层向上构建内部节点，最后设置根节点。
+ * 首/末叶子写入 file_hdr_->first_leaf_/last_leaf_，保证 IxScan 遍历正常。
+ *
+ * @param entries 待构建的键值对列表，会被原地排序。enforce_unique=false 时，
+ *        相邻重复 key 保留最先出现者（与逐条 insert_entry 的"重复即跳过"语义一致）。
+ * @param enforce_unique 为 true 时若检测到重复 key 抛出异常
+ */
+void IxIndexHandle::bulk_load(std::vector<std::pair<std::string, Rid>> &entries, bool enforce_unique) {
+    std::lock_guard<std::recursive_mutex> guard(root_latch_);  // RAII：异常安全释放
+    if (entries.empty()) {
+        return;  // 保留 create_index 建好的空树
+    }
+
+    // 1. 排序：(key, page_no, slot_no)，保证查找/扫描的确定性顺序
+    std::sort(entries.begin(), entries.end(), [this](const auto &a, const auto &b) {
+        int cmp = ix_compare(a.first.data(), b.first.data(), file_hdr_->col_types_, file_hdr_->col_lens_);
+        if (cmp != 0) return cmp < 0;
+        if (a.second.page_no != b.second.page_no) return a.second.page_no < b.second.page_no;
+        return a.second.slot_no < b.second.slot_no;
+    });
+
+    // 2. 去重（keep-first）或唯一性校验
+    if (enforce_unique) {
+        for (size_t i = 1; i < entries.size(); ++i) {
+            if (ix_compare(entries[i - 1].first.data(), entries[i].first.data(),
+                           file_hdr_->col_types_, file_hdr_->col_lens_) == 0) {
+                throw RMDBError("Duplicate key");
+            }
+        }
+    } else {
+        size_t w = 0;
+        for (size_t r = 0; r < entries.size(); ++r) {
+            // 与"已保留的最后一个元素"比较：重复即跳过（保留最先出现者）。
+            // 注意不能比较 entries[r-1]——它可能已被前面的 std::move 置为 moved-from。
+            if (w > 0 && ix_compare(entries[w - 1].first.data(), entries[r].first.data(),
+                                    file_hdr_->col_types_, file_hdr_->col_lens_) == 0) {
+                continue;
+            }
+            if (w != r) entries[w] = std::move(entries[r]);
+            ++w;
+        }
+        entries.resize(w);
+    }
+
+    // 每个节点装载的上限：为后续 insert 预留空间，避免批量装载后立刻触发分裂
+    int node_load_limit = std::max(2, file_hdr_->btree_order_ - 1);
+    file_hdr_->first_free_page_no_ = IX_NO_PAGE;
+
+    auto t_sort0 = std::chrono::steady_clock::now();
+
+    // ---- Phase 1: 构建叶子层（自底向上） ----
+    std::vector<page_id_t> leaves;
+    leaves.reserve(entries.size() / node_load_limit + 1);
+    size_t idx = 0;
+    page_id_t prev_leaf = IX_LEAF_HEADER_PAGE;
+    while (idx < entries.size()) {
+        IxNodeHandle *leaf = create_node();
+        leaf->page_hdr->next_free_page_no = IX_NO_PAGE;
+        leaf->page_hdr->parent = IX_NO_PAGE;
+        leaf->page_hdr->num_key = 0;
+        leaf->page_hdr->is_leaf = true;
+        leaf->page_hdr->prev_leaf = prev_leaf;
+        leaf->page_hdr->next_leaf = IX_LEAF_HEADER_PAGE;
+
+        int count = 0;
+        while (idx < entries.size() && count < node_load_limit) {
+            leaf->set_key(count, entries[idx].first.data());
+            leaf->set_rid(count, entries[idx].second);
+            ++idx;
+            ++count;
+        }
+        leaf->set_size(count);
+        page_id_t cur_page = leaf->get_page_no();
+        if (prev_leaf != IX_LEAF_HEADER_PAGE) {
+            // 把前一个叶子的 next 指针接到当前叶子
+            IxNodeHandle *prev = fetch_node(prev_leaf);
+            prev->set_next_leaf(cur_page);
+            buffer_pool_manager_->unpin_page(prev->get_page_id(), true);
+            delete prev;
+        } else {
+            file_hdr_->first_leaf_ = cur_page;
+        }
+        buffer_pool_manager_->unpin_page(leaf->get_page_id(), true);
+        delete leaf;
+        leaves.push_back(cur_page);
+        prev_leaf = cur_page;
+    }
+    file_hdr_->last_leaf_ = leaves.back();
+
+    auto t_phase1 = std::chrono::steady_clock::now();
+
+    // ---- Phase 2: 逐层构建内部节点 ----
+    // 每个内部节点的 key[i] = 第 i+1 个孩子的最小 key（第 0 个 key 为占位符，
+    // 与 upper_bound 从 l=1 开始的语义一致），value_at(i) = 第 i 个孩子的 page_no。
+    std::vector<page_id_t> current_level = std::move(leaves);
+    while (current_level.size() > 1) {
+        std::vector<page_id_t> next_level;
+        next_level.reserve(current_level.size() / node_load_limit + 1);
+        size_t i = 0;
+        page_id_t prev_internal = IX_NO_PAGE;
+        while (i < current_level.size()) {
+            IxNodeHandle *internal = create_node();
+            internal->page_hdr->next_free_page_no = IX_NO_PAGE;
+            internal->page_hdr->parent = IX_NO_PAGE;
+            internal->page_hdr->num_key = 0;
+            internal->page_hdr->is_leaf = false;
+            internal->page_hdr->prev_leaf = IX_NO_PAGE;
+            internal->page_hdr->next_leaf = IX_NO_PAGE;
+
+            int count = 0;
+            while (i < current_level.size() && count < node_load_limit) {
+                page_id_t child_no = current_level[i];
+                IxNodeHandle *child = fetch_node(child_no);
+                internal->set_key(count, child->get_key(0));
+                internal->set_rid(count, Rid{child_no, -1});
+                child->set_parent_page_no(internal->get_page_no());
+                buffer_pool_manager_->unpin_page(child->get_page_id(), true);
+                delete child;
+                ++count;
+                ++i;
+            }
+            internal->set_size(count);
+            page_id_t cur_page = internal->get_page_no();
+            if (prev_internal != IX_NO_PAGE) {
+                // 复用 next_leaf 字段作为内部节点的右链（与 IxPageHdr 布局一致）
+                IxNodeHandle *prev = fetch_node(prev_internal);
+                prev->set_next_leaf(cur_page);
+                buffer_pool_manager_->unpin_page(prev->get_page_id(), true);
+                delete prev;
+            }
+            buffer_pool_manager_->unpin_page(internal->get_page_id(), true);
+            delete internal;
+            next_level.push_back(cur_page);
+            prev_internal = cur_page;
+        }
+        current_level = std::move(next_level);
+    }
+
+    auto t_phase2 = std::chrono::steady_clock::now();
+
+    // ---- Phase 3: 设置根节点 ----
+    update_root_page_no(current_level[0]);
+    IxNodeHandle *root = fetch_node(current_level[0]);
+    root->set_parent_page_no(IX_NO_PAGE);
+    buffer_pool_manager_->unpin_page(root->get_page_id(), true);
+    delete root;
+
+    // 全量落盘：create_node 已逐节点刷过空页并持久化文件头（崩溃安全），
+    // 这里再把本次写入的真实内容统一刷一遍，保证磁盘上的树完整一致。
+    buffer_pool_manager_->flush_all_pages(fd_);
+    flush_file_hdr();
+
+    std::cerr << "[Recovery]     bulk inner: total=" << entries.size()
+              << " sort_ms=" << std::chrono::duration_cast<std::chrono::milliseconds>(t_phase1 - t_sort0).count()
+              << " nodes_ms=" << std::chrono::duration_cast<std::chrono::milliseconds>(t_phase2 - t_phase1).count()
+              << " flush_ms=" << std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t_phase2).count()
+              << std::endl;
 }
 
 /**

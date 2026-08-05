@@ -189,6 +189,10 @@ class IxIndexHandle {
     // for insert
     page_id_t insert_entry(const char *key, const Rid &value, Transaction *transaction);
 
+    // 从 (key, rid) 列表批量构建整棵 B+ 树（自底向上，O(N)），
+    // 取代崩溃恢复阶段逐条 insert_entry 的 O(N log N) 重建。
+    void bulk_load(std::vector<std::pair<std::string, Rid>> &entries, bool enforce_unique = false);
+
     IxNodeHandle *split(IxNodeHandle *node);
 
     void insert_into_parent(IxNodeHandle *old_node, const char *key, IxNodeHandle *new_node, Transaction *transaction);

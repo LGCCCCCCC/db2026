@@ -11,6 +11,23 @@ See the Mulan PSL v2 for more details. */
 #include "rm_file_handle.h"
 
 /**
+ * @description: 全表扫描，对每个有效槽位调用 fn(slot_data, rid)。
+ * 每页只 fetch/unpin 一次，槽位数据直接取自页缓冲，避免逐条 get_record 的
+ * 重复 fetch_page、锁与堆分配开销。
+ */
+void RmFileHandle::scan_records(const std::function<void(const char *, const Rid &)> &fn) const {
+    for (int page_no = RM_FIRST_RECORD_PAGE; page_no < file_hdr_.num_pages; ++page_no) {
+        RmPageHandle page_handle = fetch_page_handle(page_no);
+        for (int slot_no = 0; slot_no < file_hdr_.num_records_per_page; ++slot_no) {
+            if (Bitmap::is_set(page_handle.bitmap, slot_no)) {
+                fn(page_handle.get_slot(slot_no), Rid{page_no, slot_no});
+            }
+        }
+        buffer_pool_manager_->unpin_page(PageId{fd_, page_no}, false);
+    }
+}
+
+/**
  * @description: 获取当前表中记录号为rid的记录
  * @param {Rid&} rid 记录号，指定记录的位置
  * @param {Context*} context
