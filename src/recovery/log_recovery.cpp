@@ -389,6 +389,10 @@ void RecoveryManager::analyze() {
         offset += header.log_tot_len_;
     }
 
+    // 预扫描：已提交事务的 UPDATE 占用的 rid → 最后一条已提交 UPDATE 偏移，
+    // 供 undo UPDATE 依据"已提交的后来者优先"跳过误回滚（redo_list_ 此时已收敛）。
+    collect_committed_update_offsets();
+
     std::cerr << "[Recovery] analyze done: redo=" << redo_list_.size()
               << " undo=" << undo_list_.size()
               << " entries=" << log_entries_.size() << std::endl;
@@ -558,11 +562,38 @@ void RecoveryManager::collect_committed_insert_rids() {
     }
 }
 
+// ============================================================
+// 预扫描：收集日志窗口（log_entries_）内每个 rid 的最后一条已提交 UPDATE 偏移。
+//
+// undo UPDATE 依据"已提交的后来者优先"跳过恢复：若某 rid 在本（待撤销）日志之后
+// 还存在已提交的 UPDATE，当前物理值必属已提交事务，恢复 old_value 会误回滚已提交
+// 的写入。背景：运行时已 abort 事务会释放记录锁，后续已提交事务可写同一行且可能
+// 写入字节完全相同的记录（district d_next_o_id 自增场景：abort 前写入的值被驱逐
+// 落盘，rollback 只回滚内存页；后续提交事务基于回滚后的值写出相同字节）。undo 的
+// memcmp 无法区分记录归属，必须按日志顺序判定"谁后写谁优先"。
+// ============================================================
+void RecoveryManager::collect_committed_update_offsets() {
+    committed_update_last_offset_.clear();
+    for (auto& entry : log_entries_) {
+        if (entry.log_type != LogType::UPDATE) continue;
+        if (redo_list_.find(entry.txn_id) == redo_list_.end()) continue;
+        const char* log_buf = log_at(entry.offset, static_cast<int>(entry.log_tot_len));
+        if (log_buf == nullptr) continue;
+        UpdateLogRecord log_rec;
+        log_rec.deserialize(log_buf);
+        std::string tab_name(log_rec.table_name_, log_rec.table_name_size_);
+        if (!sm_manager_->db_.is_table(tab_name)) continue;
+        auto* fh = sm_manager_->fhs_.at(tab_name).get();
+        // 按 offset 递增顺序遍历，直接覆盖写入：最终保留该 rid 的最后一条已提交 UPDATE 偏移
+        committed_update_last_offset_[{fh->GetFd(), log_rec.rid_.page_no, log_rec.rid_.slot_no}] =
+            entry.offset;
+    }
+}
+
 void RecoveryManager::undo() {
     size_t error_count = 0;
 
     // 预收集：所有已提交事务的 INSERT 占用的 rid（覆盖整个 WAL，含 checkpoint 前）。
-    // 崩溃前的 STATIC_CHECKPOINT 会把活跃事务的脏页一并刷盘，因此 checkpoint 前
     // 已提交、已落盘的行可能与 checkpoint 后未提交事务复用同一 slot（纯 key 表如
     // new_orders 字节完全相同，undo 的 memcmp 无法区分记录归属）。redo 阶段只能
     // 收集"checkpoint 后重放过的已提交 INSERT"（log_entries_ 从 checkpoint 偏移
@@ -684,6 +715,19 @@ void RecoveryManager::undo() {
                     if (!sm_manager_->db_.is_table(tab_name)) break;
 
                     auto* fh = sm_manager_->fhs_.at(tab_name).get();
+                    // 已提交的后来者优先：若该 rid 在本日志（offset）之后还存在已提交的
+                    // UPDATE，当前物理值必属已提交事务（可能由 redo 写入，也可能与已
+                    // abort 事务落盘的字节完全相同）——恢复 old_value 会误回滚已提交的
+                    // 写入（district d_next_o_id 自增在崩溃恢复后少 1 的根因）。已 abort
+                    // 事务释放了记录锁，后续已提交事务可写同一行且字节完全一致，memcmp
+                    // 无法区分归属，必须按日志顺序判定"谁后写谁优先"。
+                    auto update_key = std::tuple<int, int, int>{
+                        fh->GetFd(), log_rec.rid_.page_no, log_rec.rid_.slot_no};
+                    auto up_it = committed_update_last_offset_.find(update_key);
+                    if (up_it != committed_update_last_offset_.end() &&
+                        up_it->second > entry.offset) {
+                        break;
+                    }
                     // 仅当 slot 当前记录仍是本事务写入的 new_value 时才恢复旧值；
                     // 已是 old_value → 重复撤销，幂等跳过；被其它记录占用 → slot 复用，跳过。
                     if (is_record_safe(buffer_pool_manager_, fh, log_rec.rid_)) {

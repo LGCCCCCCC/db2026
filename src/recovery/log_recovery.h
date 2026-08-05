@@ -68,6 +68,11 @@ private:
     // 字节相同，undo 的 memcmp 无法区分归属），导致 undo 误删已提交行。
     void collect_committed_insert_rids();
 
+    // 预扫描日志窗口（log_entries_），对每个 rid 记录"最后一条已提交 UPDATE"的偏移。
+    // undo UPDATE 依据"已提交的后来者优先"跳过恢复：若该 rid 在本日志之后存在已提交的
+    // UPDATE，当前物理值必属已提交事务，恢复 old_value 会误回滚已提交的写入。
+    void collect_committed_update_offsets();
+
     LogBuffer buffer_;
     DiskManager* disk_manager_;
     BufferPoolManager* buffer_pool_manager_;
@@ -89,4 +94,9 @@ private:
     // 无法区分记录归属，会把已提交行误判为自己的行而物理删除。若该 rid 已被
     // 已提交事务的 INSERT 占用，undo 必须跳过（当前记录必属已提交事务）。
     std::set<std::tuple<int, int, int>> committed_insert_rids_;
+
+    // 预扫描结果：rid(fd,page,slot) → 日志窗口内最后一条已提交 UPDATE 的偏移。
+    // undo UPDATE 据此跳过"本日志之后已有已提交更新"的恢复（已提交后来者优先），
+    // 防止字节相同的已提交写入被已 abort 事务的撤销误回滚。
+    std::map<std::tuple<int, int, int>, int> committed_update_last_offset_;
 };
