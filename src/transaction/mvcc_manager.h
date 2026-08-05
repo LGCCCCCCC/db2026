@@ -34,6 +34,8 @@
 #include <limits>
 #include <functional>
 #include <utility>
+#include <chrono>
+#include <cstdio>
 
 #include "common/config.h"
 #include "record/rm_defs.h"
@@ -262,6 +264,15 @@ public:
             return active_txns_.count(tid) > 0 && aborting_txns_.count(tid) == 0;
         };
 
+        // 事务是否正处于 abort 过程中（已标记 aborting 但尚未完成版本清理）。
+        // 此时其未提交版本/删除标记仍残留在版本链上：若被跳过，后续事务会
+        // 继承它读过的旧值（如 d_next_o_id）继续写，导致与已提交事务重复
+        // 分配 → 唯一索引冲突。对齐参考实现 No-Wait：视为写写冲突立即中止。
+        auto is_aborting_now = [&](txn_id_t tid) -> bool {
+            std::lock_guard<std::mutex> al(latch_);
+            return active_txns_.count(tid) > 0 && aborting_txns_.count(tid) > 0;
+        };
+
         if (versions.empty()) {
             // 版本链为空（纯物理数据），创建占位快照
             if (old_data != nullptr) {
@@ -301,6 +312,12 @@ public:
                 }
                 // 删除者已不活跃或正在 aborting：检查是否真的提交了
                 if (ver.delete_ts == INVALID_TS) {
+                    if (is_aborting_now(ver.deleted_by)) {
+                        // 删除者 abort 尚未完成，其未提交删除仍"占用"本记录。
+                        // 若清除标记，当前事务会继承其基于旧值（如 d_next_o_id）
+                        // 的逻辑分配，导致重复插入。对齐 No-Wait：视为冲突中止。
+                        return ww_conflict_abort(txn_id);
+                    }
                     // 删除者已 abort（未提交的删除，但删除者已不活跃）
                     // 该删除标记等价于不存在，清除后按正常版本处理
                     ver.deleted_by = INVALID_TXN_ID;
@@ -329,6 +346,12 @@ public:
             // 该版本等价于不存在，跳过继续检查旧版本
             if (ver.create_ts == INVALID_TS && ver.created_by != INVALID_TXN_ID &&
                 ver.created_by != txn_id && !is_active_realtime(ver.created_by)) {
+                if (is_aborting_now(ver.created_by)) {
+                    // 创建者 abort 尚未完成，其未提交版本仍"占用"本记录的最新状态。
+                    // 若跳过，当前事务会读到该版本之下的旧值并继续写（重复分配
+                    // d_next_o_id）。对齐参考实现 No-Wait：视为冲突立即中止。
+                    return ww_conflict_abort(txn_id);
+                }
                 continue;  // 已 abort 的事务的未提交版本，跳过
             }
 
@@ -441,7 +464,9 @@ public:
                     auto& versions = rid_it->second;
                     if (!versions.empty()) {
                         const auto& latest = versions.back();
-                        if (latest.delete_ts != INVALID_TS) {
+                        bool will_erase = (latest.delete_ts != INVALID_TS);
+                        bool will_shrink = (!will_erase && versions.size() > 1);
+                        if (will_erase) {
                             // 最新版本已提交删除，整条从 map 移除
                             tab_it->second.erase(rid_it);
                             // 同步清理删除索引
@@ -450,8 +475,8 @@ public:
                                 di->second.erase(rid);
                                 if (di->second.empty()) deleted_rids_.erase(di);
                             }
-                        } else if (versions.size() > 1) {
-                            // 只保留最新版�?
+                        } else if (will_shrink) {
+                            // 只保留最新版本
                             RecordVersion latest_copy = versions.back();
                             versions.clear();
                             versions.push_back(std::move(latest_copy));

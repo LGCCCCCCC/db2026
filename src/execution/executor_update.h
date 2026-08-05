@@ -42,6 +42,7 @@ class UpdateExecutor : public AbstractExecutor {
         context_ = context;
     }
     std::unique_ptr<RmRecord> Next() override {
+        size_t updated_count = 0;  // 实际完成更新的行数（方案①：未匹配行则 abort 重试）
         for (auto &rid : rids_) {
             // 写路径串行化：对要更新的记录加行级排他锁。
             // 非 MVCC 模式沿用 2PL（wait-die 阻塞等待）；MVCC 模式使用 No-Wait 版本
@@ -76,15 +77,32 @@ class UpdateExecutor : public AbstractExecutor {
                 if (vis == 1 && ver_record != nullptr) {
                     rec = std::move(ver_record);
                 } else if (vis == 0) {
-                    // 无版本链，读物理文件
-                    try { rec = fh_->get_record(rid, context_); } catch (...) { continue; }
+                    // 无版本链，读物理文件；物理行不存在/读失败说明目标记录已消失，
+                    // 绝不能静默跳过（会导致 UPDATE 未执行而事务继续提交）
+                    try {
+                        rec = fh_->get_record(rid, context_);
+                    } catch (...) {
+                        throw TransactionAbortException(context_->txn_->get_transaction_id(),
+                                                        AbortReason::DEADLOCK_PREVENTION);
+                    }
                 } else {
-                    // 不可见，跳过
-                    continue;
+                    // 版本链上目标记录对当前事务不可见（可能被并发修改/删除）。
+                    // 对齐参考实现 TARGET_NOT_VISIBLE：命中行却读不到 → abort 重试，
+                    // 避免"UPDATE 静默未执行 → INSERT 提交而计数器未推进"的卡死窗口。
+                    throw TransactionAbortException(context_->txn_->get_transaction_id(),
+                                                    AbortReason::DEADLOCK_PREVENTION);
                 }
             } else {
                 // 非 MVCC 模式，直接读物理文件
-                try { rec = fh_->get_record(rid, context_); } catch (...) { continue; }
+                try {
+                    rec = fh_->get_record(rid, context_);
+                } catch (...) {
+                    if (context_ != nullptr && context_->txn_ != nullptr) {
+                        throw TransactionAbortException(context_->txn_->get_transaction_id(),
+                                                        AbortReason::DEADLOCK_PREVENTION);
+                    }
+                    throw;  // 无事务上下文：无法 abort，向上传播原始异常
+                }
             }
 
             // MVCC: 写写冲突检测 + 标记旧版本被当前事务修改（SI 和 SER 均需要）
@@ -290,6 +308,18 @@ class UpdateExecutor : public AbstractExecutor {
                 lsn_t lsn = context_->log_mgr_->add_log_to_buffer(&log_rec);
                 context_->txn_->set_prev_lsn(lsn);
             }
+            ++updated_count;  // 本行已完成完整更新（mark_delete + 物理写 + 索引重建）
+        }
+        // 方案①：UPDATE 未匹配任何行 → 抛 TransactionAbortException。
+        // 对齐参考实现：UPDATE 命中目标却读不到/不可见（或索引扫描漏行）时，
+        // 绝不能"静默成功"，否则上层继续提交 INSERT 而 d_next_o_id 未推进 → TPC-C 卡死。
+        if (updated_count == 0) {
+            if (context_ != nullptr && context_->txn_ != nullptr) {
+                throw TransactionAbortException(context_->txn_->get_transaction_id(),
+                                                AbortReason::DEADLOCK_PREVENTION);
+            }
+            // 无事务上下文（如系统内部调用）：无法 abort，抛内部错误
+            throw InternalError("UPDATE matched no visible rows");
         }
         return nullptr;
     }

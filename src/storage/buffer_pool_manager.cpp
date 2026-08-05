@@ -297,3 +297,33 @@ void BufferPoolManager::flush_all_pages(int fd) {
         }
     }
 }
+
+/**
+ * @description: 从buffer_pool中删除指定fd的全部缓存页。
+ * 对应 delete_page 的批量版本：将目标fd的所有帧驱逐（写回脏页、从页表移除、
+ * 从replacer移除、重置元数据、归还free_list）。仍被固定的页跳过。
+ * @param {int} fd 文件句柄
+ */
+void BufferPoolManager::delete_all_pages(int fd) {
+    std::scoped_lock lock{latch_};
+
+    for (size_t i = 0; i < pool_size_; i++) {
+        Page* page = &pages_[i];
+        PageId pid = page->get_page_id();
+        if (pid.fd != fd || pid.page_no == INVALID_PAGE_ID) continue;
+        if (page->pin_count_ != 0) continue;  // 仍被固定：不驱逐（正常关闭路径不应出现）
+
+        if (page->is_dirty()) {
+            if (log_manager_ != nullptr) {
+                log_manager_->flush_log_to_disk();  // WAL 先行
+            }
+            disk_manager_->write_page(pid.fd, pid.page_no, page->get_data(), PAGE_SIZE);
+        }
+        page_table_.erase(pid);
+        replacer_->pin(static_cast<frame_id_t>(i));  // 从 LRU 候选列表中移除（若存在）
+        page->id_ = PageId{.fd = -1, .page_no = INVALID_PAGE_ID};
+        page->is_dirty_ = false;
+        page->reset_memory();
+        free_list_.push_back(static_cast<frame_id_t>(i));
+    }
+}

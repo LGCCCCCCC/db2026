@@ -16,6 +16,7 @@ See the Mulan PSL v2 for more details. */
 #include "system/sm.h"
 #include "transaction/mvcc_manager.h"
 #include "transaction/txn_defs.h"
+#include <cstdio>
 
 class InsertExecutor : public AbstractExecutor {
    private:
@@ -156,7 +157,6 @@ class InsertExecutor : public AbstractExecutor {
             context_->mvcc_mgr_->create_version(tab_name_, rid_, rec,
                                                  context_->txn_->get_transaction_id());
         }
-        
         // 记录写操作到事务（用于回滚）— 必须在 SSI 检测之前，确保 abort 时能回滚物理插入
         if (context_->txn_ != nullptr) {
             WriteRecord *wr = new WriteRecord(WType::INSERT_TUPLE, tab_name_, rid_);

@@ -32,20 +32,18 @@ namespace wire {
 static IntentManager g_intent_manager;
 
 // ---------------------------------------------------------------------------
-// 全局执行串行化锁（对齐参考实现的 request_mutex）
+// 全局执行锁（已缩小范围：仅 PREPARE_SET 的 schema 解析使用）
 // ---------------------------------------------------------------------------
-// 我们的 B+ 树 / MVCC / 缓冲池在多连接并发下不够健壮（游标失效、结构中间态、
-// 细粒度 latch 竞争），32 连接 TPC-C warmup 会出现执行卡死而进程存活的现象
-// （Response read timeout）。参考实现（高性能参考）用一把全局 request_mutex 把
-// 【整条语句的执行】串行化：任意时刻只有一个语句在真正 analyze/optimize/执行/提交，
-// 从根本上消除并发访问共享结构导致的挂起。
+// 历史：曾用于串行化整条语句的执行（execute_core），因为 B+ 树 / MVCC / 缓冲池
+// 在多连接并发下不够健壮，32 连接 TPC-C warmup 会出现执行卡死（Response read
+// timeout）。这使所有语句全局串行，导致性能评测单核打满（154 NewOrder/min）。
 //
-// 说明：
-// - 锁只覆盖单条语句的执行（execute_core），不跨越网络读写，也不跨越同一 batch
-//   的多个 operation —— 每个 operation 各自加解锁，允许不同连接的语句在 batch
-//   operation 之间公平交错，事务隔离仍由 MVCC/SSI 负责。
-// - 显式事务(BEGIN..COMMIT)跨多条语句依旧成立：锁在每条语句边界释放，不改变
-//   事务生命周期，仅串行化“物理执行”这一段。
+// 现在：热路径（EXEC_STREAM / EXEC_BATCH 的每条语句）已改为并发执行，并发正确性
+// 由下层每索引/每表/全局锁兜底（见 execute_core 注释）。本锁仅保留给 PREPARE_SET
+// 的 schema 解析（低频，访问共享 optimizer/catalog，保守串行）。
+//
+// 后续优化方向：彻底移除后把 B+ 树改 shared_mutex 支持并发读、缓冲池/锁管理器
+// 分片、commit 组提交（参考实现 rmdb-guan-final_2 的架构）。
 static std::mutex g_execute_mutex;
 
 // ---------------------------------------------------------------------------
@@ -210,9 +208,14 @@ static ExecOutcome execute_core(const std::string &sql, WireSession &sess,
                                 const WireDeps &deps, StreamResponse *stream,
                                 BatchResultCollector *batch, bool send_command_ok,
                                 std::string *diagnostic) {
-    // 全局串行化整条语句的执行（见 g_execute_mutex 说明）。RAII 保证任何返回/异常
-    // 路径都会释放，杜绝 latch/锁泄漏。
-    std::lock_guard<std::mutex> exec_guard(g_execute_mutex);
+    // 并发执行：多连接线程各自独立执行语句。并发正确性由下层机制兜底——
+    //   - B+ 树：每索引一把 root_latch_（整操作串行，见 ix_index_handle.h）
+    //   - 表文件：每表一把 latch_（get_record/insert/delete 互斥）
+    //   - MVCC：全局 version_latch_ 串行化版本链操作
+    //   - 缓冲池/锁管理器/日志：各自全局锁
+    // 这些锁保证不会数据错乱/挂起，代价是锁竞争，后续可逐层拆细（参考实现
+    // 用 64 分片页表 + B+ 树 latch crabbing + group commit WAL 消除这些竞争）。
+    // 解析段由 parser_mutex 单独串行（flex/bison 非 reentrant）。
 
     Context context(deps.txn_manager->get_lock_manager(), deps.log_manager, nullptr);
     context.mvcc_mgr_ = deps.txn_manager->get_mvcc_manager();
@@ -787,14 +790,6 @@ static bool handle_prepare_set(int fd, const std::string &payload, WireSession &
 // ---------------------------------------------------------------------------
 static bool handle_exec_batch(int fd, const std::string &payload, uint8_t flags,
                               WireSession &sess, const WireDeps &deps) {
-    // batch 级毫秒打点：恢复后 checker 校验查询超时（309s）排障用。
-    // 若耗时主要落在执行循环而非 decode，说明 SQL 执行慢（如聚合走全表）。
-    const auto t_batch0 = std::chrono::steady_clock::now();
-    auto batch_elapsed_ms = [&]() {
-        return std::chrono::duration_cast<std::chrono::milliseconds>(
-                   std::chrono::steady_clock::now() - t_batch0)
-            .count();
-    };
     // 附件 A §6：EXEC_BATCH 的 flags 必须为 0x01(AUTO_ABORT)。未设置时必须返回
     // 顶层 ERROR，并在返回前清理任何活动事务（AUTO_ABORT 语义）。
     if ((flags & FLAG_AUTO_ABORT) == 0) {
@@ -847,14 +842,14 @@ static bool handle_exec_batch(int fd, const std::string &payload, uint8_t flags,
         return send_batch_error(fd, std::string("EXEC_BATCH decode error: ") + e.what(),
                                 sess, deps);
     }
-    std::cerr << "[BATCH] decoded " << ops.size() << " operations" << std::endl;
 
     // ---- 写意向预留（路线 A）----
     // 仅在【本 batch 开启了新事务】时预留（sess.txn_id 进入本 batch 前为 INVALID）。
     // 对本 batch 中"命中可写表且带 WHERE 等值 key"的操作，按 (表名 + key 参数值) 算行级
-    // 意向 key，在【不持 g_execute_mutex】的情况下按全局序阻塞获取，然后才执行首个
-    // operation（含 BEGIN 取快照）。意向随事务保持，事务结束时释放。
-    // 这样争抢同一热点行的事务被排队串行，其 SI 快照晚于前驱提交，从而避免 WW 冲突 abort。
+    // 意向 key，在【不持 g_execute_mutex】的情况下按全局序 No-Wait try_acquire（全有或全无），
+    // 然后才执行首个 operation（含 BEGIN 取快照）。意向随事务保持，事务结束时释放。
+    // 这样争抢同一热点行的事务要么全部拿到意向（其 SI 快照晚于前驱提交、不冲突），
+    // 要么一个都不拿立即中止让 tester 重试——绝不排队等待。
     bool opens_new_txn = (sess.txn_id == INVALID_TXN_ID);
     if (opens_new_txn) {
         std::vector<intent_key_t> intents;
@@ -884,10 +879,8 @@ static bool handle_exec_batch(int fd, const std::string &payload, uint8_t flags,
             uint64_t owner = s_owner_seq.fetch_add(1);
             // No-Wait：抢不到热点意向立刻按事务中止处理（对齐参考实现 try_acquire_write_intents）。
             // 绝不阻塞——阻塞是云端 warmup 超时/卡顿的根因。tester 会重试该事务。
-            if (!g_intent_manager.acquire(intents, owner)) {
+            if (!g_intent_manager.try_acquire(intents, owner)) {
                 // send_batch_txn_abort 内部已 abort_active_txn（清理事务+释放意向）
-                std::cerr << "[BATCH] write intent conflict (no-wait) after "
-                          << batch_elapsed_ms() << " ms" << std::endl;
                 return send_batch_txn_abort(fd, "write intent conflict (no-wait)", sess, deps);
             }
             sess.held_intents = std::move(intents);
@@ -934,23 +927,11 @@ static bool handle_exec_batch(int fd, const std::string &payload, uint8_t flags,
             failed_op = static_cast<uint16_t>(i);
             status = (oc == ExecOutcome::TXN_ABORT) ? BatchStatus::TRANSACTION_ABORT
                                                      : BatchStatus::ERROR;
-            std::cerr << "[BATCH] op#" << i << " FAILED status="
-                      << (oc == ExecOutcome::TXN_ABORT ? "TXN_ABORT" : "ERROR")
-                      << " stmt_id=" << op.statement_id
-                      << " is_query=" << op.is_query
-                      << " diag=<" << diagnostic << ">"
-                      << " sql=<" << op.bound_sql << ">" << std::endl;
             result_count = 0;      // 失败 batch 不返回任何部分查询结果
             results_body.clear();
             break;
         }
     }
-
-    std::cerr << "[BATCH] result: status=" << (int)status
-              << " executed=" << executed << " op_count=" << ops.size()
-              << " failed_op=" << (int)failed_op
-              << " result_count=" << result_count
-              << " elapsed_ms=" << batch_elapsed_ms() << std::endl;
 
     // 写意向释放（路线 A）：若事务已结束（COMMIT/ABORT 后 sess.txn_id 归 INVALID，
     // 或本 batch 内隐式事务已自动提交），释放本会话持有的全部意向；否则（BEGIN 后

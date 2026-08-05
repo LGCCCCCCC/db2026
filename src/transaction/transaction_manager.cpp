@@ -11,6 +11,7 @@ See the Mulan PSL v2 for more details. */
 #include "transaction_manager.h"
 #include "record/rm_file_handle.h"
 #include "system/sm_manager.h"
+#include <cstdio>
 
 std::unordered_map<txn_id_t, Transaction *> TransactionManager::txn_map = {};
 

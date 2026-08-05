@@ -88,6 +88,16 @@ class BufferPoolManager {
 
     void flush_all_pages(int fd);
 
+    /**
+     * @description: 从buffer_pool中删除指定fd的全部缓存页（关闭/删除文件前调用）。
+     * 文件关闭后其 fd 可能被 OS 复用给新文件，若旧页仍残留在缓存中，按 {fd, page_no}
+     * 查找会命中残留页（例如 drop 后重建同名表/索引时读到旧 B+ 树页，插入报
+     * "Duplicate key violates unique index constraint"）。因此在关闭表/索引文件句柄时
+     * 必须把该 fd 的所有缓存页一并驱逐，保证 fd 复用后读到的是磁盘上的新文件内容。
+     * 仍被固定（pin_count>0）的页跳过不驱逐（正常关闭路径不应存在）。
+     */
+    void delete_all_pages(int fd);
+
    private:
     bool find_victim_page(frame_id_t* frame_id);
 

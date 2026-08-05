@@ -79,6 +79,9 @@ class RmManager {
                                   sizeof(file_handle->file_hdr_));
         // 缓冲区的所有页刷到磁盘，注意这句话必须写在close_file前面
         buffer_pool_manager_->flush_all_pages(file_handle->fd_);
+        // 关键：关闭文件后 fd 可能被 OS 复用于新文件，必须把该 fd 的缓存页全部驱逐，
+        // 否则 drop 后重建同名表时按 {fd,page_no} 命中旧残留页（Duplicate key）。
+        buffer_pool_manager_->delete_all_pages(file_handle->fd_);
         disk_manager_->close_file(file_handle->fd_);
     }
 };
