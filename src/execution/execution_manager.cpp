@@ -230,6 +230,7 @@ void QlManager::run_cmd_utility(std::shared_ptr<Plan> plan, txn_id_t *txn_id, Co
 // CSV 格式：第一行为表头（列名），后续行为数据，字段以逗号分隔。
 // 根据目标表的列元数据类型进行转换并批量插入。
 void QlManager::run_load(std::shared_ptr<LoadPlan> plan, Context *context, txn_id_t *txn_id) {
+    (void)txn_id;  // LOAD 去 WAL 化后不再分批提交，会话事务号无需在此更新
     const std::string &file_name = plan->file_name_;
     const std::string &tab_name = plan->tab_name_;
 
@@ -373,55 +374,20 @@ void QlManager::run_load(std::shared_ptr<LoadPlan> plan, Context *context, txn_i
             }
         }
 
-        // ===== 批量装载路径：有意跳过 MVCC 版本链 / 事务写集 / SSI 记录 =====
-        // LOAD 是装载阶段独占执行的批量导入，不存在并发读写，
-        // 逐行维护这些并发控制结构在千万行规模下会直接耗尽内存并拖垮耗时，
-        // 而它们对装载结果的正确性没有贡献。
-        // 持久性仍由下面的 WAL + 分批 COMMIT（含 fdatasync）保证。
-
-        // WAL: 写 INSERT 日志（恢复所需，必须保留）
-        if (context->log_mgr_ != nullptr && context->txn_ != nullptr) {
-            InsertLogRecord log_rec(context->txn_->get_transaction_id(), rec, rid, tab_name);
-            log_rec.prev_lsn_ = context->txn_->get_prev_lsn();
-            lsn_t lsn = context->log_mgr_->add_log_to_buffer(&log_rec);
-            context->txn_->set_prev_lsn(lsn);
-        }
-
-        // 分批提交：控制单个事务的规模，避免长事务累积状态。
-        // 题面明确建议"限制缓冲池及事务写集容量并分批COMMIT"。
-        static constexpr size_t LOAD_BATCH_ROWS = 50000;
-        if (context->txn_ != nullptr && (line_no % LOAD_BATCH_ROWS) == 0) {
-            txn_id_t done_id = context->txn_->get_transaction_id();
-            txn_mgr_->commit(context->txn_, context->log_mgr_);
-            txn_mgr_->cleanup_txn(done_id);
-            // 开启新事务承接后续行，保持与原会话相同的隔离级别
-            context->txn_ = txn_mgr_->begin(nullptr, context->log_mgr_);
-            context->txn_->set_txn_mode(false);
-            context->txn_->set_isolation_level(context->session_isolation_level_);
-            if (txn_id != nullptr) {
-                *txn_id = context->txn_->get_transaction_id();
-            }
-        }
+        // ===== LOAD 去 WAL 化（对齐决赛参考实现的 bulk_load 语义）=====
+        // LOAD 是装载阶段独占执行的批量导入，不存在并发读写：
+        //  1. 不写逐行 INSERT WAL 日志、不做分批 COMMIT——恢复（analyze/redo/undo）
+        //     路径完全接触不到 LOAD 数据，从根上消除"崩溃恢复时 undo 误删已提交
+        //     LOAD 行"的窗口（此前云端 COUNT(stock) 少 20611 行的根因）。
+        //  2. MVCC 版本链 / 事务写集 / SSI 记录逐行维护在千万行规模下会直接耗尽
+        //     内存并拖垮耗时，LOAD 路径有意跳过（它们对装载结果没有贡献）。
+        //  3. 持久性由装载结束后的 flush_all_pages() 落盘保证（对齐参考实现的
+        //     fh->flush()）；事务由 execute_core 的隐式提交统一收尾，该事务在
+        //     WAL 中不含任何操作记录（仅一条空 COMMIT），恢复时无 redo/undo 工作。
     }
 
-    // 装载结束后：提交剩余不足一批（< LOAD_BATCH_ROWS）的行。
-    // 否则这批插入会留在未提交事务中，崩溃恢复时被 undo 物理删除；
-    // 提前在装载语句内提交并 fdatasync，可消除"语句返回后、execute_core
-    // 自动提交前被 SIGKILL"的丢行窗口。与分批提交保持一致的收尾方式。
-    if (context->txn_ != nullptr) {
-        txn_id_t done_id = context->txn_->get_transaction_id();
-        txn_mgr_->commit(context->txn_, context->log_mgr_);
-        txn_mgr_->cleanup_txn(done_id);
-        // 开启新事务承接后续语句（与分批提交一致），保持与原会话相同的隔离级别
-        context->txn_ = txn_mgr_->begin(nullptr, context->log_mgr_);
-        context->txn_->set_txn_mode(false);
-        context->txn_->set_isolation_level(context->session_isolation_level_);
-        if (txn_id != nullptr) {
-            *txn_id = context->txn_->get_transaction_id();
-        }
-    }
-
-    // 装载结束后把脏页刷盘，确保 "Database disk after loading" 反映真实数据量
+    // 装载结束后把脏页刷盘，确保 "Database disk after loading" 反映真实数据量。
+    // LOAD 行不写 WAL，持久性完全依赖这次数据页落盘（对齐参考实现的 fh->flush()）。
     sm_manager_->flush_all_pages();
 }
 
