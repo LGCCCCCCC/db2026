@@ -912,6 +912,84 @@ Iid IxIndexHandle::upper_bound(const char *key) {
 }
 
 /**
+ * @brief 返回严格小于（inclusive=false）或小于等于（inclusive=true）upper_key 的最大键值对。
+ *
+ * 先 find_leaf_page 定位 upper_key 所在的叶子，在叶子上做 l=0 的
+ * 上界（inclusive）/下界（inclusive=false）二分，取其前一个 slot；
+ * 若该叶子没有更小的键，则沿 prev_leaf 链回跳（跳过空叶子）取最后一个 slot。
+ * 用于 MIN/MAX 索引聚合执行器：MAX 从 prefix+max_suffix 开始逐次取前驱，
+ * 配合前缀匹配即可在 O(log N + k) 内找到分区内最大值。
+ *
+ * @param upper_key 上界键（复合索引全列字节）
+ * @param[out] key 找到的键（col_tot_len 字节）
+ * @param[out] rid 找到的 Rid
+ * @param inclusive true 时允许返回等于 upper_key 的键
+ * @return 是否找到前驱（false = 树上不存在任何 <=/upper_key 的键）
+ */
+bool IxIndexHandle::predecessor(const char *upper_key, std::string *key, Rid *rid, bool inclusive) {
+    std::lock_guard<std::recursive_mutex> guard(root_latch_);  // RAII：异常安全释放
+    if (upper_key == nullptr || key == nullptr || rid == nullptr) {
+        return false;
+    }
+    auto [leaf_node, is_root_locked] = find_leaf_page(upper_key, Operation::FIND, nullptr, false);
+
+    // 叶子节点二分：找第一个 > upper_key 的位置（inclusive），
+    // 或第一个 >= upper_key 的位置（!inclusive）。前驱 = pos - 1。
+    int l = 0, r = leaf_node->get_size();
+    while (l < r) {
+        int mid = (l + r) >> 1;
+        int cmp = ix_compare(upper_key, leaf_node->get_key(mid),
+                             file_hdr_->col_types_, file_hdr_->col_lens_);
+        bool key_gt_upper;
+        if (inclusive) {
+            key_gt_upper = (cmp < 0);   // key[mid] > upper_key
+        } else {
+            key_gt_upper = (cmp <= 0);  // key[mid] >= upper_key
+        }
+        if (key_gt_upper) {
+            r = mid;
+        } else {
+            l = mid + 1;
+        }
+    }
+    int slot = l - 1;
+
+    // 当前叶子没有更小的键，沿 prev_leaf 链回跳（跳过空叶子）
+    while (slot < 0) {
+        page_id_t prev_leaf = leaf_node->get_prev_leaf();
+        if (prev_leaf == IX_LEAF_HEADER_PAGE || prev_leaf == IX_NO_PAGE) {
+            buffer_pool_manager_->unpin_page(leaf_node->get_page_id(), false);
+            delete leaf_node;
+            if (is_root_locked) root_latch_.unlock();
+            return false;
+        }
+        buffer_pool_manager_->unpin_page(leaf_node->get_page_id(), false);
+        delete leaf_node;
+        leaf_node = fetch_node(prev_leaf);
+        while (leaf_node->get_size() == 0) {
+            prev_leaf = leaf_node->get_prev_leaf();
+            if (prev_leaf == IX_LEAF_HEADER_PAGE || prev_leaf == IX_NO_PAGE) {
+                buffer_pool_manager_->unpin_page(leaf_node->get_page_id(), false);
+                delete leaf_node;
+                if (is_root_locked) root_latch_.unlock();
+                return false;
+            }
+            buffer_pool_manager_->unpin_page(leaf_node->get_page_id(), false);
+            delete leaf_node;
+            leaf_node = fetch_node(prev_leaf);
+        }
+        slot = leaf_node->get_size() - 1;
+    }
+
+    key->assign(leaf_node->get_key(slot), file_hdr_->col_tot_len_);
+    *rid = *leaf_node->get_rid(slot);
+    buffer_pool_manager_->unpin_page(leaf_node->get_page_id(), false);
+    delete leaf_node;
+    if (is_root_locked) root_latch_.unlock();
+    return true;
+}
+
+/**
  * @brief 指向最后一个叶子的最后一个结点的后一个
  * 用处在于可以作为IxScan的最后一个
  *

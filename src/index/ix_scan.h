@@ -34,5 +34,9 @@ class IxScan : public RecScan {
 
     Rid rid() const override;
 
+    // 读取当前 iid 处的复合索引键（col_tot_len 字节）到 out。
+    // 供索引聚合执行器（MIN/COUNT）在不取堆记录的情况下直接使用键值。
+    void current_key(std::string *out) const;
+
     const Iid &iid() const { return iid_; }
 };

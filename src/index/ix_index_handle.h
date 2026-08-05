@@ -183,6 +183,10 @@ class IxIndexHandle {
     // for search
     bool get_value(const char *key, std::vector<Rid> *result, Transaction *transaction);
 
+    // 返回严格小于 upper_key（inclusive=false）或小于等于 upper_key（inclusive=true）的最大键值对。
+    // 用于 MIN/MAX 索引聚合执行器的 O(log N) 前驱查找。
+    bool predecessor(const char *upper_key, std::string *key, Rid *rid, bool inclusive = false);
+
     std::pair<IxNodeHandle *, bool> find_leaf_page(const char *key, Operation operation, Transaction *transaction,
                                                  bool find_first = false);
 

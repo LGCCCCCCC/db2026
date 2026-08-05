@@ -618,6 +618,15 @@ public:
         return compute_visible_nolock(versions, txn_id, start_ts, active_at_begin, out_record);
     }
 
+    // 本表当前是否存在任何版本链（未清理的写入/删除）。用于索引聚合执行器的
+    // 快速路径：无版本链时所有索引条目对任意快照都等于物理最新数据，
+    // 可直接按索引键计数/取极值，省去逐条目可见性判定与堆记录读取。
+    bool table_has_version_chains(const std::string& tab_name) const {
+        std::lock_guard<std::mutex> lock(version_latch_);
+        auto it = version_store_.find(tab_name);
+        return it != version_store_.end() && !it->second.empty();
+    }
+
     /**
      * 收集本表"物理上已不存在但对当前事务快照仍可见"的记录。
      * 用于补充 SeqScan：当其他事务删除并提交了某记录，物理 slot 已释放，

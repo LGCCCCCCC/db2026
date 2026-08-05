@@ -72,6 +72,12 @@ class Planner {
     // int get_indexNo(std::string tab_name, std::vector<Condition> curr_conds);
     bool get_index_cols(std::string tab_name, std::vector<Condition> curr_conds, std::vector<std::string>& index_col_names);
 
+    // 索引聚合改写：单表 MIN/MAX 且聚合列前所有索引列均有等值条件时，
+    // 用 B+ 树前驱/首键 O(log N) 求解，避免全表哈希聚合。
+    std::shared_ptr<Plan> try_minmax_index_aggregate(std::shared_ptr<Query> query, std::shared_ptr<Plan> scan_plan, Context *context);
+    // 索引聚合改写：单表 COUNT 且索引首列有等值条件时，对索引条目计数。
+    std::shared_ptr<Plan> try_count_index_aggregate(std::shared_ptr<Query> query, std::shared_ptr<Plan> scan_plan, Context *context);
+
     ColType interp_sv_type(ast::SvType sv_type) {
         std::map<ast::SvType, ColType> m = {
             {ast::SV_TYPE_INT, TYPE_INT}, {ast::SV_TYPE_FLOAT, TYPE_FLOAT}, {ast::SV_TYPE_STRING, TYPE_STRING}};

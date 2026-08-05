@@ -11,6 +11,7 @@ See the Mulan PSL v2 for more details. */
 #include "wire_connection.h"
 
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -786,6 +787,14 @@ static bool handle_prepare_set(int fd, const std::string &payload, WireSession &
 // ---------------------------------------------------------------------------
 static bool handle_exec_batch(int fd, const std::string &payload, uint8_t flags,
                               WireSession &sess, const WireDeps &deps) {
+    // batch 级毫秒打点：恢复后 checker 校验查询超时（309s）排障用。
+    // 若耗时主要落在执行循环而非 decode，说明 SQL 执行慢（如聚合走全表）。
+    const auto t_batch0 = std::chrono::steady_clock::now();
+    auto batch_elapsed_ms = [&]() {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(
+                   std::chrono::steady_clock::now() - t_batch0)
+            .count();
+    };
     // 附件 A §6：EXEC_BATCH 的 flags 必须为 0x01(AUTO_ABORT)。未设置时必须返回
     // 顶层 ERROR，并在返回前清理任何活动事务（AUTO_ABORT 语义）。
     if ((flags & FLAG_AUTO_ABORT) == 0) {
@@ -877,6 +886,8 @@ static bool handle_exec_batch(int fd, const std::string &payload, uint8_t flags,
             // 绝不阻塞——阻塞是云端 warmup 超时/卡顿的根因。tester 会重试该事务。
             if (!g_intent_manager.acquire(intents, owner)) {
                 // send_batch_txn_abort 内部已 abort_active_txn（清理事务+释放意向）
+                std::cerr << "[BATCH] write intent conflict (no-wait) after "
+                          << batch_elapsed_ms() << " ms" << std::endl;
                 return send_batch_txn_abort(fd, "write intent conflict (no-wait)", sess, deps);
             }
             sess.held_intents = std::move(intents);
@@ -938,7 +949,8 @@ static bool handle_exec_batch(int fd, const std::string &payload, uint8_t flags,
     std::cerr << "[BATCH] result: status=" << (int)status
               << " executed=" << executed << " op_count=" << ops.size()
               << " failed_op=" << (int)failed_op
-              << " result_count=" << result_count << std::endl;
+              << " result_count=" << result_count
+              << " elapsed_ms=" << batch_elapsed_ms() << std::endl;
 
     // 写意向释放（路线 A）：若事务已结束（COMMIT/ABORT 后 sess.txn_id 归 INVALID，
     // 或本 batch 内隐式事务已自动提交），释放本会话持有的全部意向；否则（BEGIN 后

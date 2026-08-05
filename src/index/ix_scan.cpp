@@ -47,3 +47,11 @@ Rid IxScan::rid() const {
     std::lock_guard<std::recursive_mutex> guard(ih_->root_latch_);
     return ih_->get_rid(iid_);
 }
+
+void IxScan::current_key(std::string *out) const {
+    std::lock_guard<std::recursive_mutex> guard(ih_->root_latch_);
+    IxNodeHandle *node = ih_->fetch_node(iid_.page_no);
+    out->assign(node->get_key(iid_.slot_no), ih_->file_hdr_->col_tot_len_);
+    ih_->buffer_pool_manager_->unpin_page(node->get_page_id(), false);
+    delete node;
+}

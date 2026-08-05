@@ -46,6 +46,8 @@ typedef enum PlanTag{
     T_Projection,
     T_Filter,
     T_Aggregate,    // 新增：聚合
+    T_MinMaxIndexAggregate,   // 新增：索引聚合（MIN/MAX，O(log N) 前驱/首键）
+    T_CountIndexAggregate,    // 新增：索引聚合（COUNT，索引条目计数）
     T_Union,        // 新增：Union集合算子
     T_SetIsolationLevel,  // 新增：设置隔离级别
     T_StaticCheckpoint,   // 新增：静态检查点
@@ -219,6 +221,59 @@ class AggregatePlan : public Plan
         std::vector<Condition> havings_;
         std::vector<std::string> col_aliases_;
         std::vector<bool> is_distinct_;
+};
+
+// 索引聚合计划：MIN/MAX（通过 B+ 树前驱/首键 O(log N) 求解）
+class MinMaxIndexAggregatePlan : public Plan
+{
+    public:
+        MinMaxIndexAggregatePlan(std::string tab_name,
+                                 std::vector<Condition> conds,
+                                 std::vector<std::string> index_col_names,
+                                 TabCol agg_col,
+                                 AggType agg_type,
+                                 std::vector<TabCol> output_cols)
+        {
+            Plan::tag = T_MinMaxIndexAggregate;
+            tab_name_ = std::move(tab_name);
+            conds_ = std::move(conds);
+            index_col_names_ = std::move(index_col_names);
+            agg_col_ = std::move(agg_col);
+            agg_type_ = agg_type;
+            output_cols_ = std::move(output_cols);
+        }
+        ~MinMaxIndexAggregatePlan() {}
+        std::string tab_name_;
+        std::vector<Condition> conds_;
+        std::vector<std::string> index_col_names_;
+        TabCol agg_col_;
+        AggType agg_type_;
+        std::vector<TabCol> output_cols_;
+};
+
+// 索引聚合计划：COUNT（对索引范围内的可见条目计数，不取堆记录）
+class CountIndexAggregatePlan : public Plan
+{
+    public:
+        CountIndexAggregatePlan(std::string tab_name,
+                                std::vector<Condition> conds,
+                                std::vector<std::string> index_col_names,
+                                bool count_star,
+                                std::vector<TabCol> output_cols)
+        {
+            Plan::tag = T_CountIndexAggregate;
+            tab_name_ = std::move(tab_name);
+            conds_ = std::move(conds);
+            index_col_names_ = std::move(index_col_names);
+            count_star_ = count_star;
+            output_cols_ = std::move(output_cols);
+        }
+        ~CountIndexAggregatePlan() {}
+        std::string tab_name_;
+        std::vector<Condition> conds_;
+        std::vector<std::string> index_col_names_;
+        bool count_star_ = false;
+        std::vector<TabCol> output_cols_;
 };
 
 // LIMIT 计划节点

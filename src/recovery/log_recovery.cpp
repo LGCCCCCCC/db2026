@@ -10,6 +10,7 @@ See the Mulan PSL v2 for more details. */
 
 #include "log_recovery.h"
 #include <algorithm>
+#include <chrono>
 #include <fstream>
 #include <cstring>
 #include <vector>
@@ -284,6 +285,7 @@ void RecoveryManager::analyze() {
     redo_list_.clear();
     undo_list_.clear();
     log_entries_.clear();
+    const auto t0 = std::chrono::steady_clock::now();
 
     if (disk_manager_->GetLogFd() == -1) {
         return;
@@ -407,7 +409,11 @@ void RecoveryManager::analyze() {
 
     std::cerr << "[Recovery] analyze done: redo=" << redo_list_.size()
               << " undo=" << undo_list_.size()
-              << " entries=" << log_entries_.size() << std::endl;
+              << " entries=" << log_entries_.size()
+              << " elapsed_ms=" << std::chrono::duration_cast<std::chrono::milliseconds>(
+                                       std::chrono::steady_clock::now() - t0)
+                                       .count()
+              << std::endl;
 }
 
 // ============================================================
@@ -416,6 +422,7 @@ void RecoveryManager::analyze() {
 
 void RecoveryManager::redo() {
     size_t error_count = 0;
+    const auto t0 = std::chrono::steady_clock::now();
     for (auto& entry : log_entries_) {
         if (redo_list_.find(entry.txn_id) == redo_list_.end()) continue;
 
@@ -512,6 +519,9 @@ void RecoveryManager::redo() {
         // log_buf 指向内存镜像，无需释放
     }
     std::cerr << "[Recovery] redo done." << (error_count ? " exceptions=" + std::to_string(error_count) : "")
+              << " elapsed_ms=" << std::chrono::duration_cast<std::chrono::milliseconds>(
+                                       std::chrono::steady_clock::now() - t0)
+                                       .count()
               << std::endl;
 }
 
@@ -604,6 +614,7 @@ void RecoveryManager::collect_committed_update_offsets() {
 
 void RecoveryManager::undo() {
     size_t error_count = 0;
+    const auto t0 = std::chrono::steady_clock::now();
 
     // 预收集：所有已提交事务的 INSERT 占用的 rid（覆盖整个 WAL，含 checkpoint 前）。
     // 已提交、已落盘的行可能与 checkpoint 后未提交事务复用同一 slot（纯 key 表如
@@ -772,6 +783,9 @@ void RecoveryManager::undo() {
     }
 
     std::cerr << "[Recovery] undo done." << (error_count ? " exceptions=" + std::to_string(error_count) : "")
+              << " elapsed_ms=" << std::chrono::duration_cast<std::chrono::milliseconds>(
+                                       std::chrono::steady_clock::now() - t0)
+                                       .count()
               << std::endl;
     log_entries_.clear();
     redo_list_.clear();

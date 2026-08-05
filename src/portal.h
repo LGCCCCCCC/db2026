@@ -27,6 +27,8 @@ See the Mulan PSL v2 for more details. */
 #include "execution/execution_sort.h"
 #include "execution/executor_multi_sort.h"
 #include "execution/executor_aggregate.h"
+#include "execution/executor_minmax_index_aggregate.h"
+#include "execution/executor_count_index_aggregate.h"
 #include "execution/executor_union.h"
 #include "execution/executor_limit.h"
 #include "common/common.h"
@@ -103,6 +105,12 @@ class Portal
                             sel_cols = agg_plan->sel_cols_;
                             col_aliases = agg_plan->col_aliases_;
                             // 聚合计划已经包含所有必要信息，不需要继续递归
+                            return;
+                        } else if (auto minmax_plan = std::dynamic_pointer_cast<MinMaxIndexAggregatePlan>(plan)) {
+                            sel_cols = minmax_plan->output_cols_;
+                            return;
+                        } else if (auto count_plan = std::dynamic_pointer_cast<CountIndexAggregatePlan>(plan)) {
+                            sel_cols = count_plan->output_cols_;
                             return;
                         } else if (auto sort_plan = std::dynamic_pointer_cast<SortPlan>(plan)) {
                             // Sort 递归处理其子计划
@@ -285,6 +293,14 @@ class Portal
                 x->is_distinct_,
                 context
             );
+        } else if(auto x = std::dynamic_pointer_cast<MinMaxIndexAggregatePlan>(plan)) {
+            return std::make_unique<MinMaxIndexAggregateExecutor>(
+                sm_manager_, x->tab_name_, x->conds_, x->index_col_names_,
+                x->agg_col_, x->agg_type_, x->output_cols_, context);
+        } else if(auto x = std::dynamic_pointer_cast<CountIndexAggregatePlan>(plan)) {
+            return std::make_unique<CountIndexAggregateExecutor>(
+                sm_manager_, x->tab_name_, x->conds_, x->index_col_names_,
+                x->output_cols_, context);
         } else if(auto x = std::dynamic_pointer_cast<UnionPlan>(plan)) {
             std::vector<std::unique_ptr<AbstractExecutor>> children;
             for (auto& subplan : x->subplans_) {

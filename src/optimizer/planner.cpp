@@ -293,6 +293,111 @@ std::shared_ptr<Query> Planner::logical_optimization(std::shared_ptr<Query> quer
     return query;
 }
 
+// 索引聚合改写：单表 MIN/MAX 且聚合列前所有索引列均有等值条件时，
+// 用 B+ 树前驱/首键 O(log N) 求解，避免全表哈希聚合。
+std::shared_ptr<Plan> Planner::try_minmax_index_aggregate(std::shared_ptr<Query> query, std::shared_ptr<Plan> scan_plan, Context *context) {
+    if (query == nullptr || context == nullptr || context->txn_ == nullptr ||
+        !is_mvcc_level(context->txn_->get_isolation_level())) {
+        return nullptr;
+    }
+    if (query->tables.size() != 1 || query->cols.size() != 1 ||
+        query->agg_types.size() != 1 ||
+        (query->agg_types[0] != AGG_MIN && query->agg_types[0] != AGG_MAX) ||
+        !query->group_by_cols.empty() || !query->having_conds.empty() ||
+        (!query->agg_is_distinct.empty() && query->agg_is_distinct[0])) {
+        return nullptr;
+    }
+    auto x_stmt = std::dynamic_pointer_cast<ast::SelectStmt>(query->parse);
+    if (x_stmt && x_stmt->has_sort) {
+        return nullptr;
+    }
+
+    auto scan = std::dynamic_pointer_cast<ScanPlan>(scan_plan);
+    if (scan == nullptr || scan->tag != T_IndexScan || scan->index_col_names_.empty()) {
+        return nullptr;
+    }
+
+    TabMeta &tab = sm_manager_->db_.get_table(scan->tab_name_);
+    if (!tab.is_index(scan->index_col_names_)) {
+        return nullptr;
+    }
+    IndexMeta index_meta = *tab.get_index_meta(scan->index_col_names_);
+    if (index_meta.col_num <= 1) {
+        return nullptr;
+    }
+
+    // 聚合列必须是索引中第一个非前缀列；其前的每一列都需要等值条件
+    const std::string &agg_col_name = query->cols[0].col_name;
+    int prefix_cols = 0;
+    for (const auto &index_col : index_meta.cols) {
+        if (index_col.name == agg_col_name) {
+            break;
+        }
+        auto cond_it = std::find_if(scan->conds_.begin(), scan->conds_.end(), [&](const Condition &cond) {
+            return cond.is_rhs_val && cond.op == OP_EQ && cond.rhs_val.raw != nullptr &&
+                   cond.lhs_col.tab_name == scan->tab_name_ && cond.lhs_col.col_name == index_col.name;
+        });
+        if (cond_it == scan->conds_.end()) {
+            return nullptr;
+        }
+        prefix_cols++;
+    }
+    if (prefix_cols <= 0 || prefix_cols >= index_meta.col_num ||
+        index_meta.cols[prefix_cols].name != agg_col_name) {
+        return nullptr;
+    }
+
+    TabCol agg_col{scan->tab_name_, agg_col_name};
+    return std::make_shared<MinMaxIndexAggregatePlan>(scan->tab_name_, scan->conds_,
+                                                      scan->index_col_names_, agg_col,
+                                                      query->agg_types[0], query->cols);
+}
+
+// 索引聚合改写：单表 COUNT 且索引首列有等值条件时，对索引条目计数，避免全表扫描。
+std::shared_ptr<Plan> Planner::try_count_index_aggregate(std::shared_ptr<Query> query, std::shared_ptr<Plan> scan_plan, Context *context) {
+    if (query == nullptr || context == nullptr || context->txn_ == nullptr ||
+        !is_mvcc_level(context->txn_->get_isolation_level())) {
+        return nullptr;
+    }
+    if (query->tables.size() != 1 || query->cols.size() != 1 ||
+        query->agg_types.size() != 1 || query->agg_types[0] != AGG_COUNT ||
+        !query->group_by_cols.empty() || !query->having_conds.empty() ||
+        (!query->agg_is_distinct.empty() && query->agg_is_distinct[0])) {
+        return nullptr;
+    }
+    auto x_stmt = std::dynamic_pointer_cast<ast::SelectStmt>(query->parse);
+    if (x_stmt && x_stmt->has_sort) {
+        return nullptr;
+    }
+
+    auto scan = std::dynamic_pointer_cast<ScanPlan>(scan_plan);
+    if (scan == nullptr || scan->tag != T_IndexScan || scan->index_col_names_.empty()) {
+        return nullptr;
+    }
+
+    TabMeta &tab = sm_manager_->db_.get_table(scan->tab_name_);
+    if (!tab.is_index(scan->index_col_names_)) {
+        return nullptr;
+    }
+    IndexMeta index_meta = *tab.get_index_meta(scan->index_col_names_);
+
+    // 要求索引首列有等值条件，保证扫描范围有界
+    bool first_col_eq = false;
+    for (const auto &cond : scan->conds_) {
+        if (cond.is_rhs_val && cond.op == OP_EQ && cond.rhs_val.raw != nullptr &&
+            cond.lhs_col.tab_name == scan->tab_name_ && cond.lhs_col.col_name == index_meta.cols[0].name) {
+            first_col_eq = true;
+            break;
+        }
+    }
+    if (!first_col_eq) {
+        return nullptr;
+    }
+
+    return std::make_shared<CountIndexAggregatePlan>(scan->tab_name_, scan->conds_,
+                                                     scan->index_col_names_, true, query->cols);
+}
+
 std::shared_ptr<Plan> Planner::physical_optimization(std::shared_ptr<Query> query, Context *context)
 {
     std::shared_ptr<Plan> plan = make_one_rel(query);
@@ -307,16 +412,27 @@ std::shared_ptr<Plan> Planner::physical_optimization(std::shared_ptr<Query> quer
     }
     
     if (has_aggregation || !query->group_by_cols.empty()) {
-        plan = std::make_shared<AggregatePlan>(
-            T_Aggregate,
-            std::move(plan),
-            query->cols,
-            query->agg_types,
-            query->group_by_cols,
-            query->having_conds,
-            query->col_aliases,
-            query->agg_is_distinct
-        );
+        // 优先尝试索引聚合改写（单表 MIN/MAX/COUNT + 等值前缀），避免全表哈希聚合
+        auto minmax_plan = try_minmax_index_aggregate(query, plan, context);
+        if (minmax_plan != nullptr) {
+            plan = std::move(minmax_plan);
+        } else {
+            auto count_plan = try_count_index_aggregate(query, plan, context);
+            if (count_plan != nullptr) {
+                plan = std::move(count_plan);
+            } else {
+                plan = std::make_shared<AggregatePlan>(
+                    T_Aggregate,
+                    std::move(plan),
+                    query->cols,
+                    query->agg_types,
+                    query->group_by_cols,
+                    query->having_conds,
+                    query->col_aliases,
+                    query->agg_is_distinct
+                );
+            }
+        }
     }
     
     // 其他物理优化
@@ -503,6 +619,13 @@ std::shared_ptr<Plan> Planner::make_one_rel(std::shared_ptr<Query> query)
 }
 
 
+// 判断计划节点是否为聚合节点（普通聚合或索引聚合）
+static bool is_aggregate_plan(const std::shared_ptr<Plan> &plan) {
+    return std::dynamic_pointer_cast<AggregatePlan>(plan) != nullptr ||
+           std::dynamic_pointer_cast<MinMaxIndexAggregatePlan>(plan) != nullptr ||
+           std::dynamic_pointer_cast<CountIndexAggregatePlan>(plan) != nullptr;
+}
+
 std::shared_ptr<Plan> Planner::generate_sort_plan(std::shared_ptr<Query> query, std::shared_ptr<Plan> plan)
 {
     auto x = std::dynamic_pointer_cast<ast::SelectStmt>(query->parse);
@@ -511,10 +634,7 @@ std::shared_ptr<Plan> Planner::generate_sort_plan(std::shared_ptr<Query> query, 
     }
 
     // 判断是否有聚合计划（sort 在 aggregate 之上）
-    bool has_aggregate = false;
-    if (std::dynamic_pointer_cast<AggregatePlan>(plan)) {
-        has_aggregate = true;
-    }
+    bool has_aggregate = is_aggregate_plan(plan);
 
     std::vector<TabCol> sort_tab_cols;
     std::vector<bool> sort_is_descs;
@@ -589,27 +709,27 @@ std::shared_ptr<Plan> Planner::generate_select_plan(std::shared_ptr<Query> query
     // 检查计划树顶层是否已经包含聚合节点（直接或被 Sort/Limit 包裹）
     // 如果有聚合节点，AggregateExecutor 已经处理了投影，不需要再包裹 ProjectionPlan
     bool has_aggregate_at_top = false;
-    if (std::dynamic_pointer_cast<AggregatePlan>(plannerRoot)) {
+    if (is_aggregate_plan(plannerRoot)) {
         has_aggregate_at_top = true;
     } else if (auto sort_plan = std::dynamic_pointer_cast<SortPlan>(plannerRoot)) {
-        if (std::dynamic_pointer_cast<AggregatePlan>(sort_plan->subplan_)) {
+        if (is_aggregate_plan(sort_plan->subplan_)) {
             has_aggregate_at_top = true;
         }
     } else if (auto msort_plan = std::dynamic_pointer_cast<MultiSortPlan>(plannerRoot)) {
-        if (std::dynamic_pointer_cast<AggregatePlan>(msort_plan->subplan_)) {
+        if (is_aggregate_plan(msort_plan->subplan_)) {
             has_aggregate_at_top = true;
         }
     } else if (auto limit_plan = std::dynamic_pointer_cast<LimitPlan>(plannerRoot)) {
         // Limit 下面可能是 Aggregate 或 Sort(Aggregate)
         auto sub = limit_plan->subplan_;
-        if (std::dynamic_pointer_cast<AggregatePlan>(sub)) {
+        if (is_aggregate_plan(sub)) {
             has_aggregate_at_top = true;
         } else if (auto msub = std::dynamic_pointer_cast<MultiSortPlan>(sub)) {
-            if (std::dynamic_pointer_cast<AggregatePlan>(msub->subplan_)) {
+            if (is_aggregate_plan(msub->subplan_)) {
                 has_aggregate_at_top = true;
             }
         } else if (auto ssub = std::dynamic_pointer_cast<SortPlan>(sub)) {
-            if (std::dynamic_pointer_cast<AggregatePlan>(ssub->subplan_)) {
+            if (is_aggregate_plan(ssub->subplan_)) {
                 has_aggregate_at_top = true;
             }
         }
