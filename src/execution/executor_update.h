@@ -43,11 +43,22 @@ class UpdateExecutor : public AbstractExecutor {
     }
     std::unique_ptr<RmRecord> Next() override {
         for (auto &rid : rids_) {
-            // 2PL: 对要更新的记录加排他锁（非 MVCC 模式下的并发控制）
-            if (context_ != nullptr && context_->txn_ != nullptr && context_->lock_mgr_ != nullptr &&
-                !is_mvcc_level(context_->txn_->get_isolation_level())) {
+            // 写路径串行化：对要更新的记录加行级排他锁。
+            // 非 MVCC 模式沿用 2PL（wait-die 阻塞等待）；MVCC 模式使用 No-Wait 版本
+            // （冲突即 abort 重试，绝不阻塞，避免 g_execute_mutex 下的环状死锁）。
+            // MVCC 加锁与 mark_delete 的写写冲突检测互补：锁保证同一行的物理写
+            // 串行化，使恢复期 undo 的 pre-image（old_value）永远是新鲜已提交值，
+            // 防止并发同值写入把已提交更新误回滚（对齐参考代码全模式加记录锁）。
+            if (context_ != nullptr && context_->txn_ != nullptr && context_->lock_mgr_ != nullptr) {
                 int tab_fd = fh_->GetFd();
-                context_->lock_mgr_->lock_exclusive_on_record(context_->txn_, rid, tab_fd);
+                if (is_mvcc_level(context_->txn_->get_isolation_level())) {
+                    if (!context_->lock_mgr_->lock_exclusive_on_record_nowait(context_->txn_, rid, tab_fd)) {
+                        throw TransactionAbortException(context_->txn_->get_transaction_id(),
+                                                        AbortReason::DEADLOCK_PREVENTION);
+                    }
+                } else {
+                    context_->lock_mgr_->lock_exclusive_on_record(context_->txn_, rid, tab_fd);
+                }
             }
 
             // MVCC 可见性检查：先确认该记录对当前事务可见

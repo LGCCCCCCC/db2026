@@ -51,6 +51,11 @@ public:
 
     bool lock_exclusive_on_record(Transaction* txn, const Rid& rid, int tab_fd);
 
+    // No-Wait 版行排他锁：冲突时立即返回 false（不阻塞、不抛异常），调用方负责
+    // abort 当前事务。供 MVCC（快照/SER）写路径使用，保证同一行的物理写串行化，
+    // 又避免无超时 cv_.wait 在 g_execute_mutex 下形成环状死锁。
+    bool lock_exclusive_on_record_nowait(Transaction* txn, const Rid& rid, int tab_fd);
+
     bool lock_shared_on_table(Transaction* txn, int tab_fd);
 
     bool lock_exclusive_on_table(Transaction* txn, int tab_fd);

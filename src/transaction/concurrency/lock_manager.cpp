@@ -179,6 +179,59 @@ bool LockManager::lock_exclusive_on_record(Transaction* txn, const Rid& rid, int
 }
 
 /**
+ * @description: 申请行级排他锁（No-Wait 版）
+ * @return {bool} 加锁是否成功；冲突时立即返回 false，不阻塞、不抛异常
+ * @param {Transaction*} txn 要申请锁的事务对象指针
+ * @param {Rid&} rid 加锁的目标记录ID
+ * @param {int} tab_fd 记录所在的表的fd
+ *
+ * 供 MVCC（快照/SER）写路径使用：与 mark_delete 的 MVCC 写写冲突检测互补，
+ * 保证同一行的物理写串行化（使恢复期 undo 的 pre-image 永远是新鲜已提交值），
+ * 同时避免无超时 cv_.wait 在 g_execute_mutex 下形成环状死锁（冲突即 abort 重试）。
+ */
+bool LockManager::lock_exclusive_on_record_nowait(Transaction* txn, const Rid& rid, int tab_fd) {
+    LockDataId lock_data_id(tab_fd, rid, LockDataType::RECORD);
+
+    std::unique_lock<std::mutex> lock(latch_);
+
+    // 检查事务状态
+    if (txn->get_state() == TransactionState::SHRINKING) {
+        txn->set_state(TransactionState::ABORTED);
+        throw TransactionAbortException(txn->get_transaction_id(),
+                                        AbortReason::LOCK_ON_SHIRINKING);
+    }
+
+    auto& request_queue = lock_table_[lock_data_id];
+
+    // 检查是否已经持有排他锁
+    for (auto& request : request_queue.request_queue_) {
+        if (request.txn_id_ == txn->get_transaction_id() && request.granted_ &&
+            request.lock_mode_ == LockMode::EXLUCSIVE) {
+            return true;  // 已经持有排他锁
+        }
+    }
+
+    // 冲突检测：任何其他事务已持有锁（共享/排他/意向）→ 立即失败
+    bool has_conflict = false;
+    for (auto& request : request_queue.request_queue_) {
+        if (request.txn_id_ != txn->get_transaction_id() && request.granted_) {
+            has_conflict = true;
+            break;
+        }
+    }
+    if (has_conflict) {
+        return false;  // No-Wait：不阻塞，调用方负责 abort 当前事务
+    }
+
+    // 授予排他锁
+    request_queue.request_queue_.emplace_back(txn->get_transaction_id(), LockMode::EXLUCSIVE);
+    request_queue.request_queue_.back().granted_ = true;
+    request_queue.group_lock_mode_ = GroupLockMode::X;
+    txn->get_lock_set()->insert(lock_data_id);
+    return true;
+}
+
+/**
  * @description: 申请表级读锁
  * @return {bool} 返回加锁是否成功
  * @param {Transaction*} txn 要申请锁的事务对象指针
