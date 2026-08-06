@@ -32,6 +32,14 @@ namespace wire {
 // 全局写意向锁表（路线 A）。所有连接共享，行级热点串行化。
 static IntentManager g_intent_manager;
 
+// 网络层调试日志开关：默认关闭（评测时 stderr 不产生批量日志 I/O）。
+// 置 1 可观察 batch/PREPARE/intent 时间线：RMDB_WIRE_DEBUG=1 ./bin/rmdb <db>
+static bool g_wire_debug = []() {
+    const char *e = std::getenv("RMDB_WIRE_DEBUG");
+    return e != nullptr && e[0] != '0';
+}();
+#define LOG if (g_wire_debug) std::cerr
+
 // ---------------------------------------------------------------------------
 // 全局执行串行化锁（对齐参考实现的 request_mutex）
 // ---------------------------------------------------------------------------
@@ -503,7 +511,7 @@ static void compile_query_bind_targets(const Query &q,
 
     // 3) 锁步配对
     if (tokens.size() != slots.size()) {
-        std::cerr << "[A3][compile] token/slot count mismatch: tokens=" << tokens.size()
+        LOG << "[A3][compile] token/slot count mismatch: tokens=" << tokens.size()
                   << " slots=" << slots.size() << " sql=<" << sql_template << ">" << std::endl;
         return;
     }
@@ -515,7 +523,7 @@ static void compile_query_bind_targets(const Query &q,
             int ord = tokens[i].param_ordinal;
             if (ord < 1 || ord > (int)param_types.size()) return;
             if (!slot_type_matches(v, param_types[(size_t)ord - 1])) {
-                std::cerr << "[A3][compile] param type mismatch: $"
+                LOG << "[A3][compile] param type mismatch: $"
                           << ord << " slot type=" << (int)v->type << std::endl;
                 return;
             }
@@ -525,14 +533,14 @@ static void compile_query_bind_targets(const Query &q,
             seen[(size_t)ord - 1] = true;
         } else {
             if (!slot_type_matches(v, tokens[i].type)) {
-                std::cerr << "[A3][compile] literal type mismatch at slot " << i << std::endl;
+                LOG << "[A3][compile] literal type mismatch at slot " << i << std::endl;
                 return;
             }
         }
     }
     for (bool b : seen) {
         if (!b) {
-            std::cerr << "[A3][compile] param ordinal not mapped to any slot" << std::endl;
+            LOG << "[A3][compile] param ordinal not mapped to any slot" << std::endl;
             return;
         }
     }
@@ -728,7 +736,7 @@ static ExecOutcome execute_prepared_sql(const PreparedStatement &ps,
                                         BatchResultCollector *batch,
                                         std::string *diagnostic) {
     // 调试日志：确认 A3 快路径命中（EXEC_BATCH 内每个可缓存 op 打印一次）。
-    std::cerr << "[A3][exec] fast-path stmt_id=" << ps.statement_id
+    LOG << "[A3][exec] fast-path stmt_id=" << ps.statement_id
               << " params=" << params.size() << std::endl;
 
     // C1：DDL 用独立 catalog 锁串行（不再占全局执行锁）；其余语句按档位判定并行/串行。
@@ -1020,7 +1028,7 @@ static bool prepare_template_and_cache(PreparedStatement &ps, const WireDeps &de
     pthread_mutex_unlock(deps.parser_mutex);
 
     if (!parsed) {
-        std::cerr << "[PREPARE][A3] parse FAILED stmt_id=" << ps.statement_id
+        LOG << "[PREPARE][A3] parse FAILED stmt_id=" << ps.statement_id
                   << " sql=<" << sql << ">" << std::endl;
         // 非查询语句保持旧行为（接受但不缓存）；查询语句无 schema 则拒绝。
         return ps.result_kind != ResultKind::QUERY;
@@ -1029,12 +1037,12 @@ static bool prepare_template_and_cache(PreparedStatement &ps, const WireDeps &de
     try {
         query = deps.analyze->do_analyze(tree);
     } catch (std::exception &e) {
-        std::cerr << "[PREPARE][A3] analyze EXCEPTION (" << e.what()
+        LOG << "[PREPARE][A3] analyze EXCEPTION (" << e.what()
                   << ") stmt_id=" << ps.statement_id << " sql=<" << sql << ">"
                   << std::endl;
         return ps.result_kind != ResultKind::QUERY;
     } catch (...) {
-        std::cerr << "[PREPARE][A3] analyze UNKNOWN EXCEPTION stmt_id="
+        LOG << "[PREPARE][A3] analyze UNKNOWN EXCEPTION stmt_id="
                   << ps.statement_id << " sql=<" << sql << ">" << std::endl;
         return ps.result_kind != ResultKind::QUERY;
     }
@@ -1051,7 +1059,7 @@ static bool prepare_template_and_cache(PreparedStatement &ps, const WireDeps &de
             std::shared_ptr<Plan> plan = deps.optimizer->plan_query(clone, &context);
             auto dml = std::dynamic_pointer_cast<DMLPlan>(plan);
             if (!dml || dml->tag != T_select) {
-                std::cerr << "[PREPARE][schema] not a T_select plan stmt_id="
+                LOG << "[PREPARE][schema] not a T_select plan stmt_id="
                           << ps.statement_id << " sql=<" << sql << "> dml="
                           << (dml ? 1 : 0) << " tag=" << (dml ? (int)dml->tag : -1)
                           << std::endl;
@@ -1060,7 +1068,7 @@ static bool prepare_template_and_cache(PreparedStatement &ps, const WireDeps &de
             std::unique_ptr<AbstractExecutor> root =
                 deps.portal->convert_plan_executor(dml->subplan_, &context);
             if (root == nullptr) {
-                std::cerr << "[PREPARE][schema] convert_plan_executor null stmt_id="
+                LOG << "[PREPARE][schema] convert_plan_executor null stmt_id="
                           << ps.statement_id << " sql=<" << sql << ">" << std::endl;
                 return false;
             }
@@ -1073,25 +1081,25 @@ static bool prepare_template_and_cache(PreparedStatement &ps, const WireDeps &de
             if (ps.query_col_types.empty()) {
                 // query 的 column_count 必须 > 0（附件 A 第 5 节）；空投影是非法 schema，
                 // 若放行会让 PREPARE_OK 对 query 回送 column_count=0，触发协议契约失败。
-                std::cerr << "[PREPARE][schema] EMPTY column list stmt_id="
+                LOG << "[PREPARE][schema] EMPTY column list stmt_id="
                           << ps.statement_id << " sql=<" << sql << ">" << std::endl;
                 return false;
             }
             ps.schema_ready = true;
-            std::cerr << "[PREPARE][schema] OK stmt_id=" << ps.statement_id
+            LOG << "[PREPARE][schema] OK stmt_id=" << ps.statement_id
                       << " sql=<" << sql << "> cols=" << ps.query_col_types.size()
                       << " types=[";
             for (size_t i = 0; i < ps.query_col_types.size(); ++i) {
-                std::cerr << (i ? "," : "") << (int)ps.query_col_types[i];
+                LOG << (i ? "," : "") << (int)ps.query_col_types[i];
             }
-            std::cerr << "]" << std::endl;
+            LOG << "]" << std::endl;
         } catch (std::exception &e) {
-            std::cerr << "[PREPARE][schema] EXCEPTION (" << e.what()
+            LOG << "[PREPARE][schema] EXCEPTION (" << e.what()
                       << ") stmt_id=" << ps.statement_id << " sql=<" << sql << ">"
                       << std::endl;
             return false;
         } catch (...) {
-            std::cerr << "[PREPARE][schema] UNKNOWN EXCEPTION stmt_id="
+            LOG << "[PREPARE][schema] UNKNOWN EXCEPTION stmt_id="
                       << ps.statement_id << " sql=<" << sql << ">" << std::endl;
             return false;
         }
@@ -1102,7 +1110,7 @@ static bool prepare_template_and_cache(PreparedStatement &ps, const WireDeps &de
     ps.bind_targets = std::move(targets);
     ps.cacheable = cacheable;
 
-    std::cerr << "[A3][prepare] stmt_id=" << ps.statement_id
+    LOG << "[A3][prepare] stmt_id=" << ps.statement_id
               << " kind=" << (ps.result_kind == ResultKind::QUERY ? "QUERY" : "COMMAND")
               << " params=" << ps.param_types.size()
               << " cacheable=" << (cacheable ? 1 : 0)
@@ -1276,7 +1284,7 @@ static bool handle_prepare_set(int fd, const std::string &payload, WireSession &
             {
                 std::string mk = validate_param_markers(ps.sql_template, ps.param_types.size());
                 if (!mk.empty()) {
-                    std::cerr << "[PREPARE] REJECT: stmt_id=" << ps.statement_id
+                    LOG << "[PREPARE] REJECT: stmt_id=" << ps.statement_id
                               << " marker error: " << mk << std::endl;
                     resp.send_error("prepared statement " +
                                     std::to_string(ps.statement_id) + ": " + mk);
@@ -1289,7 +1297,7 @@ static bool handle_prepare_set(int fd, const std::string &payload, WireSession &
 
             // A3：解析模板并缓存（QUERY 同时提取 schema；COMMAND 可缓存但无 schema）
             if (!prepare_template_and_cache(ps, deps)) {
-                std::cerr << "[PREPARE] REJECT: schema resolve failed for stmt_id="
+                LOG << "[PREPARE] REJECT: schema resolve failed for stmt_id="
                           << ps.statement_id << " tmpl=<" << ps.sql_template << ">"
                           << std::endl;
                 resp.send_error("PREPARE_SET: failed to resolve query schema");
@@ -1304,12 +1312,12 @@ static bool handle_prepare_set(int fd, const std::string &payload, WireSession &
             return resp.ok();
         }
     } catch (std::exception &e) {
-        std::cerr << "[PREPARE] REJECT: decode error: " << e.what() << std::endl;
+        LOG << "[PREPARE] REJECT: decode error: " << e.what() << std::endl;
         resp.send_error(std::string("PREPARE_SET decode error: ") + e.what());
         return resp.ok();
     }
 
-    std::cerr << "[PREPARE] OK: installed " << order.size() << " statements" << std::endl;
+    LOG << "[PREPARE] OK: installed " << order.size() << " statements" << std::endl;
 
     // 全部验证成功后原子替换字典
     sess.dict.install(std::move(new_dict), std::vector<uint16_t>(order));
@@ -1349,14 +1357,18 @@ static bool handle_exec_batch(int fd, const std::string &payload, uint8_t flags,
                    std::chrono::steady_clock::now() - t_batch0)
             .count();
     };
+    LOG << "[BATCH][enter] fd=" << fd << " payload_size=" << payload.size()
+              << " flags=0x" << std::hex << (int)flags << std::dec << std::endl;
     // 附件 A §6：EXEC_BATCH 的 flags 必须为 0x01(AUTO_ABORT)。未设置时必须返回
     // 顶层 ERROR，并在返回前清理任何活动事务（AUTO_ABORT 语义）。
     if ((flags & FLAG_AUTO_ABORT) == 0) {
         abort_active_txn(sess, deps);
         StreamResponse resp(fd);
         resp.send_error("EXEC_BATCH requires AUTO_ABORT");
+        LOG << "[BATCH][no-auto-abort] fd=" << fd << std::endl;
         return resp.ok();
     }
+    LOG << "[BATCH][decode-begin] fd=" << fd << std::endl;
 
     // 解析 operation 列表：每个 operation = statement_id + typed params
     struct Op {
@@ -1401,22 +1413,25 @@ static bool handle_exec_batch(int fd, const std::string &payload, uint8_t flags,
             ops.push_back(std::move(op));
         }
         if (!cur.eof()) {
-            std::cerr << "[BATCH] REJECT: trailing bytes" << std::endl;
+            LOG << "[BATCH] REJECT: trailing bytes" << std::endl;
             return send_batch_error(fd, "EXEC_BATCH: trailing bytes", sess, deps);
         }
     } catch (std::exception &e) {
-        std::cerr << "[BATCH] REJECT: decode error: " << e.what() << std::endl;
+        LOG << "[BATCH] REJECT: decode error: " << e.what() << std::endl;
         return send_batch_error(fd, std::string("EXEC_BATCH decode error: ") + e.what(),
                                 sess, deps);
     }
-    std::cerr << "[BATCH] decoded " << ops.size() << " operations" << std::endl;
+    LOG << "[BATCH] decoded " << ops.size() << " operations" << std::endl;
 
-    // ---- 写意向预留（路线 A）----
+    // ---- 写意向预留（路线 A，No-Wait）----
     // 仅在【本 batch 开启了新事务】时预留（sess.txn_id 进入本 batch 前为 INVALID）。
     // 对本 batch 中"命中可写表且带 WHERE 等值 key"的操作，按 (表名 + key 参数值) 算行级
-    // 意向 key，在【不持 g_execute_mutex】的情况下按全局序阻塞获取，然后才执行首个
+    // 意向 key，在【不持 g_execute_mutex】的情况下按全局序 No-Wait 抢占，然后才执行首个
     // operation（含 BEGIN 取快照）。意向随事务保持，事务结束时释放。
-    // 这样争抢同一热点行的事务被排队串行，其 SI 快照晚于前驱提交，从而避免 WW 冲突 abort。
+    // 任一 key 已被其他事务持有 → 立即在 BEGIN 前中止（零 SQL 执行代价），tester 重试；
+    // 对齐参考实现 rmdb-guan-final_2 的 try_acquire_write_intents。绝不阻塞——阻塞排队
+    // （10s × 多 key）在云端正式数据下会突破 60s 响应截止，且超时跳过意向会退化为
+    // MVCC 写写冲突 abort + 重试排队循环，导致 warmup 超时。
     bool opens_new_txn = (sess.txn_id == INVALID_TXN_ID);
     if (opens_new_txn) {
         std::vector<intent_key_t> intents;
@@ -1444,14 +1459,19 @@ static bool handle_exec_batch(int fd, const std::string &payload, uint8_t flags,
             // 这里用线程地址 + 单调计数保证唯一；事务开启后 held 与 sess 生命周期绑定。
             static std::atomic<uint64_t> s_owner_seq{1};
             uint64_t owner = s_owner_seq.fetch_add(1);
+            LOG << "[BATCH][intent-begin] fd=" << fd << " owner=" << owner
+                      << " nkeys=" << intents.size() << " elapsed_ms=" << batch_elapsed_ms()
+                      << std::endl;
             // No-Wait：抢不到热点意向立刻按事务中止处理（对齐参考实现 try_acquire_write_intents）。
             // 绝不阻塞——阻塞是云端 warmup 超时/卡顿的根因。tester 会重试该事务。
             if (!g_intent_manager.acquire(intents, owner)) {
                 // send_batch_txn_abort 内部已 abort_active_txn（清理事务+释放意向）
-                std::cerr << "[BATCH] write intent conflict (no-wait) after "
+                LOG << "[BATCH] write intent conflict (no-wait) after "
                           << batch_elapsed_ms() << " ms" << std::endl;
                 return send_batch_txn_abort(fd, "write intent conflict (no-wait)", sess, deps);
             }
+            LOG << "[BATCH][intent-done] fd=" << fd << " owner=" << owner
+                      << " elapsed_ms=" << batch_elapsed_ms() << std::endl;
             sess.held_intents = std::move(intents);
             sess.intent_owner = owner;
         }
@@ -1479,8 +1499,13 @@ static bool handle_exec_batch(int fd, const std::string &payload, uint8_t flags,
     for (uint16_t i = 0; i < ops.size(); ++i) {
         Op &op = ops[i];
         std::string one_result;   // 若为 query，收集本 op 的结果集
+        LOG << "[BATCH][op-begin] fd=" << fd << " i=" << i
+                  << " sid=" << op.statement_id << " elapsed_ms=" << batch_elapsed_ms()
+                  << std::endl;
         ExecOutcome oc = execute_batch_op(op.bound_sql, op.is_query, op.ps, op.params,
                                           sess, deps, i, one_result, diagnostic);
+        LOG << "[BATCH][op-end] fd=" << fd << " i=" << i
+                  << " oc=" << (int)oc << " elapsed_ms=" << batch_elapsed_ms() << std::endl;
         if (oc == ExecOutcome::OK) {
             executed++;
             if (op.is_query) {
@@ -1496,7 +1521,7 @@ static bool handle_exec_batch(int fd, const std::string &payload, uint8_t flags,
             failed_op = static_cast<uint16_t>(i);
             status = (oc == ExecOutcome::TXN_ABORT) ? BatchStatus::TRANSACTION_ABORT
                                                      : BatchStatus::ERROR;
-            std::cerr << "[BATCH] op#" << i << " FAILED status="
+            LOG << "[BATCH] op#" << i << " FAILED status="
                       << (oc == ExecOutcome::TXN_ABORT ? "TXN_ABORT" : "ERROR")
                       << " stmt_id=" << op.statement_id
                       << " is_query=" << op.is_query
@@ -1508,7 +1533,7 @@ static bool handle_exec_batch(int fd, const std::string &payload, uint8_t flags,
         }
     }
 
-    std::cerr << "[BATCH] result: status=" << (int)status
+    LOG << "[BATCH] result: status=" << (int)status
               << " executed=" << executed << " op_count=" << ops.size()
               << " failed_op=" << (int)failed_op
               << " result_count=" << result_count
