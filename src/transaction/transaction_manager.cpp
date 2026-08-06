@@ -12,6 +12,9 @@ See the Mulan PSL v2 for more details. */
 #include "record/rm_file_handle.h"
 #include "system/sm_manager.h"
 
+#include <memory>
+#include <vector>
+
 std::unordered_map<txn_id_t, Transaction *> TransactionManager::txn_map = {};
 
 /**
@@ -235,34 +238,70 @@ void TransactionManager::abort(Transaction * txn, LogManager *log_manager) {
                 
                 // 获取当前记录（更新后的），从索引中删除
                 auto cur_rec = fh->get_record(rid, nullptr);
-                for (auto &index : tab.indexes) {
-                    auto ih = sm_manager_->ihs_.at(
-                        sm_manager_->get_ix_manager()->get_index_name(tab_name, index.cols)).get();
-                    char* key = new char[index.col_tot_len];
+
+                // ---- 调试日志：district 回滚覆盖前的 pre-image 与当前物理值（RMDB_MVCC_DEBUG=1 启用）----
+                if (mvcc_debug_on() && tab_name == "district") {
+                    int pre = -1, curv = -1;
+                    memcpy(&pre, old_rec.data + 97, 4);
+                    if (cur_rec != nullptr) memcpy(&curv, cur_rec->data + 97, 4);
+                    std::cerr << "[ABORT-UPD] txn=" << txn->get_transaction_id()
+                              << " district rid=(" << rid.page_no << "," << rid.slot_no << ")"
+                              << " pre=" << pre << " cur=" << curv << std::endl;
+                }
+
+                // first-committer-wins 判定：仅当当前物理记录仍等于本事务写入的 post-image
+                // （即本事务是最后写入者）时才执行物理回滚；否则说明其他事务已提交覆盖，
+                // 无条件回滚会把已提交值覆盖掉（Lost Update）。本事务持行锁期间无人能物理
+                // 改写，故正常路径恒等，此判定是防御性安全网（覆盖异常/中间态路径）。
+                if (cur_rec == nullptr) break;
+                if (write_rec->HasPostRecord()) {
+                    RmRecord &post_rec = write_rec->GetPostRecord();
+                    if (memcmp(cur_rec->data, post_rec.data, fh->get_file_hdr().record_size) != 0) {
+                        break;  // 本事务不是最后写入者：跳过回滚，让已提交者胜出
+                    }
+                }
+
+                // 仅对键变化的索引做删/插维护：与 UpdateExecutor 的索引维护策略一致。
+                // 键未变的索引（district/stock 更新非索引列）条目从未被删除，无需触碰，
+                // 避免 abort 路径重新引入“删除→插入”的索引条目短暂消失窗口。
+                std::vector<int> idx_changed(tab.indexes.size(), 0);
+                for (size_t ki = 0; ki < tab.indexes.size(); ++ki) {
+                    auto &index = tab.indexes[ki];
                     int offset = 0;
+                    char* cur_key = new char[index.col_tot_len];
+                    char* old_key = new char[index.col_tot_len];
                     for (size_t i = 0; i < (size_t)index.col_num; ++i) {
-                        memcpy(key + offset, cur_rec->data + index.cols[i].offset, index.cols[i].len);
+                        memcpy(cur_key + offset, cur_rec->data + index.cols[i].offset, index.cols[i].len);
+                        memcpy(old_key + offset, old_rec.data + index.cols[i].offset, index.cols[i].len);
                         offset += index.cols[i].len;
                     }
-                    ih->delete_entry(key, nullptr);
-                    delete[] key;
+                    idx_changed[ki] = (memcmp(cur_key, old_key, index.col_tot_len) != 0);
+                    if (idx_changed[ki]) {
+                        auto ih = sm_manager_->ihs_.at(
+                            sm_manager_->get_ix_manager()->get_index_name(tab_name, index.cols)).get();
+                        ih->delete_entry(cur_key, nullptr);
+                    }
+                    delete[] cur_key;
+                    delete[] old_key;
                 }
                 
                 // 恢复原始记录
                 fh->update_record(rid, old_rec.data, nullptr);
                 
-                // 将原始记录插回索引
-                for (auto &index : tab.indexes) {
+                // 将原始记录插回索引（仅键变化的索引）
+                for (size_t ki = 0; ki < tab.indexes.size(); ++ki) {
+                    if (!idx_changed[ki]) continue;
+                    auto &index = tab.indexes[ki];
                     auto ih = sm_manager_->ihs_.at(
                         sm_manager_->get_ix_manager()->get_index_name(tab_name, index.cols)).get();
-                    char* key = new char[index.col_tot_len];
+                    char* old_key = new char[index.col_tot_len];
                     int offset = 0;
                     for (size_t i = 0; i < (size_t)index.col_num; ++i) {
-                        memcpy(key + offset, old_rec.data + index.cols[i].offset, index.cols[i].len);
+                        memcpy(old_key + offset, old_rec.data + index.cols[i].offset, index.cols[i].len);
                         offset += index.cols[i].len;
                     }
-                    ih->insert_entry(key, rid, nullptr);
-                    delete[] key;
+                    ih->insert_entry(old_key, rid, nullptr);
+                    delete[] old_key;
                 }
                 break;
             }

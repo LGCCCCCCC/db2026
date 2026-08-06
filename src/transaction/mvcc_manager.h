@@ -43,10 +43,22 @@
 #include <limits>
 #include <functional>
 #include <utility>
+#include <cstdlib>
+#include <iostream>
 
 #include "common/config.h"
 #include "record/rm_defs.h"
 #include "defs.h"
+
+// MVCC 调试日志开关：RMDB_MVCC_DEBUG=1 时打印 mark_delete / 可见性判定的版本链输入。
+// 仅用于定位并发语义缺陷（first-committer-wins 漏检 / 点查漏行），默认关闭不影响评测。
+static inline bool mvcc_debug_on() {
+    static const bool on = []() {
+        const char *e = std::getenv("RMDB_MVCC_DEBUG");
+        return e != nullptr && std::strcmp(e, "1") == 0;
+    }();
+    return on;
+}
 
 // 记录版本
 struct RecordVersion {
@@ -305,6 +317,20 @@ public:
         auto& shard = shards_[shard_for(tab_name, rid)];
         std::lock_guard<std::mutex> lock(shard.latch);
         auto& versions = shard.store[tab_name][rid];
+
+        // ---- 调试日志：打印版本链输入（仅热点表，RMDB_MVCC_DEBUG=1 启用）----
+        if (mvcc_debug_on() && (tab_name == "district" || tab_name == "stock")) {
+            std::cerr << "[MD] txn=" << txn_id << " start=" << start_ts
+                      << " tab=" << tab_name << " rid=(" << rid.page_no << "," << rid.slot_no << ")"
+                      << " chain=[";
+            for (size_t di = 0; di < versions.size(); ++di) {
+                const auto& dv = versions[di];
+                std::cerr << (di ? "," : "")
+                          << "{cb=" << dv.created_by << ",ct=" << dv.create_ts
+                          << ",db=" << dv.deleted_by << ",dt=" << dv.delete_ts << "}";
+            }
+            std::cerr << "] old=" << (old_data != nullptr ? "Y" : "N") << std::endl;
+        }
 
         // 实时检查活跃性（排除正在 aborting 的事务）
         auto is_active_realtime = [&](txn_id_t tid) -> bool {
@@ -703,8 +729,39 @@ public:
             return 0;
         }
         auto& versions = rid_it->second;
-        if (versions.empty()) return 0;
-        return compute_visible_nolock(versions, txn_id, start_ts, active_at_begin, out_record);
+        if (versions.empty()) {
+            // ---- 调试日志：district 点查遇到空版本链（RMDB_MVCC_DEBUG=1 启用）----
+            if (mvcc_debug_on() && tab_name == "district") {
+                std::cerr << "[VIS-DIST] txn=" << txn_id << " start=" << start_ts
+                          << " rid=(" << rid.page_no << "," << rid.slot_no << ")"
+                          << " vis=0(EMPTY-CHAIN) chain_size=0" << std::endl;
+            }
+            return 0;
+        }
+        int vis = compute_visible_nolock(versions, txn_id, start_ts, active_at_begin, out_record);
+        // ---- 调试日志：district/stock 点查对非空版本链判为不可见（RMDB_MVCC_DEBUG=1 启用）----
+        if (mvcc_debug_on() && vis == -1 && (tab_name == "district" || tab_name == "stock")) {
+            std::cerr << "[VIS-INVIS] txn=" << txn_id << " start=" << start_ts
+                      << " tab=" << tab_name << " rid=(" << rid.page_no << "," << rid.slot_no << ")"
+                      << " chain=[";
+            for (size_t di = 0; di < versions.size(); ++di) {
+                const auto& dv = versions[di];
+                std::cerr << (di ? "," : "")
+                          << "{cb=" << dv.created_by << ",ct=" << dv.create_ts
+                          << ",db=" << dv.deleted_by << ",dt=" << dv.delete_ts << "}";
+            }
+            std::cerr << "]" << std::endl;
+        }
+        // ---- 调试日志：district 点查结果 + 可见值 d_next_o_id（RMDB_MVCC_DEBUG=1 启用）----
+        if (mvcc_debug_on() && tab_name == "district") {
+            int dv = -1;
+            if (vis == 1 && out_record != nullptr) memcpy(&dv, out_record->data + 97, 4);
+            std::cerr << "[VIS-DIST] txn=" << txn_id << " start=" << start_ts
+                      << " rid=(" << rid.page_no << "," << rid.slot_no << ")"
+                      << " vis=" << vis << " d_next=" << dv
+                      << " chain_size=" << versions.size() << std::endl;
+        }
+        return vis;
     }
 
     // 本表当前是否存在任何版本链（未清理的写入/删除）。用于索引聚合执行器的
