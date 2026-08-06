@@ -948,6 +948,8 @@ static ExecOutcome execute_batch_op(const std::string &sql, bool is_query,
     if (fast) {
         if (is_query) {
             BatchResultCollector collector;
+            // EXEC_BATCH 对账：执行期输出列必须与 PREPARE 声明一致（对齐参考实现）
+            if (ps != nullptr) collector.set_declared_types(&ps->query_col_types);
             collector.begin_query(op_index);
             ExecOutcome oc = execute_prepared_sql(*ps, params, sess, deps, &collector,
                                                   &diagnostic);
@@ -962,6 +964,7 @@ static ExecOutcome execute_batch_op(const std::string &sql, bool is_query,
     // 慢路径兜底
     if (is_query) {
         BatchResultCollector collector;
+        if (ps != nullptr) collector.set_declared_types(&ps->query_col_types);
         collector.begin_query(op_index);
         ExecOutcome oc = execute_core(sql, sess, deps, nullptr, &collector,
                                       /*send_command_ok=*/false, &diagnostic);
