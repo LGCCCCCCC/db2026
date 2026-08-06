@@ -12,9 +12,6 @@ See the Mulan PSL v2 for more details. */
 #include "record/rm_file_handle.h"
 #include "system/sm_manager.h"
 
-#include <memory>
-#include <vector>
-
 std::unordered_map<txn_id_t, Transaction *> TransactionManager::txn_map = {};
 
 /**
@@ -40,16 +37,8 @@ Transaction * TransactionManager::begin(Transaction* txn, LogManager* log_manage
     
     // MVCC: 设置事务开始时间戳和活跃事务快照
     // 注意：必须无条件执行，因为事务的隔离级别在 begin() 之后才由调用方设置
-    // C1：与 commit() 的"取号→发布→移出活跃集"共用 stmt_cc_latch_ 作为最外层锁，
-    // 使"取快照"与"提交发布"互斥——读者不可能观察到"已设 create_ts 但仍在活跃集"
-    // 的提交中间态（否则会把已提交事务误判为活跃而漏读，见 commit() 的对应说明）。
-    std::lock_guard<std::mutex> cc(stmt_cc_latch_);
     txn->set_start_ts(mvcc_manager_.get_current_ts());
     txn->set_active_at_begin(mvcc_manager_.get_active_txns_snapshot());
-    // B3-2：先登记 Watermark（current_reads_），再登记 MvccManager 活跃集合。
-    // 顺序保证 current_reads_ 恒为 MvccManager 活跃 start_ts 的超集，
-    // 使 get_min_active_start_ts() 返回保守下界（任何已 begin 未结束的事务都在集合内）。
-    running_txns_.AddTxn(txn->get_start_ts());
     mvcc_manager_.add_active_txn_with_ts(txn->get_transaction_id(), txn->get_start_ts());
     
     // SSI: 注册事务开始时间戳，用于 on_write 中判断 rw 依赖的可见性
@@ -98,31 +87,26 @@ void TransactionManager::commit(Transaction* txn, LogManager* log_manager) {
     // 否则有竞态：在 remove 后、commit 前，并发事务的 mark_delete 会看到
     // "create_ts == INVALID_TS 且 created_by 不活跃"的版本，误判为已 abort 版本而跳过，
     // 导致写写冲突漏检（Lost Update）。
-    // C1：取号→发布→移出活跃集→推进水位 用 stmt_cc_latch_ 包成原子段（最外层锁，
-    // 内部只取 mvcc 各分片锁/latch_，不会死锁）。与 begin() 的快照段互斥后：
-    //   1) 提交严格按 commit_ts 顺序发布，读者看到的永远是提交前缀（不会"读到较新提交
-    //      却缺较老提交"）；
-    //   2) 读者 begin 不可能插入"已发布但仍在活跃集"的中间态。
-    timestamp_t commit_ts;
-    {
-        std::lock_guard<std::mutex> cc(stmt_cc_latch_);
-        commit_ts = mvcc_manager_.alloc_commit_ts();
-        mvcc_manager_.commit_versions(txn->get_transaction_id(), commit_ts);
-        mvcc_manager_.remove_active_txn(txn->get_transaction_id());
-        // B3-2：单临界区内"推进提交前沿 + 移除结束事务"（FinishTxn），
-        // 避免先移除导致水位回退再推进的中间态。放在 remove_active_txn 之后，
-        // 使 current_reads_ 仍为活跃集合的超集（水位保守下界不变）。
-        running_txns_.FinishTxn(txn->get_start_ts(), commit_ts);
-        // SSI: 标记事务已提交（传入提交时间戳供危险结构检测）
-        ssi_manager_.commit_txn(txn->get_transaction_id(), commit_ts);
-    }
+    timestamp_t commit_ts = mvcc_manager_.alloc_commit_ts();
+    mvcc_manager_.commit_versions(txn->get_transaction_id(), commit_ts);
+    mvcc_manager_.remove_active_txn(txn->get_transaction_id());
 
-    // MVCC GC（锁外执行，不阻塞并发提交）：退役队列模型（对齐参考实现）——
-    // commit_versions 已把本事务版本按 commit_ts 登记退役，这里按当前 watermark
-    // 门控回收（只处理退役条目，不再每 N 次 commit 全量扫描版本链，消除版本越多
-    // 每次 commit 越慢的累积性开销）。GC 只回收 commit_ts <= watermark 的批次，
-    // watermark 由 Watermark 保守下界保证只增不减，锁外执行不会误收仍在快照期内的版本。
-    mvcc_manager_.gc_retired_versions();
+    // MVCC GC: 每隔一定数量的提交才触发一次
+    {
+        static std::atomic<int> gc_commit_counter{0};
+        int cnt = ++gc_commit_counter;
+        if (cnt % 5000 == 0) {
+            timestamp_t min_ts = mvcc_manager_.get_min_active_start_ts();
+            if (min_ts == INVALID_TS) {
+                mvcc_manager_.gc_versions(commit_ts + 1);
+            } else {
+                mvcc_manager_.gc_versions(min_ts);
+            }
+        }
+    }
+    
+    // SSI: 标记事务已提交（传入提交时间戳供危险结构检测）
+    ssi_manager_.commit_txn(txn->get_transaction_id(), commit_ts);
     
     // 释放所有锁
     auto lock_set = txn->get_lock_set();
@@ -233,70 +217,34 @@ void TransactionManager::abort(Transaction * txn, LogManager *log_manager) {
                 
                 // 获取当前记录（更新后的），从索引中删除
                 auto cur_rec = fh->get_record(rid, nullptr);
-
-                // ---- 调试日志：district 回滚覆盖前的 pre-image 与当前物理值（RMDB_MVCC_DEBUG=1 启用）----
-                if (mvcc_debug_on() && tab_name == "district") {
-                    int pre = -1, curv = -1;
-                    memcpy(&pre, old_rec.data + 97, 4);
-                    if (cur_rec != nullptr) memcpy(&curv, cur_rec->data + 97, 4);
-                    std::cerr << "[ABORT-UPD] txn=" << txn->get_transaction_id()
-                              << " district rid=(" << rid.page_no << "," << rid.slot_no << ")"
-                              << " pre=" << pre << " cur=" << curv << std::endl;
-                }
-
-                // first-committer-wins 判定：仅当当前物理记录仍等于本事务写入的 post-image
-                // （即本事务是最后写入者）时才执行物理回滚；否则说明其他事务已提交覆盖，
-                // 无条件回滚会把已提交值覆盖掉（Lost Update）。本事务持行锁期间无人能物理
-                // 改写，故正常路径恒等，此判定是防御性安全网（覆盖异常/中间态路径）。
-                if (cur_rec == nullptr) break;
-                if (write_rec->HasPostRecord()) {
-                    RmRecord &post_rec = write_rec->GetPostRecord();
-                    if (memcmp(cur_rec->data, post_rec.data, fh->get_file_hdr().record_size) != 0) {
-                        break;  // 本事务不是最后写入者：跳过回滚，让已提交者胜出
-                    }
-                }
-
-                // 仅对键变化的索引做删/插维护：与 UpdateExecutor 的索引维护策略一致。
-                // 键未变的索引（district/stock 更新非索引列）条目从未被删除，无需触碰，
-                // 避免 abort 路径重新引入“删除→插入”的索引条目短暂消失窗口。
-                std::vector<int> idx_changed(tab.indexes.size(), 0);
-                for (size_t ki = 0; ki < tab.indexes.size(); ++ki) {
-                    auto &index = tab.indexes[ki];
+                for (auto &index : tab.indexes) {
+                    auto ih = sm_manager_->ihs_.at(
+                        sm_manager_->get_ix_manager()->get_index_name(tab_name, index.cols)).get();
+                    char* key = new char[index.col_tot_len];
                     int offset = 0;
-                    char* cur_key = new char[index.col_tot_len];
-                    char* old_key = new char[index.col_tot_len];
                     for (size_t i = 0; i < (size_t)index.col_num; ++i) {
-                        memcpy(cur_key + offset, cur_rec->data + index.cols[i].offset, index.cols[i].len);
-                        memcpy(old_key + offset, old_rec.data + index.cols[i].offset, index.cols[i].len);
+                        memcpy(key + offset, cur_rec->data + index.cols[i].offset, index.cols[i].len);
                         offset += index.cols[i].len;
                     }
-                    idx_changed[ki] = (memcmp(cur_key, old_key, index.col_tot_len) != 0);
-                    if (idx_changed[ki]) {
-                        auto ih = sm_manager_->ihs_.at(
-                            sm_manager_->get_ix_manager()->get_index_name(tab_name, index.cols)).get();
-                        ih->delete_entry(cur_key, nullptr);
-                    }
-                    delete[] cur_key;
-                    delete[] old_key;
+                    ih->delete_entry(key, nullptr);
+                    delete[] key;
                 }
                 
                 // 恢复原始记录
                 fh->update_record(rid, old_rec.data, nullptr);
                 
-                // 将原始记录插回索引（仅键变化的索引）
-                for (size_t ki = 0; ki < tab.indexes.size(); ++ki) {
-                    if (!idx_changed[ki]) continue;
-                    auto &index = tab.indexes[ki];
+                // 将原始记录插回索引
+                for (auto &index : tab.indexes) {
                     auto ih = sm_manager_->ihs_.at(
                         sm_manager_->get_ix_manager()->get_index_name(tab_name, index.cols)).get();
-                    char* old_key = new char[index.col_tot_len];
+                    char* key = new char[index.col_tot_len];
                     int offset = 0;
                     for (size_t i = 0; i < (size_t)index.col_num; ++i) {
-                        memcpy(old_key + offset, old_rec.data + index.cols[i].offset, index.cols[i].len);
+                        memcpy(key + offset, old_rec.data + index.cols[i].offset, index.cols[i].len);
                         offset += index.cols[i].len;
                     }
-                    ih->insert_entry(old_key, rid, nullptr);
-                    delete[] old_key;
+                    ih->insert_entry(key, rid, nullptr);
+                    delete[] key;
                 }
                 break;
             }
@@ -324,9 +272,6 @@ void TransactionManager::abort(Transaction * txn, LogManager *log_manager) {
     // 5. MVCC: 撤销所有版本修改
     mvcc_manager_.abort_versions(txn->get_transaction_id());
     mvcc_manager_.remove_active_txn(txn->get_transaction_id());
-    // B3-2：从 Watermark 中移除已结束事务（放 remove_active_txn 之后，
-    // 保持 current_reads_ 为活跃集合超集，水位保守下界不变）。
-    running_txns_.RemoveTxn(txn->get_start_ts());
     
     // 6. SSI: 清理事务的读写集和依赖关系
     ssi_manager_.cleanup_txn(txn->get_transaction_id());

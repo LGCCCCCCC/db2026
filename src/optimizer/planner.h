@@ -10,7 +10,6 @@ See the Mulan PSL v2 for more details. */
 
 #pragma once
 
-#include <atomic>
 #include <cassert>
 #include <cstring>
 #include <memory>
@@ -32,10 +31,8 @@ class Planner {
    private:
     SmManager *sm_manager_;
 
-    // C1：SET ENABLE_NESTLOOP / ENABLE_SORTMERGE 可被并发语句（SetKnobPlan）修改，
-    // 而查询路径在 plan 时读取这两个开关 —— 普通 bool 会形成数据竞争。改 atomic。
-    std::atomic<bool> enable_nestedloop_join{true};
-    std::atomic<bool> enable_sortmerge_join{false};
+    bool enable_nestedloop_join = true;
+    bool enable_sortmerge_join = false;
 
    public:
     Planner(SmManager *sm_manager) : sm_manager_(sm_manager) {}
@@ -43,9 +40,9 @@ class Planner {
 
     std::shared_ptr<Plan> do_planner(std::shared_ptr<Query> query, Context *context);
 
-    void set_enable_nestedloop_join(bool set_val) { enable_nestedloop_join.store(set_val); }
+    void set_enable_nestedloop_join(bool set_val) { enable_nestedloop_join = set_val; }
     
-    void set_enable_sortmerge_join(bool set_val) { enable_sortmerge_join.store(set_val); }
+    void set_enable_sortmerge_join(bool set_val) { enable_sortmerge_join = set_val; }
     
    private:
     std::shared_ptr<Query> logical_optimization(std::shared_ptr<Query> query, Context *context);

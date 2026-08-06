@@ -29,31 +29,22 @@ RmScan::RmScan(const RmFileHandle *file_handle) : file_handle_(file_handle) {
  * @brief 找到文件中下一个存放了记录的位置
  */
 void RmScan::next() {
-    // C1：bitmap 由写路径（insert/delete/update，持 RmFileHandle::latch_）修改，
-    // 此处无锁读会与写路径竞争（读到半更新 bitmap 导致跳行/重复行）。
-    // 逐页在 latch_ 内读 bitmap 与 num_pages，消除该数据竞争。
+    // Todo:
+    // 找到文件中下一个存放了记录的非空闲位置，用rid_来指向这个位置
     while (rid_.page_no < file_handle_->file_hdr_.num_pages) {
         RmPageHandle page_handle = file_handle_->fetch_page_handle(rid_.page_no);
-        {
-            std::lock_guard<std::mutex> guard(file_handle_->latch_);
-            // 锁内重读 num_pages：并发新建页时避免用越界 page_no 构造位图句柄
-            if (rid_.page_no >= file_handle_->file_hdr_.num_pages) {
-                file_handle_->buffer_pool_manager_->unpin_page(
-                    PageId{file_handle_->fd_, rid_.page_no}, false);
-                return;
-            }
-            // 在当前页面中查找下一个有效记录
-            rid_.slot_no = Bitmap::next_bit(true, page_handle.bitmap,
-                                            file_handle_->file_hdr_.num_records_per_page, rid_.slot_no);
-        }
-
+        
+        // 在当前页面中查找下一个有效记录
+        rid_.slot_no = Bitmap::next_bit(true, page_handle.bitmap, 
+                                        file_handle_->file_hdr_.num_records_per_page, rid_.slot_no);
+        
         file_handle_->buffer_pool_manager_->unpin_page(PageId{file_handle_->fd_, rid_.page_no}, false);
-
+        
         if (rid_.slot_no < file_handle_->file_hdr_.num_records_per_page) {
             // 找到了有效记录
             return;
         }
-
+        
         // 当前页面没有更多记录，移动到下一页
         rid_.page_no++;
         rid_.slot_no = -1;

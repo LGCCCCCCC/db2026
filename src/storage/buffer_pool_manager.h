@@ -14,8 +14,6 @@ See the Mulan PSL v2 for more details. */
 
 #include <cassert>
 #include <list>
-#include <memory>
-#include <mutex>
 #include <unordered_map>
 #include <vector>
 
@@ -27,44 +25,15 @@ See the Mulan PSL v2 for more details. */
 
 class LogManager;  // 仅指针引用，用于驱逐前强制 WAL 先行
 
-/**
- * B2-1：缓冲池去整池锁。
- *
- * 用 64 个 PageTableShard（每片独立 mutex + unordered_map）替换单页表 +
- * 整池 latch_；帧元数据（pin_count_/is_dirty_/id_）由 per-frame 锁
- * frame_latches_[pool_size] 保护；未命中页加载由 per-shard load 锁串行化
- * （double-check，防止同一页被并发加载到两个帧）。
- *
- * 锁序（与参考实现一致）：
- *   - 查表/解pin/刷页：page_table_shard.latch → frame_latch
- *   - 驱逐换页：old shard.latch → frame_latch → 验证 → 摘除旧映射 →
- *               frame_latch → 刷脏/读盘 → new shard.latch 发布映射
- *   - free_list 由 free_list_latch_ 保护；new_page/delete_page 走 slow_path_latch_
- *
- * 关键不变量：fetch 即 pin；pin_count_ == 0 的已映射帧必然已入 replacer
- * （replacer_->pin 从 replacer 摘除、replacer_->unpin 加入，LRUReplacer 自带去重）。
- */
 class BufferPoolManager {
    private:
     size_t pool_size_;      // buffer_pool中可容纳页面的个数，即帧的个数
     Page *pages_;           // buffer_pool中的Page对象数组，在构造空间中申请内存空间，在析构函数中释放，大小为BUFFER_POOL_SIZE
-    // 分片页表：hash(PageId) % 64 路由。每片独立互斥，消除整池锁热点。
-    struct alignas(64) PageTableShard {
-        std::mutex latch;
-        std::unordered_map<PageId, frame_id_t, PageIdHash> table;
-    };
-    std::unique_ptr<PageTableShard[]> page_table_shards_;
-    size_t page_table_shard_count_{1};
+    std::unordered_map<PageId, frame_id_t, PageIdHash> page_table_; // 帧号和页面号的映射哈希表，用于根据页面的PageId定位该页面的帧编号
     std::list<frame_id_t> free_list_;   // 空闲帧编号的链表
     DiskManager *disk_manager_;
-    Replacer *replacer_;
-    std::mutex free_list_latch_;        // 保护 free_list_（空闲帧链表）
-    std::mutex slow_path_latch_;        // new_page/delete_page 串行化（含 allocate_page 状态变更）
-    struct alignas(64) PageLoadShard {  // 每片一个加载互斥，串行化同片页面的磁盘加载
-        std::mutex latch;
-    };
-    std::unique_ptr<PageLoadShard[]> page_load_shards_;
-    std::unique_ptr<std::mutex[]> frame_latches_;   // per-frame 锁：保护 pin_count_/is_dirty_/id_
+    Replacer *replacer_;    // buffer_pool的置换策略，当前赛题中为LRU置换策略
+    std::mutex latch_;      // 用于共享数据结构的并发控制
     LogManager *log_manager_ = nullptr;  // 驱逐/刷盘脏页前先刷 WAL（WAL 先行规则）
 
    public:
@@ -80,11 +49,6 @@ class BufferPoolManager {
         else {
             replacer_ = new LRUReplacer(pool_size_);
         }
-        // B2-1：池小于 64 帧时退化为单片（等价于全局页表锁），否则 64 片
-        page_table_shard_count_ = pool_size_ < 64 ? 1 : 64;
-        page_table_shards_ = std::make_unique<PageTableShard[]>(page_table_shard_count_);
-        page_load_shards_ = std::make_unique<PageLoadShard[]>(page_table_shard_count_);
-        frame_latches_ = std::make_unique<std::mutex[]>(pool_size_);
         // 初始化时，所有的page都在free_list_中
         for (size_t i = 0; i < pool_size_; ++i) {
             free_list_.emplace_back(static_cast<frame_id_t>(i));  // static_cast转换数据类型
@@ -118,15 +82,6 @@ class BufferPoolManager {
 
     bool flush_page(PageId page_id);
 
-    /**
-     * @description: 设置目标页的 redo LSN（页首 8 字节）。写路径在生成 WAL 日志后
-     * 立即调用，使驱逐该脏页时可按页 LSN 精确刷 WAL（flush_log_to_disk_until）。
-     * @param {PageId} page_id 目标页
-     * @param {lsn_t} page_lsn 该页最近一次修改对应的 WAL LSN
-     * @return {bool} 页在缓冲池中且成功设置则返回 true，否则返回 false
-     */
-    bool set_page_lsn(PageId page_id, lsn_t page_lsn);
-
     Page* new_page(PageId* page_id);
 
     bool delete_page(PageId page_id);
@@ -134,14 +89,7 @@ class BufferPoolManager {
     void flush_all_pages(int fd);
 
    private:
-    // B2-1 分片路由辅助
-    size_t page_table_shard_for(const PageId &page_id) const;
-
-    std::unordered_map<PageId, frame_id_t, PageIdHash> &page_table_for(const PageId &page_id);
-
-    std::mutex &page_table_latch_for(const PageId &page_id);
-
-    std::mutex &page_load_latch_for(const PageId &page_id);
-
     bool find_victim_page(frame_id_t* frame_id);
+
+    void update_page(Page* page, PageId new_page_id, frame_id_t new_frame_id);
 };

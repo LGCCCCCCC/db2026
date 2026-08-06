@@ -50,37 +50,6 @@ void LogManager::flush_log_to_disk() {
     }
 }
 
-/**
- * @description: B2-2 按目标 LSN 刷日志。
- * 单缓冲 append-only 语义：只要目标未持久化，整块写盘即覆盖其所需的全部记录；
- * 目标已持久化（<= persist_lsn_）时零开销跳过。驱逐脏页前调用
- * flush_log_to_disk_until(page->get_page_lsn())，只刷该页对应的日志段，
- * 避免每次驱逐都整缓冲 flush 的锁热点。
- */
-void LogManager::flush_log_to_disk_until(lsn_t target_lsn) {
-    if (target_lsn == INVALID_LSN) {
-        return;
-    }
-    std::unique_lock<std::mutex> lock(latch_);
-
-    if (target_lsn <= persist_lsn_) {
-        return;  // 目标 LSN 已持久化，无需刷盘
-    }
-    if (log_buffer_.offset_ > 0) {
-        disk_manager_->write_log(log_buffer_.buffer_, log_buffer_.offset_);
-        persist_lsn_ = global_lsn_ - 1;
-        log_buffer_.offset_ = 0;
-    }
-}
-
-/**
- * @description: B2-2 返回当前已持久化的最大 LSN。
- */
-lsn_t LogManager::get_persist_lsn() {
-    std::unique_lock<std::mutex> lock(latch_);
-    return persist_lsn_;
-}
-
 int LogManager::write_checkpoint_log() {
     std::unique_lock<std::mutex> lock(latch_);
 

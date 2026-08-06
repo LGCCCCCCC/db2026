@@ -18,8 +18,6 @@ See the Mulan PSL v2 for more details. */
 // ============================================================================
 
 #include <cstdint>
-#include <cstddef>
-#include <memory>
 #include <string>
 #include <vector>
 #include <unordered_map>
@@ -27,24 +25,7 @@ See the Mulan PSL v2 for more details. */
 #include "wire_protocol.h"
 #include "defs.h"
 
-class Query;   // 前向声明：PreparedStatement 缓存分析后的 Query 模板
-
 namespace wire {
-
-// A3 参数绑定槽位：描述一个可绑定 Value 在模板 Query 结构中的位置。
-// 收集顺序严格镜像 analyze.cpp 的遍历顺序（SET 先于 WHERE 条件；SELECT 的
-// JOIN/HAVING 会破坏文本序对齐，因此这类语句不可缓存）。
-struct PreparedBindTarget {
-    int ordinal = 0;   // 绑定的 $n 序号（1-based）；仅收集阶段使用，>0 表示参数
-    enum class Kind {
-        COND_RHS,      // query->conds[i].rhs_val
-        SET_RHS,       // query->set_clauses[i].rhs
-        SET_ARITH,     // query->set_clauses[i].arith_steps[sub_index].val
-        INSERT_VALUE,  // query->values[i]
-    } kind = Kind::COND_RHS;
-    size_t index = 0;       // 所在 vector 的下标
-    size_t sub_index = 0;   // SET_ARITH 时为 arith_steps 下标
-};
 
 // 单条已准备语句
 struct PreparedStatement {
@@ -66,14 +47,6 @@ struct PreparedStatement {
     std::string intent_table;
     std::vector<uint16_t> intent_key_ordinals;
     bool is_write = false;
-
-    // ---- A3：prepared 计划缓存（真预编译）----
-    // cached_query：PREPARE 阶段 parse+analyze 得到的 Query 模板（参数位置为 dummy 值）。
-    // bind_targets：参数绑定槽位列表（仅 ordinal>0 的条目，按 $n 序号引用参数）。
-    // cacheable：模板可安全复用（语句类型/槽位对齐/类型校验全部通过）。
-    std::shared_ptr<Query> cached_query;
-    std::vector<PreparedBindTarget> bind_targets;
-    bool cacheable = false;
 };
 
 // 连接级语句字典

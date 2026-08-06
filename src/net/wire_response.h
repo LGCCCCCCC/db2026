@@ -148,15 +148,7 @@ private:
 // 追加到 body。row 编码不含独立长度，command 不出现在结果列表中。
 class BatchResultCollector {
 public:
-    BatchResultCollector() : row_count_(0), declared_types_(nullptr) {}
-
-    // 绑定 PREPARE 声明的列类型（EXEC_BATCH 对账，对齐参考实现 BeginResult）：
-    // 执行期输出 schema 必须与 PREPARE 声明一致，否则客户端按声明解码 cell 流
-    // 会错位，把"恰好 1 行"误读成 0 行/多行。不一致时 add_row 抛异常 → 事务失败，
-    // 显式暴露内部不一致，而不是静默发出错位数据。
-    void set_declared_types(const std::vector<ColType> *declared) {
-        declared_types_ = declared;
-    }
+    BatchResultCollector() : row_count_(0) {}
 
     // 开始一个 query operation（记录 operation_index，预留 row_count 位置）
     void begin_query(uint16_t operation_index) {
@@ -169,16 +161,6 @@ public:
 
     void add_row(const std::vector<ColMeta> &cols, const char *data,
                  const std::vector<bool> *null_flags = nullptr) {
-        if (declared_types_ != nullptr) {
-            if (cols.size() != declared_types_->size()) {
-                throw std::runtime_error("batch query schema column count mismatch");
-            }
-            for (size_t i = 0; i < cols.size(); ++i) {
-                if (cols[i].type != (*declared_types_)[i]) {
-                    throw std::runtime_error("batch query schema type mismatch");
-                }
-            }
-        }
         for (size_t i = 0; i < cols.size(); ++i) {
             const auto &c = cols[i];
             bool is_null = (null_flags != nullptr && i < null_flags->size() && (*null_flags)[i]);
@@ -203,7 +185,6 @@ private:
     std::string buf_;
     size_t rowcount_pos_ = 0;
     uint32_t row_count_;
-    const std::vector<ColType> *declared_types_;
 };
 
 }  // namespace wire

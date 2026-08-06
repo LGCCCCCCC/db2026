@@ -102,22 +102,28 @@ class UpdateExecutor : public AbstractExecutor {
                 }
             }
             
+            // 记录写操作到事务（用于回滚，保存更新前的原始记录）
+            if (context_->txn_ != nullptr) {
+                WriteRecord *wr = new WriteRecord(WType::UPDATE_TUPLE, tab_name_, rid, *rec);
+                context_->txn_->append_write_record(wr);
+            }
+            
             RmRecord new_rec(fh_->get_file_hdr().record_size);
             
             // Copy old record
             memcpy(new_rec.data, rec->data, fh_->get_file_hdr().record_size);
             
-            // 预构建各索引的旧键：更新后的新键要等 set clauses 应用后才能确定，
-            // 键是否变化决定是否需要索引维护（见下方的比较与删除循环）。
-            std::vector<std::unique_ptr<char[]>> old_keys(tab_.indexes.size());
-            for (size_t ki = 0; ki < tab_.indexes.size(); ++ki) {
-                auto &index = tab_.indexes[ki];
-                old_keys[ki] = std::make_unique<char[]>(index.col_tot_len);
+            // Update index: delete old key
+            for (auto &index : tab_.indexes) {
+                auto ih = sm_manager_->ihs_.at(sm_manager_->get_ix_manager()->get_index_name(tab_name_, index.cols)).get();
+                char* old_key = new char[index.col_tot_len];
                 int offset = 0;
                 for (size_t i = 0; i < index.col_num; ++i) {
-                    memcpy(old_keys[ki].get() + offset, rec->data + index.cols[i].offset, index.cols[i].len);
+                    memcpy(old_key + offset, rec->data + index.cols[i].offset, index.cols[i].len);
                     offset += index.cols[i].len;
                 }
+                ih->delete_entry(old_key, context_->txn_);
+                delete[] old_key;
             }
             
             // Apply set clauses
@@ -212,35 +218,6 @@ class UpdateExecutor : public AbstractExecutor {
                 }
             }
             
-            // 更新索引：仅当索引键发生变化时才删除旧键。
-            // 键未变的索引（TPC-C 的 district/stock 更新只改非索引列）跳过删除+重插，
-            // 否则“删除→插入”之间索引条目短暂消失，并发索引点查 / UPDATE rid 收集扫描
-            // 会漏行返回 0 行 —— 这是 warmup “expected exactly one valid stock row”
-            // 与 district d_next_o_id 停滞（UPDATE 被跳过 → 订单号重复）的根因。
-            std::vector<int> idx_changed(tab_.indexes.size(), 0);
-            for (size_t ki = 0; ki < tab_.indexes.size(); ++ki) {
-                auto &index = tab_.indexes[ki];
-                char *new_key = new char[index.col_tot_len];
-                int offset = 0;
-                for (size_t i = 0; i < index.col_num; ++i) {
-                    memcpy(new_key + offset, new_rec.data + index.cols[i].offset, index.cols[i].len);
-                    offset += index.cols[i].len;
-                }
-                idx_changed[ki] = (memcmp(old_keys[ki].get(), new_key, index.col_tot_len) != 0) ? 1 : 0;
-                if (idx_changed[ki]) {
-                    auto ih = sm_manager_->ihs_.at(sm_manager_->get_ix_manager()->get_index_name(tab_name_, index.cols)).get();
-                    ih->delete_entry(old_keys[ki].get(), context_->txn_);
-                }
-                delete[] new_key;
-            }
-
-            // 记录写操作到事务（用于回滚）：保存更新前的原始记录（pre-image）
-            // 与更新后的记录（post-image，供 abort 回滚做 first-committer-wins 判定）
-            if (context_->txn_ != nullptr) {
-                WriteRecord *wr = new WriteRecord(WType::UPDATE_TUPLE, tab_name_, rid, *rec, new_rec);
-                context_->txn_->append_write_record(wr);
-            }
-
             // Update record
             // MVCC: 先创建新版本（在物理更新之前，避免并发读到脏数据），
             //       然后再物理更新，保证版本链已存在时读到的是版本链数据
@@ -250,17 +227,6 @@ class UpdateExecutor : public AbstractExecutor {
                                                      context_->txn_->get_transaction_id());
             }
             fh_->update_record(rid, new_rec.data, context_);
-
-            // ---- 调试日志：district 物理写前后 d_next_o_id（RMDB_MVCC_DEBUG=1 启用）----
-            if (mvcc_debug_on() && tab_name_ == "district") {
-                int dv0 = -1, dv1 = -1;
-                memcpy(&dv0, rec->data + 97, 4);
-                memcpy(&dv1, new_rec.data + 97, 4);
-                std::cerr << "[UPD-DIST] txn=" << context_->txn_->get_transaction_id()
-                          << " start=" << context_->txn_->get_start_ts()
-                          << " rid=(" << rid.page_no << "," << rid.slot_no << ")"
-                          << " d_next " << dv0 << " -> " << dv1 << std::endl;
-            }
 
             // SSI: 检查更新是否与其他事务的读产生 rw 反依赖（仅 SER 级别）
             // UPDATE 需要同时检查更新前的旧记录和更新后的新记录
@@ -284,12 +250,8 @@ class UpdateExecutor : public AbstractExecutor {
                 }
             }
             
-            // Update index: insert new key（仅键变化的索引）。
-            // 键未变的索引条目在删除循环中从未被删除（见上方 idx_changed 判定），无需重插，
-            // 彻底消除“删除→插入”窗口（并发索引点查 / UPDATE rid 收集扫描漏行的根因）。
-            for (size_t ki = 0; ki < tab_.indexes.size(); ++ki) {
-                if (!idx_changed[ki]) continue;
-                auto &index = tab_.indexes[ki];
+            // Update index: insert new key
+            for (auto &index : tab_.indexes) {
                 auto ih = sm_manager_->ihs_.at(sm_manager_->get_ix_manager()->get_index_name(tab_name_, index.cols)).get();
                 char* new_key = new char[index.col_tot_len];
                 int offset = 0;
@@ -300,11 +262,10 @@ class UpdateExecutor : public AbstractExecutor {
                 page_id_t insert_result = ih->insert_entry(new_key, rid, context_->txn_);
                 delete[] new_key;
                 if (insert_result == IX_NO_PAGE) {
-                    // 唯一性约束冲突：回滚记录到原值，并重新插入旧索引 key（仅键变化的索引）
+                    // 唯一性约束冲突：回滚记录到原值，并重新插入旧索引 key
                     fh_->update_record(rid, rec->data, context_);
-                    for (size_t rki = 0; rki < tab_.indexes.size(); ++rki) {
-                        if (!idx_changed[rki]) continue;
-                        auto &rollback_index = tab_.indexes[rki];
+                    // 重新插入旧 key
+                    for (auto &rollback_index : tab_.indexes) {
                         auto r_ih = sm_manager_->ihs_.at(
                             sm_manager_->get_ix_manager()->get_index_name(tab_name_, rollback_index.cols)).get();
                         char* old_key = new char[rollback_index.col_tot_len];
@@ -328,8 +289,6 @@ class UpdateExecutor : public AbstractExecutor {
                 log_rec.prev_lsn_ = context_->txn_->get_prev_lsn();
                 lsn_t lsn = context_->log_mgr_->add_log_to_buffer(&log_rec);
                 context_->txn_->set_prev_lsn(lsn);
-                // B2-2：记录页最近修改的 WAL LSN，驱逐该脏页时按页精确刷日志段
-                sm_manager_->get_bpm()->set_page_lsn(PageId{fh_->GetFd(), rid.page_no}, lsn);
             }
         }
         return nullptr;

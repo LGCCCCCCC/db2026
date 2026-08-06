@@ -147,8 +147,6 @@ class DeleteExecutor : public AbstractExecutor {
                 log_rec.prev_lsn_ = context_->txn_->get_prev_lsn();
                 lsn_t lsn = context_->log_mgr_->add_log_to_buffer(&log_rec);
                 context_->txn_->set_prev_lsn(lsn);
-                // B2-2：记录页最近修改的 WAL LSN，驱逐该脏页时按页精确刷日志段
-                sm_manager_->get_bpm()->set_page_lsn(PageId{fh_->GetFd(), rid.page_no}, lsn);
             }
         }
         return nullptr;
