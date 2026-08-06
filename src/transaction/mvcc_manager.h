@@ -573,6 +573,10 @@ public:
                 }
             }
         }
+
+        // 退役队列模型：把本事务写过的版本按 commit_ts 登记退役，
+        // 由 gc_retired_versions() 按 watermark 门控回收（对齐参考实现）
+        enqueue_retired_versions(commit_ts, my_versions);
     }
 
     // GC: 清理对所有当前活跃事务都不可见的旧版本
@@ -635,6 +639,96 @@ public:
                     }
                 }
             }
+        }
+    }
+
+    // ========== 退役队列 GC（对齐参考实现 GarbageCollection）==========
+
+    // 提交时登记退役：把 commit_versions 取出的反向索引登记到退役队列（按 commit_ts 有序）。
+    // commit_ts <= watermark 的批次可被回收；watermark 未到达的批次滞留（仅存 rid 列表，
+    // 不参与版本链），待 watermark 前进后批量回收。
+    void enqueue_retired_versions(timestamp_t commit_ts,
+                                  const std::vector<std::pair<std::string, Rid>>& my_versions) {
+        if (my_versions.empty()) return;
+        std::lock_guard<std::mutex> lock(retired_latch_);
+        auto& bucket = retired_versions_[commit_ts];
+        bucket.insert(bucket.end(), my_versions.begin(), my_versions.end());
+    }
+
+    // 触发 GC（防重入，对齐参考 try_to_lock 语义）：
+    // 回收 commit_ts <= watermark 的退役批次，每条退役 rid 做单链截断。
+    // 只处理退役条目，不再全量扫描版本链 → 每次 commit 的 GC 代价 O(本事务版本数)。
+    void gc_retired_versions() {
+        bool expected = false;
+        if (!gc_running_.compare_exchange_strong(expected, true)) return;
+        struct GcFlagGuard {
+            std::atomic<bool>* f;
+            ~GcFlagGuard() { f->store(false); }
+        } flag_guard{&gc_running_};
+
+        // watermark：无活跃事务（INVALID_TS）时视为无穷大，可回收全部退役批次
+        timestamp_t watermark = get_min_active_start_ts();
+        if (watermark == INVALID_TS) {
+            watermark = std::numeric_limits<timestamp_t>::max();
+        }
+
+        // 取出 commit_ts <= watermark 的退役批次（只持队列锁，不嵌套分片锁）
+        std::vector<std::vector<std::pair<std::string, Rid>>> ready;
+        {
+            std::lock_guard<std::mutex> lock(retired_latch_);
+            auto it = retired_versions_.begin();
+            while (it != retired_versions_.end() && it->first <= watermark) {
+                ready.push_back(std::move(it->second));
+                it = retired_versions_.erase(it);
+            }
+        }
+
+        for (auto& rids : ready) {
+            for (const auto& entry : rids) {
+                gc_one_rid(entry.first, entry.second, watermark);
+            }
+        }
+    }
+
+    // 单 rid 版本链截断（复用 gc_versions 的 keep_from 逻辑，仅处理目标 rid）
+    void gc_one_rid(const std::string& tab_name, const Rid& rid, timestamp_t min_ts) {
+        auto& shard = shards_[shard_for(tab_name, rid)];
+        std::lock_guard<std::mutex> lock(shard.latch);
+        auto tab_it = shard.store.find(tab_name);
+        if (tab_it == shard.store.end()) return;
+        auto rid_it = tab_it->second.find(rid);
+        if (rid_it == tab_it->second.end()) return;
+        auto& versions = rid_it->second;
+        if (versions.empty()) {
+            tab_it->second.erase(rid_it);
+            return;
+        }
+
+        // 找到最新的、对所有活跃事务都可见的已提交版本的索引；
+        // 该版本之前的所有旧版本都可以安全删除
+        int keep_from = -1;
+        for (int i = (int)versions.size() - 1; i >= 0; --i) {
+            const auto& ver = versions[i];
+            if (ver.create_ts == INVALID_TS) continue;  // 未提交，跳过
+            if (ver.create_ts < min_ts) { keep_from = i; break; }
+        }
+        if (keep_from > 0) {
+            versions.erase(versions.begin(), versions.begin() + keep_from);
+        }
+
+        // 额外清理：整条链只有已提交删除的版本，且对所有活跃事务不可见 → 清空
+        if (!versions.empty()) {
+            bool all_deleted_and_invisible = true;
+            for (auto& ver : versions) {
+                if (ver.create_ts == INVALID_TS) { all_deleted_and_invisible = false; break; }
+                if (ver.create_ts >= min_ts) { all_deleted_and_invisible = false; break; }
+                if (ver.delete_ts == INVALID_TS) { all_deleted_and_invisible = false; break; }
+                if (ver.delete_ts >= min_ts) { all_deleted_and_invisible = false; break; }
+            }
+            if (all_deleted_and_invisible) versions.clear();
+        }
+        if (versions.empty()) {
+            tab_it->second.erase(rid_it);
         }
     }
 
@@ -1105,4 +1199,15 @@ private:
     // 独立锁保护，与分片锁从不嵌套（commit/abort 先取出列表再逐 rid 加分片锁）。
     mutable std::mutex txn_versions_latch_;
     std::unordered_map<txn_id_t, std::vector<std::pair<std::string, Rid>>> txn_versions_;
+
+    // ========== 退役队列 GC（对齐参考实现 retired-queue + watermark 模型）==========
+    // commit 时把本事务写过的 (tab,rid) 按 commit_ts 登记退役；GC 只回收
+    // commit_ts <= watermark（活跃事务最小 start_ts）的条目，并对每条退役 rid 做
+    // 单链截断。取代"每 N 次 commit 全量扫描版本链"的旧 gc_versions —— 旧方案在
+    // 版本多时每次全量扫描 O(总版本数)，且 watermark 被长时间存活事务钉死时版本链
+    // 无界增长，最终导致 get_visible_version 的 O(链长) 遍历慢到超时。
+    // retired_latch_ 只保护队列本身，与分片锁/反向索引锁从不嵌套。
+    mutable std::mutex retired_latch_;
+    std::map<timestamp_t, std::vector<std::pair<std::string, Rid>>> retired_versions_;
+    std::atomic<bool> gc_running_{false};   // GC 防重入（对齐参考 try_to_lock）
 };

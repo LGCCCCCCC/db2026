@@ -103,31 +103,26 @@ void TransactionManager::commit(Transaction* txn, LogManager* log_manager) {
     //   1) 提交严格按 commit_ts 顺序发布，读者看到的永远是提交前缀（不会"读到较新提交
     //      却缺较老提交"）；
     //   2) 读者 begin 不可能插入"已发布但仍在活跃集"的中间态。
-    std::lock_guard<std::mutex> cc(stmt_cc_latch_);
-    timestamp_t commit_ts = mvcc_manager_.alloc_commit_ts();
-    mvcc_manager_.commit_versions(txn->get_transaction_id(), commit_ts);
-    mvcc_manager_.remove_active_txn(txn->get_transaction_id());
-    // B3-2：单临界区内"推进提交前沿 + 移除结束事务"（FinishTxn），
-    // 避免先移除导致水位回退再推进的中间态。放在 remove_active_txn 之后，
-    // 使 current_reads_ 仍为活跃集合的超集（水位保守下界不变）。
-    running_txns_.FinishTxn(txn->get_start_ts(), commit_ts);
-
-    // MVCC GC: 每隔一定数量的提交才触发一次
+    timestamp_t commit_ts;
     {
-        static std::atomic<int> gc_commit_counter{0};
-        int cnt = ++gc_commit_counter;
-        if (cnt % 5000 == 0) {
-            timestamp_t min_ts = mvcc_manager_.get_min_active_start_ts();
-            if (min_ts == INVALID_TS) {
-                mvcc_manager_.gc_versions(commit_ts + 1);
-            } else {
-                mvcc_manager_.gc_versions(min_ts);
-            }
-        }
+        std::lock_guard<std::mutex> cc(stmt_cc_latch_);
+        commit_ts = mvcc_manager_.alloc_commit_ts();
+        mvcc_manager_.commit_versions(txn->get_transaction_id(), commit_ts);
+        mvcc_manager_.remove_active_txn(txn->get_transaction_id());
+        // B3-2：单临界区内"推进提交前沿 + 移除结束事务"（FinishTxn），
+        // 避免先移除导致水位回退再推进的中间态。放在 remove_active_txn 之后，
+        // 使 current_reads_ 仍为活跃集合的超集（水位保守下界不变）。
+        running_txns_.FinishTxn(txn->get_start_ts(), commit_ts);
+        // SSI: 标记事务已提交（传入提交时间戳供危险结构检测）
+        ssi_manager_.commit_txn(txn->get_transaction_id(), commit_ts);
     }
-    
-    // SSI: 标记事务已提交（传入提交时间戳供危险结构检测）
-    ssi_manager_.commit_txn(txn->get_transaction_id(), commit_ts);
+
+    // MVCC GC（锁外执行，不阻塞并发提交）：退役队列模型（对齐参考实现）——
+    // commit_versions 已把本事务版本按 commit_ts 登记退役，这里按当前 watermark
+    // 门控回收（只处理退役条目，不再每 N 次 commit 全量扫描版本链，消除版本越多
+    // 每次 commit 越慢的累积性开销）。GC 只回收 commit_ts <= watermark 的批次，
+    // watermark 由 Watermark 保守下界保证只增不减，锁外执行不会误收仍在快照期内的版本。
+    mvcc_manager_.gc_retired_versions();
     
     // 释放所有锁
     auto lock_set = txn->get_lock_set();
