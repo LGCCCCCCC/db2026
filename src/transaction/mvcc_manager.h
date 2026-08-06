@@ -672,14 +672,22 @@ public:
             watermark = std::numeric_limits<timestamp_t>::max();
         }
 
-        // 取出 commit_ts <= watermark 的退役批次（只持队列锁，不嵌套分片锁）
+        // 取出 commit_ts <= watermark 的退役批次（只持队列锁，不嵌套分片锁）。
+        // 【单次回收上限】watermark 长期钉死时退役队列会积累数十万条目；若一次
+        // 全部回收，触发本次 GC 的连接会长时间卡在链截断上 → 该连接 EXEC_BATCH
+        // 60s 超时。按批限量（对齐参考实现 kRetiredTupleGcBatchLimit=4096 的节流
+        // 语义），剩余条目留待后续 commit 继续回收，单次 GC 开销有限。
+        constexpr size_t kMaxRidsPerGc = 2048;
         std::vector<std::vector<std::pair<std::string, Rid>>> ready;
+        size_t total = 0;
         {
             std::lock_guard<std::mutex> lock(retired_latch_);
             auto it = retired_versions_.begin();
             while (it != retired_versions_.end() && it->first <= watermark) {
                 ready.push_back(std::move(it->second));
+                total += ready.back().size();
                 it = retired_versions_.erase(it);
+                if (total >= kMaxRidsPerGc) break;
             }
         }
 
