@@ -10,23 +10,30 @@ See the Mulan PSL v2 for more details. */
 
 #pragma once
 
+#include <string>
+
 #include "ix_defs.h"
 #include "ix_index_handle.h"
 
-// class IxIndexHandle;
-
 // 用于遍历叶子结点
 // 用于直接遍历叶子结点，而不用findleafpage来得到叶子结点
-// TODO：对page遍历时，要加上读锁
+// B1b：扫描全程持目标叶的页级 Shared latch（current_guard_），跨 next() 保持；
+// 沿右链推进时逐叶解锁+unpin，不再持有整树共享锁。
 class IxScan : public RecScan {
     const IxIndexHandle *ih_;
     Iid iid_;  // 初始为lower（用于遍历的指针）
     Iid end_;  // 初始为upper
-    BufferPoolManager *bpm_;
+    // B1b 当前叶 guard（Shared latch）：跨 next() 保持，覆盖 iid_ 所在叶。
+    // 空 guard 表示没有起始 live 叶（整树为空），此时 iid_ 被钳制为 end_。
+    IxNodeHandleGuard current_guard_;
 
    public:
-    IxScan(const IxIndexHandle *ih, const Iid &lower, const Iid &upper, BufferPoolManager *bpm)
-        : ih_(ih), iid_(lower), end_(upper), bpm_(bpm) {}
+    // 保留 4 参构造（兼容 executor 调用点）。bpm 不再使用（节点获取经 ih_ 完成）。
+    IxScan(const IxIndexHandle *ih, const Iid &lower, const Iid &upper, BufferPoolManager *bpm);
+
+    // 持有页级 latch（不可拷贝）
+    IxScan(const IxScan &) = delete;
+    IxScan &operator=(const IxScan &) = delete;
 
     void next() override;
 

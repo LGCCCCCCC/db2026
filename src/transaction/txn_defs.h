@@ -11,6 +11,7 @@ See the Mulan PSL v2 for more details. */
 #pragma once
 
 #include <atomic>
+#include <memory>
 
 #include "common/config.h"
 #include "defs.h"
@@ -57,9 +58,21 @@ class WriteRecord {
     WriteRecord(WType wtype, const std::string &tab_name, const Rid &rid, const RmRecord &record)
         : wtype_(wtype), tab_name_(tab_name), rid_(rid), record_(record) {}
 
+    // constructor for update with post-image：额外保存更新后的记录。
+    // 供 abort 回滚时做 first-committer-wins 判定：仅当当前物理值仍为本事务写入的
+    // post-image 时才回滚，否则说明其他事务已提交覆盖，回滚会覆盖已提交值（Lost Update）。
+    WriteRecord(WType wtype, const std::string &tab_name, const Rid &rid,
+                const RmRecord &record, const RmRecord &post_record)
+        : wtype_(wtype), tab_name_(tab_name), rid_(rid), record_(record),
+          post_record_(std::make_unique<RmRecord>(post_record)) {}
+
     ~WriteRecord() = default;
 
     inline RmRecord &GetRecord() { return record_; }
+
+    // 更新后记录（post-image）。仅 UPDATE_TUPLE 经 5 参构造填充；其他写类型为 null。
+    inline RmRecord &GetPostRecord() { return *post_record_; }
+    inline bool HasPostRecord() const { return post_record_ != nullptr; }
 
     inline Rid &GetRid() { return rid_; }
 
@@ -72,6 +85,9 @@ class WriteRecord {
     std::string tab_name_;
     Rid rid_;
     RmRecord record_;
+    // UPDATE_TUPLE 专用：更新后的记录。unique_ptr 使 WriteRecord 不可拷贝，
+    // 但本类只以指针形式存于事务写集（deque<WriteRecord*>），无拷贝需求。
+    std::unique_ptr<RmRecord> post_record_;
 };
 
 /* 多粒度锁，加锁对象的类型，包括记录和表 */

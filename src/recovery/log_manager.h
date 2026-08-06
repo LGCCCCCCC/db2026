@@ -434,6 +434,15 @@ public:
     
     lsn_t add_log_to_buffer(LogRecord* log_record);
     void flush_log_to_disk();
+    // B2-2：把日志缓冲区刷到目标 LSN 为止。当前库是单缓冲 append-only：
+    // 只要 target_lsn 尚未持久化（> persist_lsn_），整块写盘即覆盖该 LSN 及之后
+    // 的全部记录（过度刷写但正确）；target 已持久化时直接跳过，实现"驱逐脏页时
+    // 只刷该页对应的日志段"，消除每次驱逐整缓冲 flush 的热点。
+    // 注意：单缓冲语义下"只刷到 target"与"整缓冲刷"等价，因此该接口的收益在于
+    // 已持久化时零开销跳过，而非字节级精确截断。
+    void flush_log_to_disk_until(lsn_t target_lsn);
+    // B2-2：返回当前已持久化的最大 LSN（供 WAL-safe victim 预判等场景使用）
+    lsn_t get_persist_lsn();
     // 原子完成静态检查点的日志侧工作：在持有 latch_ 期间完成
     // "刷日志缓冲 → 记录写入前偏移 → 写入并刷盘 CHECKPOINT 记录"，
     // 返回 CHECKPOINT 记录之后的偏移（恢复时从此处开始扫描）。

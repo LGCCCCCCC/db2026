@@ -82,7 +82,12 @@ class RmFileHandle {
         disk_manager_->set_fd2pageno(fd, file_hdr_.num_pages);
     }
 
-    RmFileHdr get_file_hdr() { return file_hdr_; }
+    RmFileHdr get_file_hdr() {
+        // C1：file_hdr_ 由写路径（insert/delete/update/create_new_page_handle）在
+        // latch_ 内修改，此处无锁读拷贝会与写路径竞争，改为锁内拷贝。
+        std::lock_guard<std::mutex> guard(latch_);
+        return file_hdr_;
+    }
     int GetFd() { return fd_; }
     
     // 将文件头刷写到磁盘
