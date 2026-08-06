@@ -13,10 +13,10 @@
  *     V.deleted_by == T （被T自己删除）
  *     OR V.delete_ts != INVALID_TS AND V.delete_ts <= S AND V.deleted_by 不在 A 中
  *
- * 时间戳规则：
- *   - begin 时：start_ts = get_current_ts()（不递增，仅读取当前值）
- *   - commit 时：commit_ts = alloc_commit_ts()（递增分配）
- *   因此 "commit_ts < start_ts" 表示"在本事务开始之前已提交"（可见）
+ * 时间戳规则（对齐参考实现 last_commit_ts 快照模型）：
+ *   - begin 时：start_ts = 最后已发布提交时间戳（last_commit_ts，含边界快照）
+ *   - commit 时：commit_ts = alloc_commit_ts()（递增分配），发布后推进 last_commit_ts
+ *   因此 "commit_ts <= start_ts" 表示"在本事务开始之前已提交"（可见）
  *
  * B3-1：version_store_ / deleted_rids_ / dirty_rids_ 按 (表名, rid.page_no) 64 分片，
  *       消除全局 version_latch_ 竞争。锁序约束 RM.latch_ → version_shard_latch → latch_
@@ -385,8 +385,8 @@ public:
                     ver.deleted_by = INVALID_TXN_ID;
                     // 不 continue，落到下面的正常版本逻辑
                 } else {
-                    // 其他事务已提交删除：检查删除是否在本事务开始之后发生
-                    if (ver.delete_ts >= start_ts) {
+                    // 其他事务已提交删除：检查删除是否在本事务开始之后发生（含边界）
+                    if (ver.delete_ts > start_ts) {
                         return ww_conflict_abort(txn_id);
                     }
                     // 检查该删除事务是否在本事务开始时还活跃（后来提交了）
@@ -412,7 +412,7 @@ public:
             }
 
             // 已提交版本：检查是否在本事务开始之后提交（或同时提交）
-            if (ver.create_ts != INVALID_TS && ver.create_ts != 0 && ver.create_ts >= start_ts) {
+            if (ver.create_ts != INVALID_TS && ver.create_ts != 0 && ver.create_ts > start_ts) {
                 return ww_conflict_abort(txn_id);
             }
 
@@ -1052,7 +1052,7 @@ private:
                 create_visible = (ver.create_ts == 0);
             } else if (ver.create_ts == INVALID_TS) {
                 create_visible = false;
-            } else if (ver.create_ts >= start_ts) {
+            } else if (ver.create_ts > start_ts) {
                 create_visible = false;
             } else if (active_at_begin.count(ver.created_by)) {
                 create_visible = false;
@@ -1074,7 +1074,7 @@ private:
             bool delete_visible = false;
             if (ver.delete_ts == INVALID_TS) {
                 delete_visible = false;
-            } else if (ver.delete_ts >= start_ts) {
+            } else if (ver.delete_ts > start_ts) {
                 delete_visible = false;
             } else if (active_at_begin.count(ver.deleted_by)) {
                 delete_visible = false;
@@ -1121,7 +1121,7 @@ public:
                 bool invisible = false;
                 if (ver.create_ts == INVALID_TS) {
                     invisible = true;
-                } else if (ver.create_ts >= start_ts || active_at_begin.count(ver.created_by)) {
+                } else if (ver.create_ts > start_ts || active_at_begin.count(ver.created_by)) {
                     invisible = true;
                 }
                 if (invisible) writers.insert(ver.created_by);
@@ -1131,7 +1131,7 @@ public:
                 bool invisible = false;
                 if (ver.delete_ts == INVALID_TS) {
                     invisible = true;
-                } else if (ver.delete_ts >= start_ts || active_at_begin.count(ver.deleted_by)) {
+                } else if (ver.delete_ts > start_ts || active_at_begin.count(ver.deleted_by)) {
                     invisible = true;
                 }
                 if (invisible) writers.insert(ver.deleted_by);
@@ -1164,7 +1164,7 @@ public:
                         bool invisible = false;
                         if (ver.create_ts == INVALID_TS) {
                             invisible = true;
-                        } else if (ver.create_ts >= start_ts || active_at_begin.count(ver.created_by)) {
+                        } else if (ver.create_ts > start_ts || active_at_begin.count(ver.created_by)) {
                             invisible = true;
                         }
                         if (invisible) writers.insert(ver.created_by);
@@ -1173,7 +1173,7 @@ public:
                         bool invisible = false;
                         if (ver.delete_ts == INVALID_TS) {
                             invisible = true;
-                        } else if (ver.delete_ts >= start_ts || active_at_begin.count(ver.deleted_by)) {
+                        } else if (ver.delete_ts > start_ts || active_at_begin.count(ver.deleted_by)) {
                             invisible = true;
                         }
                         if (invisible) writers.insert(ver.deleted_by);

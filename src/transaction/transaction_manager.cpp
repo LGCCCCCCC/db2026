@@ -44,7 +44,11 @@ Transaction * TransactionManager::begin(Transaction* txn, LogManager* log_manage
     // 使"取快照"与"提交发布"互斥——读者不可能观察到"已设 create_ts 但仍在活跃集"
     // 的提交中间态（否则会把已提交事务误判为活跃而漏读，见 commit() 的对应说明）。
     std::lock_guard<std::mutex> cc(stmt_cc_latch_);
-    txn->set_start_ts(mvcc_manager_.get_current_ts());
+    // 快照 = 最后已发布提交时间戳（对齐参考实现 read_ts = last_commit_ts）。
+    // 与 commit() 在同一临界区内推进 last_commit_ts，读者永远只看到"提交前缀"；
+    // 可见性为含边界（create_ts <= start_ts 可见），杜绝 start_ts 恰好落在并发
+    // 提交 commit_ts 上导致的边界洞（该版本不可见而其旧版本已被 GC 回收 → 点查 0 行）。
+    txn->set_start_ts(last_commit_ts_.load());
     txn->set_active_at_begin(mvcc_manager_.get_active_txns_snapshot());
     // B3-2：先登记 Watermark（current_reads_），再登记 MvccManager 活跃集合。
     // 顺序保证 current_reads_ 恒为 MvccManager 活跃 start_ts 的超集，
@@ -115,6 +119,10 @@ void TransactionManager::commit(Transaction* txn, LogManager* log_manager) {
         running_txns_.FinishTxn(txn->get_start_ts(), commit_ts);
         // SSI: 标记事务已提交（传入提交时间戳供危险结构检测）
         ssi_manager_.commit_txn(txn->get_transaction_id(), commit_ts);
+        // 对齐参考实现：版本发布完成后推进"最后已发布提交时间戳"。
+        // 必须在 commit_versions（已把 create_ts/delete_ts 落库）之后，
+        // 使任何新 begin 的快照都能看到 <= 该 ts 的全部已提交版本。
+        last_commit_ts_.store(commit_ts, std::memory_order_release);
     }
 
     // MVCC GC（锁外执行，不阻塞并发提交）：退役队列模型（对齐参考实现）——
