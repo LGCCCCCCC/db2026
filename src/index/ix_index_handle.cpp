@@ -307,14 +307,30 @@ IxIndexHandle::IxIndexHandle(DiskManager *disk_manager, BufferPoolManager *buffe
 std::pair<IxNodeHandleGuard, bool> IxIndexHandle::find_leaf_page_guard(page_id_t root_page, const char *key,
                                                                        Operation operation, Transaction *transaction,
                                                                        bool find_first,
-                                                                       std::vector<page_id_t> *ancestors) const {
+                                                                       std::vector<page_id_t> *ancestors,
+                                                                       bool take_tree_lock) const {
     (void)operation;
     (void)transaction;
+    // 对齐参考实现 tree_latch_ 语义：读路径下探全程持树读锁（shared），与写路径
+    // （insert_entry/delete_entry 的 unique_lock）互斥 —— 导航期间树结构不可变，
+    // 杜绝"并发分裂中间态 → key_belongs_here 右链跳转 → 死循环"（云端 Payment
+    // batch 卡死 60,000s 的根因方向）。写路径已持 unique_lock（find_leaf_page_for_write
+    // 传 take_tree_lock=false），std::shared_mutex 不可重入，故按调用方决定。
+    std::shared_lock<std::shared_mutex> tree_lock(root_latch_, std::defer_lock);
+    if (take_tree_lock) {
+        tree_lock.lock();
+    }
     if (root_page == IX_NO_PAGE) {
         return std::make_pair(IxNodeHandleGuard{}, false);
     }
     IxNodeHandleGuard node = fetch_node_guard(root_page, LatchMode::Shared);
+    // 防御：下探步数上限（正常树高 < 32；4096 足够容纳右链跳跃，超限即结构损坏/死循环）
+    const int kMaxDescentSteps = 4096;
+    int descent_steps = 0;
     while (true) {
+        if (++descent_steps > kMaxDescentSteps) {
+            throw InternalError("IxIndexHandle::find_leaf_page_guard: descent exceeded max steps (corrupted tree)");
+        }
         // 跳过墓碑节点（防御：本阶段在线 delete 不产生墓碑，但扫描/恢复路径可能残留）
         while (node->is_tombstone()) {
             page_id_t next_page_no = node->right_link();
@@ -781,7 +797,12 @@ page_id_t IxIndexHandle::safe_next_leaf(const IxNodeHandle &node) const {
  * @brief 从 page_no 开始沿右链跳过墓碑/空叶，返回第一个 live 叶（无则返回空 guard）
  */
 IxNodeHandleGuard IxIndexHandle::fetch_next_live_leaf(page_id_t page_no, LatchMode latch_mode) const {
+    const int kMaxChainSteps = 4096;
+    int chain_steps = 0;
     while (page_no != IX_LEAF_HEADER_PAGE && page_no != IX_NO_PAGE) {
+        if (++chain_steps > kMaxChainSteps) {
+            throw InternalError("IxIndexHandle::fetch_next_live_leaf: leaf chain exceeded max steps (corrupted tree)");
+        }
         IxNodeHandleGuard node = fetch_node_guard(page_no, latch_mode);
         if (!node->is_tombstone() && node->get_size() > 0) {
             return node;
@@ -800,7 +821,13 @@ Iid IxIndexHandle::lower_bound_internal(const char *key) const {
     if (!leaf) {
         return leaf_end_internal();
     }
+    // 防御：叶链推进步数上限（正常跨页有限，超限即右链损坏/死循环）
+    const int kMaxLeafSteps = 4096;
+    int leaf_steps = 0;
     while (true) {
+        if (++leaf_steps > kMaxLeafSteps) {
+            throw InternalError("IxIndexHandle::lower_bound_internal: leaf chain exceeded max steps (corrupted tree)");
+        }
         int pos = leaf->lower_bound(key);
         if (pos < leaf->get_size()) {
             return Iid{leaf->get_page_no(), pos};
@@ -826,7 +853,13 @@ Iid IxIndexHandle::upper_bound_internal(const char *key) const {
     if (!leaf) {
         return leaf_end_internal();
     }
+    // 防御：叶链推进步数上限（正常跨页有限，超限即右链损坏/死循环）
+    const int kMaxLeafSteps = 4096;
+    int leaf_steps = 0;
     while (true) {
+        if (++leaf_steps > kMaxLeafSteps) {
+            throw InternalError("IxIndexHandle::upper_bound_internal: leaf chain exceeded max steps (corrupted tree)");
+        }
         // 叶子节点的 upper_bound：第一个 > key 的位置，从 l=0 开始
         // （不能用 IxNodeHandle::upper_bound，它是为内部节点占位符 key[0] 设计的）
         int l = 0, r = leaf->get_size();
@@ -1102,8 +1135,10 @@ IxNodeHandleGuard IxIndexHandle::find_leaf_page_for_write(const char *key, std::
     if (ancestors != nullptr) {
         ancestors->clear();
     }
-    // 已持树 unique_lock：直接读 file_hdr_->root_page_（不再加锁）
-    auto [candidate, _] = find_leaf_page_guard(file_hdr_->root_page_, key, Operation::FIND, nullptr, false, ancestors);
+    // 已持树 unique_lock：直接读 file_hdr_->root_page_（不再加锁），
+    // 传 take_tree_lock=false 避免 std::shared_mutex 重入
+    auto [candidate, _] = find_leaf_page_guard(file_hdr_->root_page_, key, Operation::FIND, nullptr, false, ancestors,
+                                               false);
     if (!candidate) {
         return IxNodeHandleGuard{};
     }

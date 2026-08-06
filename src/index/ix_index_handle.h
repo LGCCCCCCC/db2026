@@ -403,9 +403,14 @@ class IxIndexHandle {
     // 读/写路径共用：从给定 root 出发，单节点 Shared latch 下行，右链/tombstone 跳转。
     // root_page 由调用方传入：读路径用 root_page_no()（持 shared_lock），
     // 写路径直接传 file_hdr_->root_page_（已持 unique_lock）。
+    // take_tree_lock=true（读路径，默认）：下探全程持树读锁 shared（对齐参考实现
+    // tree_latch_ 语义），与写路径的 unique_lock 互斥，导航期间树结构不可变，杜绝
+    // "并发分裂中间态 → 右链跳转死循环"。写路径（find_leaf_page_for_write）已持
+    // unique_lock，必须传 take_tree_lock=false，否则 std::shared_mutex 重入未定义。
     std::pair<IxNodeHandleGuard, bool> find_leaf_page_guard(page_id_t root_page, const char *key, Operation operation,
                                                             Transaction *transaction, bool find_first = false,
-                                                            std::vector<page_id_t> *ancestors = nullptr) const;
+                                                            std::vector<page_id_t> *ancestors = nullptr,
+                                                            bool take_tree_lock = true) const;
 
     // for split / insert_into_parent（私有，仅写路径调用）
     IxNodeHandleGuard split(IxNodeHandleGuard &node);
