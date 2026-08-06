@@ -56,6 +56,12 @@ public:
     // 又避免无超时 cv_.wait 在 g_execute_mutex 下形成环状死锁。
     bool lock_exclusive_on_record_nowait(Transaction* txn, const Rid& rid, int tab_fd);
 
+    // No-Wait 行排他锁 + 有限退避重试：冲突时短暂 sleep 后重试（上限次数），吸收
+    // 热点行（TPC-C district/stock）的瞬时竞争，避免"冲突即 abort"的重试风暴。
+    // 等待者不持有目标锁 → 无循环等待（保持 No-Wait 防死锁本质）；超时仍失败则
+    // 返回 false，调用方按原语义 abort。参数经 RMDB_LOCK_RETRIES / RMDB_LOCK_RETRY_US 调节。
+    bool lock_exclusive_on_record_nowait_retry(Transaction* txn, const Rid& rid, int tab_fd);
+
     bool lock_shared_on_table(Transaction* txn, int tab_fd);
 
     bool lock_exclusive_on_table(Transaction* txn, int tab_fd);

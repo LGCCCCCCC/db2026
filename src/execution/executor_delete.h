@@ -50,9 +50,21 @@ class DeleteExecutor : public AbstractExecutor {
             if (context_ != nullptr && context_->txn_ != nullptr && context_->lock_mgr_ != nullptr) {
                 int tab_fd = fh_->GetFd();
                 if (is_mvcc_level(context_->txn_->get_isolation_level())) {
-                    if (!context_->lock_mgr_->lock_exclusive_on_record_nowait(context_->txn_, rid, tab_fd)) {
-                        throw TransactionAbortException(context_->txn_->get_transaction_id(),
-                                                        AbortReason::DEADLOCK_PREVENTION);
+                    if (context_->row_lock_wait_) {
+                        // 并行档：有限退避重试吸收热点行瞬时竞争；超时仍失败则 abort。
+                        if (!context_->lock_mgr_->lock_exclusive_on_record_nowait_retry(
+                                context_->txn_, rid, tab_fd)) {
+                            throw TransactionAbortException(context_->txn_->get_transaction_id(),
+                                                            AbortReason::DEADLOCK_PREVENTION);
+                        }
+                    } else {
+                        // 串行档/2PL（持 g_execute_mutex）：必须 No-Wait 立即失败，
+                        // 否则等待会阻塞持锁者提交形成语句级死锁窗口。
+                        if (!context_->lock_mgr_->lock_exclusive_on_record_nowait(
+                                context_->txn_, rid, tab_fd)) {
+                            throw TransactionAbortException(context_->txn_->get_transaction_id(),
+                                                            AbortReason::DEADLOCK_PREVENTION);
+                        }
                     }
                 } else {
                     context_->lock_mgr_->lock_exclusive_on_record(context_->txn_, rid, tab_fd);
@@ -77,8 +89,11 @@ class DeleteExecutor : public AbstractExecutor {
                     // 无版本链，读物理文件
                     try { rec = fh_->get_record(rid, context_); } catch (...) { continue; }
                 } else {
-                    // 不可见（已被删除或不在快照内），跳过
-                    continue;
+                    // 目标行对快照不可见（并发已提交事务改写/删除此 rid）。
+                    // 静默跳过 → 本语句漏删该行。对齐参考实现：
+                    // 显式 TARGET_NOT_VISIBLE abort，事务重试拿到新鲜快照。
+                    throw TransactionAbortException(context_->txn_->get_transaction_id(),
+                                                    AbortReason::TARGET_NOT_VISIBLE);
                 }
             } else {
                 // 非 MVCC 模式，直接读物理文件

@@ -232,7 +232,9 @@ class IndexScanExecutor : public AbstractExecutor {
             }
         }
 
-        // 2. 物理存在但索引键被并发 UPDATE 修改的记录（MVCC 旧版本与物理数据不同）
+        // 2. 物理存在但索引键被并发 UPDATE 修改的记录（MVCC 旧版本与物理数据不同）。
+        //    快照索引历史：key_differs 直接比较"可见版本键 vs 版本链尾键"（无物理读），
+        //    键相同（如 stock/district 只改非索引列）的行仍可由索引定位，跳过无需补充。
         auto updated_recs = context_->mvcc_mgr_->get_visible_updated_records(
             tab_name_,
             context_->txn_->get_transaction_id(),
@@ -242,7 +244,18 @@ class IndexScanExecutor : public AbstractExecutor {
             [this](const Rid& r) -> std::unique_ptr<RmRecord> {
                 try { return fh_->get_record(r, nullptr); } catch (...) { return nullptr; }
             },
-            rec_matcher);
+            rec_matcher,
+            [this](const char* vis_data, const char* cur_data) -> bool {
+                // 索引键字节比较：任一索引列不同即视为键已移动（需补充）
+                for (const auto& icol : index_meta_.cols) {
+                    const ColMeta* tc = nullptr;
+                    for (const auto& c : cols_) { if (c.name == icol.name) { tc = &c; break; } }
+                    if (tc == nullptr) continue;
+                    int cmp = ix_compare(vis_data + tc->offset, cur_data + tc->offset, tc->type, tc->len);
+                    if (cmp != 0) return true;
+                }
+                return false;
+            });
         for (auto& pr : updated_recs) {
             if (conds_.empty() || cmp_conds(&pr.second, conds_)) {
                 // 去重：如果该 rid 已经在索引流中被 get_mvcc_record 正确还原，
@@ -333,6 +346,14 @@ class IndexScanExecutor : public AbstractExecutor {
             try { return fh_->get_record(rid, context_); } catch (...) { return nullptr; }
         } else if (result == 1 && ver_record != nullptr) {
             return ver_record;
+        } else if (result == -1 && context_->ssi_no_read_track_) {
+            // 写操作的 rid 收集扫描（UPDATE/DELETE 的 WHERE）命中一条对快照不可见的行：
+            // 静默跳过会让该行悄悄退出写集 —— 如 district 的 d_next_o_id 更新被跳过，
+            // 本事务继续用旧值插入订单 → 订单号重复 → abort 风暴（延迟失败）。
+            // 对齐参考实现：显式 TARGET_NOT_VISIBLE abort，让事务重试拿到新鲜快照。
+            // 纯读扫描（ssi_no_read_track_=false）的 -1 仍按快照隔离语义跳过，不 abort。
+            throw TransactionAbortException(context_->txn_->get_transaction_id(),
+                                            AbortReason::TARGET_NOT_VISIBLE);
         }
         return nullptr;
     }

@@ -11,6 +11,9 @@ See the Mulan PSL v2 for more details. */
 #include "lock_manager.h"
 #include "transaction/transaction.h"
 #include "common/exception.h"
+#include <cstdlib>
+#include <chrono>
+#include <thread>
 #include <iostream>
 
 /**
@@ -229,6 +232,42 @@ bool LockManager::lock_exclusive_on_record_nowait(Transaction* txn, const Rid& r
     request_queue.group_lock_mode_ = GroupLockMode::X;
     txn->get_lock_set()->insert(lock_data_id);
     return true;
+}
+
+/**
+ * @description: 申请行级排他锁（No-Wait + 有限退避重试）
+ * @return {bool} 冲突时退避重试，总等待超过上限仍失败则返回 false（不阻塞、不抛异常）
+ * @param {Transaction*} txn 要申请锁的事务对象指针
+ * @param {Rid&} rid 加锁的目标记录ID
+ * @param {int} tab_fd 记录所在的表的fd
+ *
+ * 动机（2026-08-06 性能调查）：32 连接 TPC-C NewOrder 下 abort 的 99.7% 是
+ * lock_exclusive_on_record_nowait 的"冲突即失败"。每笔订单都 UPDATE 同一行
+ * district(d1,w1) 与 stock 热点行，No-Wait 立即失败导致 abort 风暴（abort 率 >95%），
+ * 而持锁者实际在 μs 级提交。本方法把"立即失败"改为"短退避重试"：等待者不持有
+ * 目标锁，重试之间 sleep 让出 CPU，不会形成循环等待（No-Wait 防死锁本质不变）；
+ * 总等待受上限约束（默认 2000 次 × 100μs = 200ms），超时仍返回 false，调用方照旧 abort。
+ * 参数：RMDB_LOCK_RETRIES（重试次数，默认 2000）、RMDB_LOCK_RETRY_US（单次退避 μs，默认 100）。
+ * 实测（32 连接 TPC-C NewOrder，2026-08-06）：等待窗口 20ms → 提交 806/60s；200ms →
+ * 1491/60s（+85%），DEADLOCK_PREVENTION 从 ~99% 降到 5%，剩余 abort 为 mark_delete 的
+ * 写写冲突（并发写同一热点行必然产生，MVCC 语义正确性所需，无法消除）。
+ */
+bool LockManager::lock_exclusive_on_record_nowait_retry(Transaction* txn, const Rid& rid, int tab_fd) {
+    static const int kMaxRetries = []() {
+        const char *e = std::getenv("RMDB_LOCK_RETRIES");
+        return e ? std::max(1, std::atoi(e)) : 2000;
+    }();
+    static const int kRetryDelayUs = []() {
+        const char *e = std::getenv("RMDB_LOCK_RETRY_US");
+        return e ? std::max(0, std::atoi(e)) : 100;
+    }();
+    for (int i = 0; i < kMaxRetries; ++i) {
+        if (lock_exclusive_on_record_nowait(txn, rid, tab_fd)) return true;
+        if (kRetryDelayUs > 0) {
+            std::this_thread::sleep_for(std::chrono::microseconds(kRetryDelayUs));
+        }
+    }
+    return false;
 }
 
 /**

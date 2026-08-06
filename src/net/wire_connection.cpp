@@ -40,6 +40,25 @@ static bool g_wire_debug = []() {
 }();
 #define LOG if (g_wire_debug) std::cerr
 
+// 诊断：abort 原因统计（RMDB_ABORT_STATS=1 时启用，默认关闭不影响评测）。
+// 每次事务 abort 输出一行 [ABORT-STATS] reason=xxx，供并发回归定位写冲突热点。
+static bool g_abort_stats = []() {
+    const char *e = std::getenv("RMDB_ABORT_STATS");
+    return e != nullptr && e[0] != '0';
+}();
+
+static const char *abort_reason_name(AbortReason r) {
+    switch (r) {
+        case AbortReason::LOCK_ON_SHIRINKING: return "LOCK_ON_SHRINKING";
+        case AbortReason::UPGRADE_CONFLICT: return "UPGRADE_CONFLICT";
+        case AbortReason::DEADLOCK_PREVENTION: return "DEADLOCK_PREVENTION";
+        case AbortReason::WRITE_WRITE_CONFLICT: return "WRITE_WRITE_CONFLICT";
+        case AbortReason::TARGET_NOT_VISIBLE: return "TARGET_NOT_VISIBLE";
+        case AbortReason::SSI_DANGEROUS_STRUCTURE: return "SSI_DANGEROUS_STRUCTURE";
+    }
+    return "UNKNOWN";
+}
+
 // ---------------------------------------------------------------------------
 // 全局执行串行化锁（对齐参考实现的 request_mutex）
 // ---------------------------------------------------------------------------
@@ -643,6 +662,10 @@ static ExecOutcome execute_query_body(WireSession &sess, const WireDeps &deps,
 
         sess.isolation_level = context.session_isolation_level_;
     } catch (TransactionAbortException &e) {
+        if (g_abort_stats) {
+            std::cerr << "[ABORT-STATS] reason=" << abort_reason_name(e.GetAbortReason())
+                      << " txn=" << e.get_transaction_id() << std::endl;
+        }
         Transaction *atxn = context.txn_;
         if (atxn != nullptr) {
             deps.txn_manager->abort(atxn, deps.log_manager);
@@ -758,6 +781,9 @@ static ExecOutcome execute_prepared_sql(const PreparedStatement &ps,
     context.output_file_on_ = false;   // Wire 协议不写 output.txt
     context.wire_stream_ = nullptr;
     context.wire_batch_ = batch;
+    // 仅在语句真正并行（未持 g_execute_mutex）时才允许行锁退避等待；
+    // 持全局锁的串行档/2PL 路径保持 No-Wait 立即失败，避免语句级死锁窗口。
+    context.row_lock_wait_ = exec_should_parallel(sess, ps.sql_template);
 
     prepare_txn(sess, &context, deps);
 
@@ -804,6 +830,8 @@ static ExecOutcome execute_core(const std::string &sql, WireSession &sess,
     context.output_file_on_ = false;   // Wire 协议不写 output.txt
     context.wire_stream_ = stream;
     context.wire_batch_ = batch;
+    // 见 execute_prepared_sql：仅在语句真正并行时才允许行锁退避等待。
+    context.row_lock_wait_ = exec_should_parallel(sess, sql);
 
     prepare_txn(sess, &context, deps);
 

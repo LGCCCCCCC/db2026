@@ -52,9 +52,22 @@ class UpdateExecutor : public AbstractExecutor {
             if (context_ != nullptr && context_->txn_ != nullptr && context_->lock_mgr_ != nullptr) {
                 int tab_fd = fh_->GetFd();
                 if (is_mvcc_level(context_->txn_->get_isolation_level())) {
-                    if (!context_->lock_mgr_->lock_exclusive_on_record_nowait(context_->txn_, rid, tab_fd)) {
-                        throw TransactionAbortException(context_->txn_->get_transaction_id(),
-                                                        AbortReason::DEADLOCK_PREVENTION);
+                    if (context_->row_lock_wait_) {
+                        // 并行档（未持 g_execute_mutex）：有限退避重试吸收热点行瞬时竞争，
+                        // 大幅降低 abort 风暴；超时仍失败则按 No-Wait 语义 abort。
+                        if (!context_->lock_mgr_->lock_exclusive_on_record_nowait_retry(
+                                context_->txn_, rid, tab_fd)) {
+                            throw TransactionAbortException(context_->txn_->get_transaction_id(),
+                                                            AbortReason::DEADLOCK_PREVENTION);
+                        }
+                    } else {
+                        // 串行档/2PL（持 g_execute_mutex）：必须 No-Wait 立即失败，
+                        // 否则等待会阻塞持锁者提交形成语句级死锁窗口。
+                        if (!context_->lock_mgr_->lock_exclusive_on_record_nowait(
+                                context_->txn_, rid, tab_fd)) {
+                            throw TransactionAbortException(context_->txn_->get_transaction_id(),
+                                                            AbortReason::DEADLOCK_PREVENTION);
+                        }
                     }
                 } else {
                     context_->lock_mgr_->lock_exclusive_on_record(context_->txn_, rid, tab_fd);
@@ -79,8 +92,11 @@ class UpdateExecutor : public AbstractExecutor {
                     // 无版本链，读物理文件
                     try { rec = fh_->get_record(rid, context_); } catch (...) { continue; }
                 } else {
-                    // 不可见，跳过
-                    continue;
+                    // 目标行对快照不可见（并发已提交事务改写/删除此 rid）。
+                    // 静默跳过 → 本语句漏更该行，下游依赖旧值引发订单号重复/停滞。
+                    // 对齐参考实现：显式 TARGET_NOT_VISIBLE abort，事务重试拿到新鲜快照。
+                    throw TransactionAbortException(context_->txn_->get_transaction_id(),
+                                                    AbortReason::TARGET_NOT_VISIBLE);
                 }
             } else {
                 // 非 MVCC 模式，直接读物理文件
@@ -212,6 +228,17 @@ class UpdateExecutor : public AbstractExecutor {
                 }
             }
             
+            // MVCC: 先创建新版本（在物理更新与索引维护之前，避免并发读到脏数据）。
+            // 顺序约束：create_version 必须先于 delete_entry —— 保证版本链尾键恒等于
+            // 索引中该 rid 的当前键（"链尾键比较 = 快照索引历史"的前提），闭合
+            // "旧索引条目已删、链上尚无新版本"的窗口；该窗口下补充扫描按可见键
+            // 无法定位行，旧 memcmp 路径同样覆盖不到。
+            if (context_ != nullptr && context_->mvcc_mgr_ != nullptr && context_->txn_ != nullptr &&
+                is_mvcc_level(context_->txn_->get_isolation_level())) {
+                context_->mvcc_mgr_->create_version(tab_name_, rid, new_rec,
+                                                     context_->txn_->get_transaction_id());
+            }
+
             // 更新索引：仅当索引键发生变化时才删除旧键。
             // 键未变的索引（TPC-C 的 district/stock 更新只改非索引列）跳过删除+重插，
             // 否则“删除→插入”之间索引条目短暂消失，并发索引点查 / UPDATE rid 收集扫描
@@ -241,14 +268,7 @@ class UpdateExecutor : public AbstractExecutor {
                 context_->txn_->append_write_record(wr);
             }
 
-            // Update record
-            // MVCC: 先创建新版本（在物理更新之前，避免并发读到脏数据），
-            //       然后再物理更新，保证版本链已存在时读到的是版本链数据
-            if (context_ != nullptr && context_->mvcc_mgr_ != nullptr && context_->txn_ != nullptr &&
-                is_mvcc_level(context_->txn_->get_isolation_level())) {
-                context_->mvcc_mgr_->create_version(tab_name_, rid, new_rec,
-                                                     context_->txn_->get_transaction_id());
-            }
+            // Update record（物理写；版本链已存在，并发读走版本链）
             fh_->update_record(rid, new_rec.data, context_);
 
             // ---- 调试日志：district 物理写前后 d_next_o_id（RMDB_MVCC_DEBUG=1 启用）----

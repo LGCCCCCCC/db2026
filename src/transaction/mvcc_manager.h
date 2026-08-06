@@ -947,15 +947,31 @@ public:
      * 旧索引条目已被移除（新索引条目已插入），索引扫描无法通过旧键定位到该记录。
      * 此函数返回的是 MVCC 可见的旧版本数据，调用方需过滤谓词并归并到结果集中。
      *
+     * 【快照索引历史（评估结论）】无需独立的 SnapshotIndexHistoryStore：版本链本身已保存
+     * 每行的全量版本记录（含每次键值），链尾版本（提交或未提交）的键恒等于索引中该 rid
+     * 的当前键（UpdateExecutor 保证 create_version 先于 delete_entry 的维护顺序）。
+     * 因此调用方传入 key_differs 后，可在持分片锁时直接比较"可见版本键 vs 链尾版本键"：
+     *   键相同 → 该行仍可经索引按可见键定位，索引流会覆盖它 → 无需补充（跳过）；
+     *   键不同 → 行已从索引的可见键位置消失 → 必须补充（且无需再读物理记录做 memcmp）。
+     * 这把补充扫描从 O(近期更新行 × 物理读) 降到 O(键真正移动的行)（TPC-C 下 district/stock
+     * 更新不改键 → 补充集 ≈ 空），同时消除 phase-2 的逐行 get_physical I/O。
+     * 链尾为删除标记时不做键比较（删除窗口内行可能已从索引摘除但物理未删，由 absent 路径
+     * 与 is_present 配合判定），避免引入 memcmp 也覆盖不到的漏读窗口。
+     *
      * @param is_present 回调：判断某 rid 是否物理存在
-     * @param get_physical 回调：获取某 rid 的物理记录数据（用于比较是否与 MVCC 版本不同）
+     * @param get_physical 回调：获取某 rid 的物理记录数据（key_differs 为空时的兼容回退，
+     *                     用于比较是否与 MVCC 版本不同）
+     * @param rec_matcher 谓词匹配器：仅让命中本次扫描谓词的 MVCC 可见版本进入候选
+     * @param key_differs 键比较器：比较"可见版本记录"与"链尾版本记录"的索引键字节，
+     *                    返回 true = 键不同（需补充）。为空时走旧的物理读 + memcmp 路径。
      */
     std::vector<std::pair<Rid, RmRecord>> get_visible_updated_records(
             const std::string& tab_name, txn_id_t txn_id,
             timestamp_t start_ts, const std::set<txn_id_t>& active_at_begin,
             const std::function<bool(const Rid&)>& is_present,
             const std::function<std::unique_ptr<RmRecord>(const Rid&)>& get_physical,
-            const std::function<bool(const char*)>& rec_matcher = {}) {
+            const std::function<bool(const char*)>& rec_matcher = {},
+            const std::function<bool(const char*, const char*)>& key_differs = {}) {
         // 水位：所有活跃事务中最小的 start_ts。版本链完全稳定在水位之前的行，
         // 对所有活跃事务的可见结果都等于物理最新数据，无需补充扫描。
         timestamp_t watermark = get_min_active_start_ts();
@@ -998,20 +1014,37 @@ public:
                 // 这把补充扫描代价从 O(全表 dirty 行) 降到 O(匹配谓词的行)≈O(1)，
                 // 消除"每次点查都对全部近期更新行做 get_physical I/O"的规模化瓶颈。
                 if (rec_matcher && !rec_matcher(mvcc_rec->data)) continue;
+                // 快照索引历史：比较可见版本键 vs 链尾版本键（持分片锁、无 I/O）。
+                // 键相同 → 该 rid 仍可经索引按可见键定位，索引流会覆盖它，无需补充。
+                // 链尾为删除标记时跳过此优化（该行可能已被从索引摘除但物理未删，
+                // 交给 absent 路径与 phase-2 的 is_present 判定），避免漏读窗口。
+                if (key_differs && !versions.empty()) {
+                    const auto& latest = versions.back();
+                    if (latest.deleted_by == INVALID_TXN_ID &&
+                        !key_differs(mvcc_rec->data, latest.data.data)) {
+                        continue;
+                    }
+                }
                 candidates.emplace_back(rid, *mvcc_rec);
             }
             if (dirty_set.empty()) shard.dirty_rids.erase(dit);
         }
 
-        // 第二阶段：在释放分片锁后，比较物理数据（可能涉及 I/O）
+        // 第二阶段：在释放分片锁后，过滤物理已删除的 rid（由 absent 路径负责）。
+        // key_differs 提供时键比较已在 phase-1 完成，无需再读物理记录做 memcmp。
         std::vector<std::pair<Rid, RmRecord>> result;
         for (auto& [rid, mvcc_rec] : candidates) {
             if (!is_present(rid)) continue;  // 物理缺失（被删）由 absent 路径负责
-            auto phys_rec = get_physical(rid);
-            if (phys_rec == nullptr) continue;
-            if (mvcc_rec.size != phys_rec->size ||
-                memcmp(mvcc_rec.data, phys_rec->data, mvcc_rec.size) != 0) {
+            if (key_differs) {
                 result.emplace_back(rid, std::move(mvcc_rec));
+            } else {
+                // 兼容回退：物理读 + 全记录 memcmp（与历史版本行为一致）
+                auto phys_rec = get_physical(rid);
+                if (phys_rec == nullptr) continue;
+                if (mvcc_rec.size != phys_rec->size ||
+                    memcmp(mvcc_rec.data, phys_rec->data, mvcc_rec.size) != 0) {
+                    result.emplace_back(rid, std::move(mvcc_rec));
+                }
             }
         }
         return result;

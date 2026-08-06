@@ -44,6 +44,11 @@ public:
     MvccManager *mvcc_mgr_;                  // MVCC 版本管理器指针
     SsiManager *ssi_mgr_;                    // SSI 依赖管理器指针
     bool ssi_no_read_track_ = false;         // 为 true 时扫描不记录 SSI 读集合（用于 UPDATE/DELETE 的 rid 收集扫描）
+    // 本语句是否在"无全局执行锁"下并行执行（= wire 层 exec_should_parallel 的结果）。
+    // 为 true 时写路径行锁可用有限退避重试（吸收热点行竞争）；为 false（档位 0/1 或
+    // 2PL 语句持 g_execute_mutex）时退避等待会阻塞持锁者提交形成语句级死锁窗口，
+    // 必须保持 No-Wait 立即失败。默认 false = 保守。
+    bool row_lock_wait_ = false;
     bool output_file_on_ = true;             // 是否向 output.txt 写入结果（受 "set output_file off" 控制）
 
     // ===== Wire Protocol (决赛) 输出通道 =====

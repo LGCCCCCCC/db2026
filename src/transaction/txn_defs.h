@@ -147,6 +147,7 @@ enum class AbortReason {
     UPGRADE_CONFLICT,
     DEADLOCK_PREVENTION,
     WRITE_WRITE_CONFLICT,      // MVCC 同一记录上的写写冲突（SI/SER 通用）
+    TARGET_NOT_VISIBLE,        // 写操作目标行对事务快照不可见（对齐参考实现：不静默跳过）
     SSI_DANGEROUS_STRUCTURE    // SER 下新增 rw 反依赖形成 SSI 危险结构
 };
 
@@ -180,6 +181,11 @@ class TransactionAbortException : public std::exception {
             case AbortReason::WRITE_WRITE_CONFLICT: {
                 return "Transaction " + std::to_string(txn_id_) +
                        " aborted due to write-write conflict\n";
+            } break;
+
+            case AbortReason::TARGET_NOT_VISIBLE: {
+                return "Transaction " + std::to_string(txn_id_) +
+                       " aborted because the target record is not visible to its snapshot\n";
             } break;
 
             case AbortReason::SSI_DANGEROUS_STRUCTURE: {

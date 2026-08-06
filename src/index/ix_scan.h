@@ -19,6 +19,22 @@ See the Mulan PSL v2 for more details. */
 // 用于直接遍历叶子结点，而不用findleafpage来得到叶子结点
 // B1b：扫描全程持目标叶的页级 Shared latch（current_guard_），跨 next() 保持；
 // 沿右链推进时逐叶解锁+unpin，不再持有整树共享锁。
+//
+// 【跨叶页 pin/latch 时序（审计结论 2026-08-06，无需改动）】
+//   1. 任一时刻至多持一个叶的 Shared latch：跨叶先 current_guard_.reset()（解锁+unpin）
+//      再 fetch 下一叶，不存在两个叶锁叠放 → 扫描间/扫描与写者间无死锁。
+//   2. next_leaf 指针均在持当前叶锁时经 safe_next_leaf 读取；叶链的任何修改（分裂时
+//      set_next_leaf/set_prev_leaf）都需对被改叶取 Exclusive latch，与扫描的 Shared
+//      互斥 → 读到的 next 指针在解锁前恒稳定，扫描不会跳叶或循环。
+//   3. 分裂只把当前叶右半移到新页（新页插在右邻之前），扫描在持锁下已消费当前叶全部
+//      slot；若分裂发生在释放锁后，被移到新页的键此前已被本扫描读取，随后经 next 链
+//      继续覆盖新叶 → 无丢键。上界（end_）叶分裂后扫描继续沿链推进，仅多扫若干越界键
+//      （由 executor 谓词过滤），不漏数据。
+//   4. delete_entry 不合并、不产生墓碑、不回收页（mark_free_page 无调用点）：空叶/墓碑
+//      跳过循环（next() 与 fetch_next_live_leaf）只做防御，页号永不被回收复用 → 扫描
+//      跨越期间不存在"读到被复用页"的悬空指针风险。
+//   5. 不持整树共享锁 → 长扫描不阻塞写者（insert/delete 的 unique_lock），利于并行性能；
+//      树结构导航期间（find_leaf_page_guard 下探）仍短暂持整树读锁，保证下行安全。
 class IxScan : public RecScan {
     const IxIndexHandle *ih_;
     Iid iid_;  // 初始为lower（用于遍历的指针）
