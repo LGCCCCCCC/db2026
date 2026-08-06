@@ -297,6 +297,7 @@ void *client_handler(void *sock_fd) {
                     txn_id = INVALID_TXN_ID;
                     // 同步更新会话隔离级别（确保 SET TRANSACTION ISOLATION LEVEL 的效果不因 abort 而丢失）
                     session_isolation_level = context->session_isolation_level_;
+                    std::cout << e.GetInfo() << std::endl;
 
                     if (context->output_file_on_) {
                         std::fstream outfile;
@@ -306,6 +307,8 @@ void *client_handler(void *sock_fd) {
                     }
                 } catch (RMDBError &e) {
                     // 遇到异常，需要打印failure到output.txt文件中，并发异常信息返回给客户端
+                    std::cerr << e.what() << std::endl;
+
                     memcpy(data_send, e.what(), e.get_msg_len());
                     data_send[e.get_msg_len()] = '\n';
                     data_send[e.get_msg_len() + 1] = '\0';

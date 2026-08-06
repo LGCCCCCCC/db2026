@@ -16,7 +16,6 @@ See the Mulan PSL v2 for more details. */
 #include "system/sm.h"
 #include "transaction/mvcc_manager.h"
 #include "transaction/txn_defs.h"
-#include <cstdio>
 
 class InsertExecutor : public AbstractExecutor {
    private:
@@ -157,6 +156,7 @@ class InsertExecutor : public AbstractExecutor {
             context_->mvcc_mgr_->create_version(tab_name_, rid_, rec,
                                                  context_->txn_->get_transaction_id());
         }
+        
         // 记录写操作到事务（用于回滚）— 必须在 SSI 检测之前，确保 abort 时能回滚物理插入
         if (context_->txn_ != nullptr) {
             WriteRecord *wr = new WriteRecord(WType::INSERT_TUPLE, tab_name_, rid_);
@@ -188,6 +188,8 @@ class InsertExecutor : public AbstractExecutor {
             log_rec.prev_lsn_ = context_->txn_->get_prev_lsn();
             lsn_t lsn = context_->log_mgr_->add_log_to_buffer(&log_rec);
             context_->txn_->set_prev_lsn(lsn);
+            // B2-2：记录页最近修改的 WAL LSN，驱逐该脏页时按页精确刷日志段
+            sm_manager_->get_bpm()->set_page_lsn(PageId{fh_->GetFd(), rid_.page_no}, lsn);
         }
         
         return nullptr;

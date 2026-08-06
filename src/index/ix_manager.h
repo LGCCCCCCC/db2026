@@ -162,9 +162,6 @@ class IxManager {
         disk_manager_->write_page(ih->fd_, IX_FILE_HDR_PAGE, data, ih->file_hdr_->tot_len_);
         // 缓冲区的所有页刷到磁盘，注意这句话必须写在close_file前面
         buffer_pool_manager_->flush_all_pages(ih->fd_);
-        // 关键：关闭索引文件后 fd 可能被 OS 复用于新文件，必须把该 fd 的缓存页全部驱逐，
-        // 否则 drop 后重建同名索引时按 {fd,page_no} 命中旧 B+ 树页（插入报 Duplicate key）。
-        buffer_pool_manager_->delete_all_pages(ih->fd_);
         disk_manager_->close_file(ih->fd_);
     }
 };

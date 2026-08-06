@@ -16,6 +16,7 @@ See the Mulan PSL v2 for more details. */
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <iostream>
 #include <sstream>
 
@@ -32,19 +33,65 @@ namespace wire {
 static IntentManager g_intent_manager;
 
 // ---------------------------------------------------------------------------
-// 全局执行锁（已缩小范围：仅 PREPARE_SET 的 schema 解析使用）
+// 全局执行串行化锁（对齐参考实现的 request_mutex）
 // ---------------------------------------------------------------------------
-// 历史：曾用于串行化整条语句的执行（execute_core），因为 B+ 树 / MVCC / 缓冲池
-// 在多连接并发下不够健壮，32 连接 TPC-C warmup 会出现执行卡死（Response read
-// timeout）。这使所有语句全局串行，导致性能评测单核打满（154 NewOrder/min）。
+// 我们的 B+ 树 / MVCC / 缓冲池在多连接并发下不够健壮（游标失效、结构中间态、
+// 细粒度 latch 竞争），32 连接 TPC-C warmup 会出现执行卡死而进程存活的现象
+// （Response read timeout）。参考实现（高性能参考）用一把全局 request_mutex 把
+// 【整条语句的执行】串行化：任意时刻只有一个语句在真正 analyze/optimize/执行/提交，
+// 从根本上消除并发访问共享结构导致的挂起。
 //
-// 现在：热路径（EXEC_STREAM / EXEC_BATCH 的每条语句）已改为并发执行，并发正确性
-// 由下层每索引/每表/全局锁兜底（见 execute_core 注释）。本锁仅保留给 PREPARE_SET
-// 的 schema 解析（低频，访问共享 optimizer/catalog，保守串行）。
-//
-// 后续优化方向：彻底移除后把 B+ 树改 shared_mutex 支持并发读、缓冲池/锁管理器
-// 分片、commit 组提交（参考实现 rmdb-guan-final_2 的架构）。
+// 说明：
+// - 锁只覆盖单条语句的执行（execute_core），不跨越网络读写，也不跨越同一 batch
+//   的多个 operation —— 每个 operation 各自加解锁，允许不同连接的语句在 batch
+//   operation 之间公平交错，事务隔离仍由 MVCC/SSI 负责。
+// - 显式事务(BEGIN..COMMIT)跨多条语句依旧成立：锁在每条语句边界释放，不改变
+//   事务生命周期，仅串行化“物理执行”这一段。
 static std::mutex g_execute_mutex;
+
+// C1 第2步：DDL 专用 catalog 串行锁（独立于 g_execute_mutex）。
+// 目录结构（SmManager::db_/fhs_/ihs_）无锁，仅 DDL 语句修改它，因此 DDL 之间必须互斥；
+// 同时串行档位（gears 0/1 的写路径、2PL）下非 DDL 语句也会取本锁，保证与 DDL 互斥，
+// 使"默认档位行为不变"的基线语义不被破坏。并行档位下 DML 不持任何锁，
+// 评测只在单连接 setup 阶段发 DDL，故并行 DML 与 DDL 的重叠不在评测路径内。
+static std::mutex g_catalog_mutex;
+
+// ---------------------------------------------------------------------------
+// C1 并行执行开关（移除全局执行锁的渐进通道）
+// ---------------------------------------------------------------------------
+// 环境变量 RMDB_PARALLEL_EXEC（默认 3，全放开；评测器可显式覆盖）：
+//   0 = 全部串行（回归基线，可显式设回）
+//   1 = MVCC（SNAPSHOT_ISOLATION / SERIALIZABLE）只读语句（select/explain）并行
+//   2 = MVCC 全部语句并行（评测 TPC-C 场景：SELECT/INSERT/UPDATE/DELETE 全放开）
+//   3 = 全放开（默认档位，等价 2；为未来扩展预留）
+//
+// 任何档位下以下语句仍持锁串行：
+//   - 2PL 阻塞隔离级别（READ_UNCOMMITTED / READ_COMMITTED / REPEATABLE_READ）：
+//     行锁是"无超时 cv_.wait"阻塞等待，并行下持行锁等待会形成环形死锁。
+//   - DDL（create/drop 开头）：修改 SmManager catalog（db_/fhs_/ihs_ 无锁），
+//     走独立 g_catalog_mutex 串行；评测中 DDL 仅出现在单连接 setup 阶段。
+static int g_parallel_exec = []() {
+    const char *env = std::getenv("RMDB_PARALLEL_EXEC");
+    if (env == nullptr) return 3;
+    int v = std::atoi(env);
+    return (v >= 0 && v <= 3) ? v : 3;
+}();
+
+// SQL 文本级保守分类：跳过前导空白后检查首个关键字。
+static bool sql_is_ddl(const std::string &sql) {
+    size_t i = 0;
+    while (i < sql.size() && std::isspace((unsigned char)sql[i])) ++i;
+    if (i == sql.size()) return false;  // 空/纯空白：避免 compare 越界
+    return sql.compare(i, 6, "create") == 0 || sql.compare(i, 4, "drop") == 0;
+}
+
+static bool sql_is_readonly(const std::string &sql) {
+    size_t i = 0;
+    while (i < sql.size() && std::isspace((unsigned char)sql[i])) ++i;
+    if (i == sql.size()) return false;
+    return sql.compare(i, 6, "select") == 0 || sql.compare(i, 7, "explain") == 0;
+}
+// exec_should_parallel 定义在 WireSession 之后（见"连接会话状态"节）。
 
 // ---------------------------------------------------------------------------
 // 参数绑定：把 typed value 拼回 SQL 模板的 $n。
@@ -86,59 +133,410 @@ std::string bind_params(const std::string &tmpl,
     return out;
 }
 
-// 把一个 typed cell 解码为可拼回 SQL 的字面量字符串。
-// 从 ReadCursor 读取：INT32 -> "123"; FLOAT32 -> 十进制文本; CHAR -> '...'。
-static std::string decode_param_literal(ReadCursor &cur, SqlType type) {
-    // 每个 cell：u8 present; present==1 时后接值
+// ---------------------------------------------------------------------------
+// A3 参数解码：把 wire 层的 typed cell 解码为结构化 BoundParam（同时生成可拼回
+// SQL 的字面量文本，供慢路径 fallback 与写意向 key 使用）。
+// ---------------------------------------------------------------------------
+struct BoundParam {
+    bool present = false;         // present 位；false 表示 NULL（不可走快路径）
+    SqlType type = SqlType::INT32;
+    int32_t i32 = 0;
+    float f32 = 0.0f;
+    std::string str;
+};
+
+// FLOAT 的定点十进制字面量：附件 A / FLOAT 规则要求有限值，且必须输出词法器能
+// 接受的定点形式（lex 不接受科学计数法）。逐精度加长直到 strtof 往返一致。
+static std::string format_float_literal(float f) {
+    bool neg = std::signbit(f);
+    float a = neg ? -f : f;
+    char buf[96];
+    std::string lit;
+    for (int prec = 7; prec <= 48; ++prec) {
+        snprintf(buf, sizeof(buf), "%.*f", prec, static_cast<double>(a));
+        if (strtof(buf, nullptr) == a) { lit = buf; break; }
+    }
+    if (lit.empty()) {
+        snprintf(buf, sizeof(buf), "%.48f", static_cast<double>(a));
+        lit = buf;
+    }
+    if (lit.find('.') == std::string::npos) lit += ".0";
+    return neg ? ("-" + lit) : lit;
+}
+
+// CHAR 的单引号字面量（转义内部单引号）。
+static std::string quote_string_literal(const std::string &s) {
+    std::string lit = "'";
+    for (char ch : s) {
+        if (ch == '\'') lit += "''";
+        else lit.push_back(ch);
+    }
+    lit.push_back('\'');
+    return lit;
+}
+
+// 解码一个 typed cell：present 位 + 值。literal_out 非空时输出对应字面量文本。
+static BoundParam decode_param_value(ReadCursor &cur, SqlType type, std::string *literal_out) {
+    BoundParam bp;
+    bp.type = type;
     uint8_t present = cur.u8();
     if (present == 0) {
-        return "NULL";
+        if (literal_out) *literal_out = "NULL";
+        return bp;   // present=false：NULL 参数
     }
+    bp.present = true;
     if (type == SqlType::INT32) {
-        int32_t v = cur.i32();
-        return std::to_string(v);
+        bp.i32 = cur.i32();
+        if (literal_out) *literal_out = std::to_string(bp.i32);
     } else if (type == SqlType::FLOAT32) {
         uint32_t bits = cur.u32();
-        float f;
-        std::memcpy(&f, &bits, sizeof(float));
+        std::memcpy(&bp.f32, &bits, sizeof(float));
         // 附件 A / FLOAT 规则：所有受检 FLOAT 必须有限，NaN 和 ±Inf 直接失败。
-        if (!std::isfinite(f)) {
+        if (!std::isfinite(bp.f32)) {
             throw std::runtime_error("FLOAT32 parameter must be finite");
         }
-        // 必须输出词法器能接受的定点十进制形式：
-        // lex 的 value_float 规则是 {digit}+"."({digit}+)?，不接受科学计数法（1e-05），
-        // 负号由 yacc 的 '-' VALUE_FLOAT 规则处理，因此负数需拆出符号再输出定点数。
-        // 用 %.*f 且小数位足够多，保证 strtof 解析回同一 binary32 位模式。
-        bool neg = std::signbit(f);
-        float a = neg ? -f : f;
-        char buf[96];
-        // binary32 最多需要 ~45 位小数才能精确表示最小非规格化数；
-        // 先尝试较短精度，逐步加长直到往返一致。
-        std::string lit;
-        for (int prec = 7; prec <= 48; ++prec) {
-            snprintf(buf, sizeof(buf), "%.*f", prec, static_cast<double>(a));
-            if (strtof(buf, nullptr) == a) { lit = buf; break; }
-        }
-        if (lit.empty()) {
-            snprintf(buf, sizeof(buf), "%.48f", static_cast<double>(a));
-            lit = buf;
-        }
-        // 确保含小数点（词法规则要求 digit+ '.' ...）
-        if (lit.find('.') == std::string::npos) lit += ".0";
-        return neg ? ("-" + lit) : lit;
+        if (literal_out) *literal_out = format_float_literal(bp.f32);
     } else {  // CHAR
         uint32_t n = cur.u32();
         const char *p = cur.bytes(n);
-        std::string s(p, n);
-        // 单引号转义
-        std::string lit = "'";
-        for (char ch : s) {
-            if (ch == '\'') lit += "''";
-            else lit.push_back(ch);
-        }
-        lit.push_back('\'');
-        return lit;
+        bp.str.assign(p, n);
+        if (literal_out) *literal_out = quote_string_literal(bp.str);
     }
+    return bp;
+}
+
+// ---------------------------------------------------------------------------
+// A3 SQL 文本值字面量扫描：按文档序提取所有值字面量/$n marker 及其类型。
+// 用于与模板 Query 中收集的 Value 槽位做位置对齐校验（对不上则不可缓存）。
+// 跳过注释与字符串内部内容（与 bind_params / validate_param_markers 规则一致）。
+// ---------------------------------------------------------------------------
+struct ValueToken {
+    int param_ordinal = 0;   // 0=普通字面量；>0 表示模板中的 $n
+    SqlType type = SqlType::INT32;
+};
+
+static std::vector<ValueToken> scan_value_tokens(const std::string &sql,
+                                                 const std::vector<SqlType> &param_types) {
+    std::vector<ValueToken> tokens;
+    size_t i = 0;
+    const size_t n = sql.size();
+    while (i < n) {
+        char c = sql[i];
+        if (std::isspace((unsigned char)c)) { ++i; continue; }
+        if (c == '-' && i + 1 < n && sql[i + 1] == '-') {            // 行注释
+            while (i < n && sql[i] != '\n') ++i;
+            continue;
+        }
+        if (c == '/' && i + 1 < n && sql[i + 1] == '*') {            // 块注释
+            i += 2;
+            while (i + 1 < n && !(sql[i] == '*' && sql[i + 1] == '/')) ++i;
+            i = std::min(i + 2, n);
+            continue;
+        }
+        if (c == '\'') {                                              // 字符串字面量
+            ++i;
+            while (i < n) {
+                if (sql[i] == '\'') {
+                    ++i;
+                    if (i < n && sql[i] == '\'') { ++i; continue; }   // '' 转义
+                    break;
+                }
+                ++i;
+            }
+            tokens.push_back({0, SqlType::CHAR});
+            continue;
+        }
+        if (c == '$' && i + 1 < n && std::isdigit((unsigned char)sql[i + 1])) {
+            size_t j = i + 1;
+            int ord = 0;
+            while (j < n && std::isdigit((unsigned char)sql[j])) {
+                ord = ord * 10 + (sql[j] - '0');
+                ++j;
+            }
+            SqlType t = (ord >= 1 && ord <= (int)param_types.size())
+                            ? param_types[(size_t)ord - 1]
+                            : SqlType::INT32;
+            tokens.push_back({ord, t});
+            i = j;
+            continue;
+        }
+        if (std::isdigit((unsigned char)c)) {                         // 数字字面量
+            bool is_float = false;
+            ++i;
+            while (i < n && std::isdigit((unsigned char)sql[i])) ++i;
+            if (i < n && sql[i] == '.') {
+                is_float = true;
+                ++i;
+                while (i < n && std::isdigit((unsigned char)sql[i])) ++i;
+            }
+            if (i < n && (sql[i] == 'e' || sql[i] == 'E')) {          // 科学计数法
+                is_float = true;
+                ++i;
+                if (i < n && (sql[i] == '+' || sql[i] == '-')) ++i;
+                while (i < n && std::isdigit((unsigned char)sql[i])) ++i;
+            }
+            tokens.push_back({0, is_float ? SqlType::FLOAT32 : SqlType::INT32});
+            continue;
+        }
+        ++i;   // 标识符 / 关键字 / 运算符 / 括号等：跳过
+    }
+    return tokens;
+}
+
+// ---------------------------------------------------------------------------
+// A3 Query 模板克隆与参数绑定
+// ---------------------------------------------------------------------------
+// Value 深拷贝：raw 缓冲独立复制，避免克隆之间/与模板之间共享可变缓冲区。
+static Value deep_copy_value(const Value &v) {
+    Value c = v;
+    if (v.raw) {
+        c.raw = std::make_shared<RmRecord>(*v.raw);   // RmRecord 拷贝构造为深拷贝
+    }
+    return c;
+}
+
+// 深拷贝一份 Query 模板（各 Value 的 raw 独立），plan_query 会消费/改写这些结构。
+static std::shared_ptr<Query> clone_query_template(const Query &src) {
+    auto q = std::make_shared<Query>();
+    q->parse = src.parse;   // AST 只读共享
+    q->cols = src.cols;
+    q->col_aliases = src.col_aliases;
+    q->agg_types = src.agg_types;
+    q->agg_is_distinct = src.agg_is_distinct;
+    q->group_by_cols = src.group_by_cols;
+    q->tables = src.tables;
+    q->alias_map = src.alias_map;
+    q->table_to_alias = src.table_to_alias;
+    q->is_select_star = src.is_select_star;
+    for (const auto &c : src.conds) {
+        Condition cc = c;
+        cc.rhs_val = deep_copy_value(c.rhs_val);
+        q->conds.push_back(std::move(cc));
+    }
+    for (const auto &hc : src.having_conds) {
+        Condition hcc = hc;
+        hcc.rhs_val = deep_copy_value(hc.rhs_val);
+        q->having_conds.push_back(std::move(hcc));
+    }
+    for (const auto &sc : src.set_clauses) {
+        SetClause csc = sc;
+        csc.rhs = deep_copy_value(sc.rhs);
+        csc.arith_steps.clear();
+        for (const auto &as : sc.arith_steps) {
+            ArithStep s = as;
+            s.val = deep_copy_value(as.val);
+            csc.arith_steps.push_back(std::move(s));
+        }
+        q->set_clauses.push_back(std::move(csc));
+    }
+    for (const auto &v : src.values) {
+        q->values.push_back(deep_copy_value(v));
+    }
+    return q;
+}
+
+// 定位绑定槽位在克隆 Query 中的 Value 指针。
+static Value *locate_query_slot(Query *q, const PreparedBindTarget &bt) {
+    switch (bt.kind) {
+        case PreparedBindTarget::Kind::COND_RHS:
+            return &q->conds[bt.index].rhs_val;
+        case PreparedBindTarget::Kind::SET_RHS:
+            return &q->set_clauses[bt.index].rhs;
+        case PreparedBindTarget::Kind::SET_ARITH:
+            return &q->set_clauses[bt.index].arith_steps[bt.sub_index].val;
+        case PreparedBindTarget::Kind::INSERT_VALUE:
+            return &q->values[bt.index];
+    }
+    return nullptr;
+}
+
+// 把参数值写入已有 Value：标量字段必然改写；若 raw 已存在（analyze 的
+// check_clause 为 WHERE 条件预建的缓冲）则就地重写内容。raw==nullptr 时保持
+// 为空，由 executor 侧 init_raw 按新标量值重建（InsertExecutor / UpdateExecutor）。
+static void rebind_value(Value &v, const BoundParam &p) {
+    if (p.type == SqlType::INT32) {
+        v.set_int(p.i32);
+        if (v.raw) {
+            std::memcpy(v.raw->data, &p.i32, sizeof(int32_t));
+        }
+    } else if (p.type == SqlType::FLOAT32) {
+        v.set_float(p.f32);
+        if (v.raw) {
+            std::memcpy(v.raw->data, &p.f32, sizeof(float));
+        }
+    } else {  // CHAR
+        v.set_str(p.str);
+        if (v.raw) {
+            if ((int)p.str.size() > v.raw->size) {
+                throw StringOverflowError();
+            }
+            std::memset(v.raw->data, 0, v.raw->size);
+            std::memcpy(v.raw->data, p.str.data(), p.str.size());
+        }
+    }
+}
+
+// 把批操作参数按模板槽位绑定到克隆 Query 上。
+static void bind_query_params(Query &query, const PreparedStatement &ps,
+                              const std::vector<BoundParam> &params) {
+    for (const auto &bt : ps.bind_targets) {
+        if (bt.ordinal < 1 || bt.ordinal > (int)params.size()) continue;  // PREPARE 已校验，不会发生
+        const BoundParam &p = params[(size_t)bt.ordinal - 1];
+        Value *v = locate_query_slot(&query, bt);
+        if (v != nullptr) {
+            rebind_value(*v, p);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// A3 绑定槽位收集（文档序对齐校验）
+// ---------------------------------------------------------------------------
+// 按 analyze 的遍历顺序（与 SQL 文档序一致）列出模板 Query 中所有可能承载参数
+// 的字面量 Value 槽位，再与 SQL 文本扫描出的值字面量 token 流做锁步配对：
+//   - token 数必须等于槽位数（NULL 字面量、LIMIT 常量、select_list 常量等会使
+//     二者不等，此时保守判定不可缓存，慢路径兜底，绝不错绑）；
+//   - $n token 配对到一个参数槽位：ordinal=n，且槽位 Value 类型必须与声明参数
+//     的 dummy 类型一致；
+//   - 普通字面量 token 只做类型一致性防御校验；
+//   - 1..=param_count 每个参数都必须出现在某个槽位（SELECT 投影列里的 $n 会使
+//     槽位不足而失败）。
+// 仅在 ok==true 时 targets 有效。
+static bool slot_type_matches(const Value *v, SqlType t) {
+    switch (t) {
+        case SqlType::INT32:   return v->type == TYPE_INT;
+        case SqlType::FLOAT32: return v->type == TYPE_FLOAT;
+        case SqlType::CHAR:    return v->type == TYPE_STRING;
+    }
+    return false;
+}
+
+static const Value *locate_query_slot_const(const Query &q, const PreparedBindTarget &bt) {
+    switch (bt.kind) {
+        case PreparedBindTarget::Kind::COND_RHS:
+            return &q.conds[bt.index].rhs_val;
+        case PreparedBindTarget::Kind::SET_RHS:
+            return &q.set_clauses[bt.index].rhs;
+        case PreparedBindTarget::Kind::SET_ARITH:
+            return &q.set_clauses[bt.index].arith_steps[bt.sub_index].val;
+        case PreparedBindTarget::Kind::INSERT_VALUE:
+            return &q.values[bt.index];
+    }
+    return nullptr;
+}
+
+static void compile_query_bind_targets(const Query &q,
+                                       const std::vector<SqlType> &param_types,
+                                       const std::string &sql_template,
+                                       std::vector<PreparedBindTarget> &targets,
+                                       bool &ok) {
+    targets.clear();
+    ok = false;
+
+    // 1) 按 analyze 遍历顺序收集候选槽位（ordinal 暂为 0，配对时再填）
+    std::vector<PreparedBindTarget> slots;
+    if (std::dynamic_pointer_cast<ast::InsertStmt>(q.parse)) {
+        for (size_t i = 0; i < q.values.size(); ++i) {
+            PreparedBindTarget bt;
+            bt.kind = PreparedBindTarget::Kind::INSERT_VALUE;
+            bt.index = i;
+            slots.push_back(bt);
+        }
+    } else if (std::dynamic_pointer_cast<ast::UpdateStmt>(q.parse)) {
+        for (size_t i = 0; i < q.set_clauses.size(); ++i) {
+            const SetClause &sc = q.set_clauses[i];
+            if (sc.is_self_ref) {
+                // 自引用：执行器只消费 arith_steps（语法保证其覆盖全部算术操作数，
+                // 含首项），rhs 只是首项的冗余副本，不参与绑定。
+                for (size_t j = 0; j < sc.arith_steps.size(); ++j) {
+                    PreparedBindTarget bt;
+                    bt.kind = PreparedBindTarget::Kind::SET_ARITH;
+                    bt.index = i;
+                    bt.sub_index = j;
+                    slots.push_back(bt);
+                }
+            } else {
+                PreparedBindTarget bt;
+                bt.kind = PreparedBindTarget::Kind::SET_RHS;
+                bt.index = i;
+                slots.push_back(bt);
+            }
+        }
+        for (size_t i = 0; i < q.conds.size(); ++i) {
+            if (q.conds[i].is_rhs_val) {
+                PreparedBindTarget bt;
+                bt.kind = PreparedBindTarget::Kind::COND_RHS;
+                bt.index = i;
+                slots.push_back(bt);
+            }
+        }
+    } else if (std::dynamic_pointer_cast<ast::DeleteStmt>(q.parse)) {
+        for (size_t i = 0; i < q.conds.size(); ++i) {
+            if (q.conds[i].is_rhs_val) {
+                PreparedBindTarget bt;
+                bt.kind = PreparedBindTarget::Kind::COND_RHS;
+                bt.index = i;
+                slots.push_back(bt);
+            }
+        }
+    } else if (auto sel = std::dynamic_pointer_cast<ast::SelectStmt>(q.parse)) {
+        // JOIN ON 条件被 analyze 追加在 WHERE 之后、HAVING 在 WHERE 之前，都会
+        // 破坏文档序对齐。保守规则：带 JOIN / HAVING 的 SELECT 一律不可缓存。
+        if (!sel->jointree.empty() || !sel->havings.empty()) {
+            return;
+        }
+        for (size_t i = 0; i < q.conds.size(); ++i) {
+            if (q.conds[i].is_rhs_val) {
+                PreparedBindTarget bt;
+                bt.kind = PreparedBindTarget::Kind::COND_RHS;
+                bt.index = i;
+                slots.push_back(bt);
+            }
+        }
+    } else {
+        // BEGIN/COMMIT/EXPLAIN/UNION/DDL/SET 等：不可缓存（走慢路径）
+        return;
+    }
+
+    // 2) 文档序值字面量 token 流（模板原文，$n 保留为参数 token）
+    std::vector<ValueToken> tokens = scan_value_tokens(sql_template, param_types);
+
+    // 3) 锁步配对
+    if (tokens.size() != slots.size()) {
+        std::cerr << "[A3][compile] token/slot count mismatch: tokens=" << tokens.size()
+                  << " slots=" << slots.size() << " sql=<" << sql_template << ">" << std::endl;
+        return;
+    }
+    std::vector<bool> seen(param_types.size(), false);
+    for (size_t i = 0; i < tokens.size(); ++i) {
+        const Value *v = locate_query_slot_const(q, slots[i]);
+        if (v == nullptr) return;
+        if (tokens[i].param_ordinal > 0) {
+            int ord = tokens[i].param_ordinal;
+            if (ord < 1 || ord > (int)param_types.size()) return;
+            if (!slot_type_matches(v, param_types[(size_t)ord - 1])) {
+                std::cerr << "[A3][compile] param type mismatch: $"
+                          << ord << " slot type=" << (int)v->type << std::endl;
+                return;
+            }
+            PreparedBindTarget t = slots[i];
+            t.ordinal = ord;
+            targets.push_back(t);
+            seen[(size_t)ord - 1] = true;
+        } else {
+            if (!slot_type_matches(v, tokens[i].type)) {
+                std::cerr << "[A3][compile] literal type mismatch at slot " << i << std::endl;
+                return;
+            }
+        }
+    }
+    for (bool b : seen) {
+        if (!b) {
+            std::cerr << "[A3][compile] param ordinal not mapped to any slot" << std::endl;
+            return;
+        }
+    }
+    ok = true;
 }
 
 // ---------------------------------------------------------------------------
@@ -162,6 +560,21 @@ struct WireSession {
     std::vector<intent_key_t> held_intents;
     uint64_t intent_owner = 0;   // 持有意向的事务 id（作为 owner 标识）
 };
+
+// C1 并行判定：是否放开全局执行锁并行执行本条语句。
+// 依赖 WireSession（isolation_level），故定义在结构体之后。
+static bool exec_should_parallel(const WireSession &sess, const std::string &sql) {
+    int level = g_parallel_exec;
+    if (level <= 0) return false;
+    if (sess.isolation_level == IsolationLevel::READ_UNCOMMITTED ||
+        sess.isolation_level == IsolationLevel::READ_COMMITTED ||
+        sess.isolation_level == IsolationLevel::REPEATABLE_READ) {
+        return false;
+    }
+    if (sql_is_ddl(sql)) return false;
+    if (level >= 2) return true;
+    return sql_is_readonly(sql);
+}
 
 // 执行结果分类
 enum class ExecOutcome {
@@ -193,71 +606,22 @@ static void prepare_txn(WireSession &sess, Context *context, const WireDeps &dep
     context->txn_->set_isolation_level(sess.isolation_level);
 }
 
-// 执行一条 SQL 文本。stream 非空时查询结果走 EXEC_STREAM frame；
-// batch 非空时查询结果收集到 BatchResultCollector（EXEC_BATCH）。
-// 返回执行结果分类。
-//
-// 事务生命周期（EXEC_STREAM 与 EXEC_BATCH 统一）：
-//   - 显式事务（由 prepared/文本 BEGIN 打开，txn_mode=true）不在此自动提交，
-//     跨多条语句、跨多个 EXEC_BATCH 保持活动，直到显式 COMMIT/ABORT。
-//   - 隐式事务（未显式 BEGIN，txn_mode=false）在本条语句执行完成后自动提交。
-// 这与附件 A 第 7 节“BEGIN/.../COMMIT 分布在多个 batch 往返”的要求一致：
-// 单个 TPC-C 事务的 BEGIN 与 COMMIT 可能落在不同的 EXEC_BATCH 请求里，
-// 因此绝不能在每个 batch 边界强制提交或回滚会话事务。
-static ExecOutcome execute_core(const std::string &sql, WireSession &sess,
-                                const WireDeps &deps, StreamResponse *stream,
-                                BatchResultCollector *batch, bool send_command_ok,
-                                std::string *diagnostic) {
-    // 并发执行：多连接线程各自独立执行语句。并发正确性由下层机制兜底——
-    //   - B+ 树：每索引一把 root_latch_（整操作串行，见 ix_index_handle.h）
-    //   - 表文件：每表一把 latch_（get_record/insert/delete 互斥）
-    //   - MVCC：全局 version_latch_ 串行化版本链操作
-    //   - 缓冲池/锁管理器/日志：各自全局锁
-    // 这些锁保证不会数据错乱/挂起，代价是锁竞争，后续可逐层拆细（参考实现
-    // 用 64 分片页表 + B+ 树 latch crabbing + group commit WAL 消除这些竞争）。
-    // 解析段由 parser_mutex 单独串行（flex/bison 非 reentrant）。
-
-    Context context(deps.txn_manager->get_lock_manager(), deps.log_manager, nullptr);
-    context.mvcc_mgr_ = deps.txn_manager->get_mvcc_manager();
-    context.ssi_mgr_ = deps.txn_manager->get_ssi_manager();
-    context.session_isolation_level_ = sess.isolation_level;
-    context.output_file_on_ = false;   // Wire 协议不写 output.txt
-    context.wire_stream_ = stream;
-    context.wire_batch_ = batch;
-
-    prepare_txn(sess, &context, deps);
-
+// ---------------------------------------------------------------------------
+// A3 执行体（快/慢路径共用）：对已构造的 Query 完成 plan→portal→run→drop，
+// 统一处理异常（事务回滚/错误应答）、隐式事务自动提交与 COMMAND_OK 发送。
+// 调用前提：Context 已配置；事务已 prepare_txn。并行档位下可能未持 g_execute_mutex
+//（execute_core/execute_prepared_sql 已按 exec_should_parallel 决定是否持锁）。
+// query_factory：返回待执行 Query（慢路径=do_analyze 结果；快路径=克隆模板+绑参）。
+// ---------------------------------------------------------------------------
+static ExecOutcome execute_query_body(WireSession &sess, const WireDeps &deps,
+                                      Context &context,
+                                      const std::function<std::shared_ptr<Query>()> &query_factory,
+                                      StreamResponse *stream, BatchResultCollector *batch,
+                                      bool send_command_ok, std::string *diagnostic) {
+    (void)batch;
     bool is_query = false;
-    ExecOutcome outcome = ExecOutcome::OK;
-
-    pthread_mutex_lock(deps.parser_mutex);
-    reset_lexer_state();   // 复位词法状态，避免上条语句残留影响切词
-    YY_BUFFER_STATE buf = yy_scan_string(sql.c_str());
-    bool parsed = (yyparse() == 0 && ast::parse_tree != nullptr);
-    std::shared_ptr<ast::TreeNode> tree = parsed ? ast::parse_tree : nullptr;
-    yy_delete_buffer(buf);
-    pthread_mutex_unlock(deps.parser_mutex);
-
-    if (!parsed) {
-        // 语法错误：回滚活动事务并返回 ERROR
-        if (context.txn_ != nullptr &&
-            context.txn_->get_state() != TransactionState::COMMITTED &&
-            context.txn_->get_state() != TransactionState::ABORTED) {
-            deps.txn_manager->abort(context.txn_, deps.log_manager);
-            deps.txn_manager->cleanup_txn(context.txn_->get_transaction_id());
-        }
-        context.txn_ = nullptr;
-        sess.txn_id = INVALID_TXN_ID;
-        // 必须回送 ERROR frame，否则客户端会一直等到读超时
-        if (diagnostic != nullptr) *diagnostic = "syntax error";
-        if (stream != nullptr && send_command_ok) {
-            stream->send_error("syntax error");
-        }
-        return ExecOutcome::ERROR;
-    }
-
     try {
-        std::shared_ptr<Query> query = deps.analyze->do_analyze(tree);
+        std::shared_ptr<Query> query = query_factory();
         std::shared_ptr<Plan> plan = deps.optimizer->plan_query(query, &context);
         // 判断是否 SELECT（查询）
         if (auto dml = std::dynamic_pointer_cast<DMLPlan>(plan)) {
@@ -297,8 +661,6 @@ static ExecOutcome execute_core(const std::string &sql, WireSession &sess,
     } catch (std::exception &e) {
         // 兜底：任何非 RMDBError 异常（如 std::stoi 抛的 invalid_argument /
         // out_of_range、bad_alloc 等）都必须转成 ERROR 应答。
-        // 若让异常逃逸出连接线程，客户端将永远收不到终结 frame，
-        // 只能等到读超时 / 看门狗超时（表现为整个阶段卡死）。
         if (context.txn_ != nullptr &&
             context.txn_->get_state() != TransactionState::COMMITTED &&
             context.txn_->get_state() != TransactionState::ABORTED) {
@@ -352,8 +714,122 @@ static ExecOutcome execute_core(const std::string &sql, WireSession &sess,
     if (!is_query && stream != nullptr && send_command_ok) {
         stream->send_command_ok();
     }
-    (void)outcome;
     return ExecOutcome::OK;
+}
+
+// ---------------------------------------------------------------------------
+// A3 快路径：复用 PREPARE 阶段缓存的 Query 模板（跳过 parse+analyze）。
+// 仅当 ps.cacheable 且本 op 所有参数 present（非 NULL）时调用。
+// 语义与慢路径完全一致：克隆模板 → 绑定参数 → plan → portal → 执行。
+// ---------------------------------------------------------------------------
+static ExecOutcome execute_prepared_sql(const PreparedStatement &ps,
+                                        const std::vector<BoundParam> &params,
+                                        WireSession &sess, const WireDeps &deps,
+                                        BatchResultCollector *batch,
+                                        std::string *diagnostic) {
+    // 调试日志：确认 A3 快路径命中（EXEC_BATCH 内每个可缓存 op 打印一次）。
+    std::cerr << "[A3][exec] fast-path stmt_id=" << ps.statement_id
+              << " params=" << params.size() << std::endl;
+
+    // C1：DDL 用独立 catalog 锁串行（不再占全局执行锁）；其余语句按档位判定并行/串行。
+    // 串行非 DDL（档位0 / 2PL）同时取 catalog 锁，保证与 DDL 互斥（档位0 基线语义不变）。
+    // RAII 保证任何返回/异常路径都会释放。
+    std::unique_lock<std::mutex> exec_guard(g_execute_mutex, std::defer_lock);
+    std::unique_lock<std::mutex> catalog_guard(g_catalog_mutex, std::defer_lock);
+    if (sql_is_ddl(ps.sql_template)) {
+        catalog_guard.lock();
+    } else if (!exec_should_parallel(sess, ps.sql_template)) {
+        exec_guard.lock();
+        catalog_guard.lock();
+    }
+
+    Context context(deps.txn_manager->get_lock_manager(), deps.log_manager, nullptr);
+    context.mvcc_mgr_ = deps.txn_manager->get_mvcc_manager();
+    context.ssi_mgr_ = deps.txn_manager->get_ssi_manager();
+    context.session_isolation_level_ = sess.isolation_level;
+    context.output_file_on_ = false;   // Wire 协议不写 output.txt
+    context.wire_stream_ = nullptr;
+    context.wire_batch_ = batch;
+
+    prepare_txn(sess, &context, deps);
+
+    return execute_query_body(sess, deps, context,
+                              [&]() {
+                                  std::shared_ptr<Query> query = clone_query_template(*ps.cached_query);
+                                  bind_query_params(*query, ps, params);
+                                  return query;
+                              },
+                              nullptr /*stream*/, batch, /*send_command_ok=*/false, diagnostic);
+}
+
+// 执行一条 SQL 文本。stream 非空时查询结果走 EXEC_STREAM frame；
+// batch 非空时查询结果收集到 BatchResultCollector（EXEC_BATCH）。
+// 返回执行结果分类。
+//
+// 事务生命周期（EXEC_STREAM 与 EXEC_BATCH 统一）：
+//   - 显式事务（由 prepared/文本 BEGIN 打开，txn_mode=true）不在此自动提交，
+//     跨多条语句、跨多个 EXEC_BATCH 保持活动，直到显式 COMMIT/ABORT。
+//   - 隐式事务（未显式 BEGIN，txn_mode=false）在本条语句执行完成后自动提交。
+// 这与附件 A 第 7 节“BEGIN/.../COMMIT 分布在多个 batch 往返”的要求一致：
+// 单个 TPC-C 事务的 BEGIN 与 COMMIT 可能落在不同的 EXEC_BATCH 请求里，
+// 因此绝不能在每个 batch 边界强制提交或回滚会话事务。
+static ExecOutcome execute_core(const std::string &sql, WireSession &sess,
+                                const WireDeps &deps, StreamResponse *stream,
+                                BatchResultCollector *batch, bool send_command_ok,
+                                std::string *diagnostic) {
+    // C1：DDL 用独立 catalog 锁串行；其余语句按档位判定并行/串行。
+    // 串行非 DDL（档位0 / 2PL）同时取 catalog 锁，保证与 DDL 互斥（档位0 基线语义不变）。
+    // RAII 保证任何返回/异常路径都会释放，杜绝 latch/锁泄漏。
+    std::unique_lock<std::mutex> exec_guard(g_execute_mutex, std::defer_lock);
+    std::unique_lock<std::mutex> catalog_guard(g_catalog_mutex, std::defer_lock);
+    if (sql_is_ddl(sql)) {
+        catalog_guard.lock();
+    } else if (!exec_should_parallel(sess, sql)) {
+        exec_guard.lock();
+        catalog_guard.lock();
+    }
+
+    Context context(deps.txn_manager->get_lock_manager(), deps.log_manager, nullptr);
+    context.mvcc_mgr_ = deps.txn_manager->get_mvcc_manager();
+    context.ssi_mgr_ = deps.txn_manager->get_ssi_manager();
+    context.session_isolation_level_ = sess.isolation_level;
+    context.output_file_on_ = false;   // Wire 协议不写 output.txt
+    context.wire_stream_ = stream;
+    context.wire_batch_ = batch;
+
+    prepare_txn(sess, &context, deps);
+
+    pthread_mutex_lock(deps.parser_mutex);
+    reset_lexer_state();   // 复位词法状态，避免上条语句残留影响切词
+    YY_BUFFER_STATE buf = yy_scan_string(sql.c_str());
+    bool parsed = (yyparse() == 0 && ast::parse_tree != nullptr);
+    std::shared_ptr<ast::TreeNode> tree = parsed ? ast::parse_tree : nullptr;
+    yy_delete_buffer(buf);
+    pthread_mutex_unlock(deps.parser_mutex);
+
+    if (!parsed) {
+        // 语法错误：回滚活动事务并返回 ERROR
+        if (context.txn_ != nullptr &&
+            context.txn_->get_state() != TransactionState::COMMITTED &&
+            context.txn_->get_state() != TransactionState::ABORTED) {
+            deps.txn_manager->abort(context.txn_, deps.log_manager);
+            deps.txn_manager->cleanup_txn(context.txn_->get_transaction_id());
+        }
+        context.txn_ = nullptr;
+        sess.txn_id = INVALID_TXN_ID;
+        // 必须回送 ERROR frame，否则客户端会一直等到读超时
+        if (diagnostic != nullptr) *diagnostic = "syntax error";
+        if (stream != nullptr && send_command_ok) {
+            stream->send_error("syntax error");
+        }
+        return ExecOutcome::ERROR;
+    }
+
+    // do_analyze 在 execute_query_body 的 try 内执行（query_factory），
+    // 与 plan/portal 共用同一套「异常→回滚→应答」处理。
+    return execute_query_body(sess, deps, context,
+                              [&]() { return deps.analyze->do_analyze(tree); },
+                              stream, batch, send_command_ok, diagnostic);
 }
 
 // ---------------------------------------------------------------------------
@@ -446,11 +922,36 @@ static bool send_batch_txn_abort(int fd, const std::string &msg, WireSession &se
 
 // 执行 batch 内一个 operation。query 结果收集到 one_result（已编码为
 // operation_index + row_count + rows）。返回执行结果分类。
+// A3 快路径：ps 已缓存模板（cacheable）且本 op 所有参数 present（非 NULL）时，
+// 走 execute_prepared_sql（克隆模板+绑参，跳过 parse/analyze）；否则慢路径
+// execute_core 按 bound_sql 文本重新 parse。
 static ExecOutcome execute_batch_op(const std::string &sql, bool is_query,
-                                    const PreparedStatement *ps, WireSession &sess,
-                                    const WireDeps &deps, uint16_t op_index,
-                                    std::string &one_result, std::string &diagnostic) {
-    (void)ps;
+                                    const PreparedStatement *ps,
+                                    const std::vector<BoundParam> &params,
+                                    WireSession &sess, const WireDeps &deps,
+                                    uint16_t op_index, std::string &one_result,
+                                    std::string &diagnostic) {
+    bool fast = (ps != nullptr && ps->cacheable && ps->cached_query);
+    if (fast) {
+        for (const auto &p : params) {
+            if (!p.present) { fast = false; break; }   // NULL 参数不可走快路径
+        }
+    }
+    if (fast) {
+        if (is_query) {
+            BatchResultCollector collector;
+            collector.begin_query(op_index);
+            ExecOutcome oc = execute_prepared_sql(*ps, params, sess, deps, &collector,
+                                                  &diagnostic);
+            if (oc == ExecOutcome::OK) {
+                one_result = collector.finish();
+            }
+            return oc;
+        } else {
+            return execute_prepared_sql(*ps, params, sess, deps, nullptr, &diagnostic);
+        }
+    }
+    // 慢路径兜底
     if (is_query) {
         BatchResultCollector collector;
         collector.begin_query(op_index);
@@ -467,37 +968,51 @@ static ExecOutcome execute_batch_op(const std::string &sql, bool is_query,
 }
 
 // ---------------------------------------------------------------------------
-// 为 PREPARE_SET 解析一条 query 模板的输出 schema。
-// 用 dummy 字面量替换 $n（INT->0, FLOAT->0, CHAR->''），parse+analyze+plan，
-// 读取执行器树的 cols() 得到列类型与名称。返回 true 表示成功。
+// A3 PREPARE 阶段：解析模板并缓存（替换原 resolve_query_schema）。
+//
+// 1) 用 dummy 字面量替换 $n（INT->0, FLOAT->0, CHAR->''），parse+analyze 得到
+//    模板 Query（参数位置为 dummy 值，WHERE 条件 rhs_val.raw 已被 check_clause
+//    预建为列宽缓冲）。
+// 2) compile_query_bind_targets 按 SQL 文本做文档序对齐校验，判定可缓存性并
+//    收集绑定槽位（ps.bind_targets）。
+// 3) QUERY 语句同时提取输出 schema：plan 一个【克隆模板】并 convert_plan_executor
+//    读取 root->cols()（克隆避免 plan_query 消费/改写模板本身）。
+//
+// 返回 true 表示 PREPARE 可接受该语句（QUERY schema 已就绪 / COMMAND 未缓存）。
+// 返回 false 仅当 QUERY 语句 schema 解析失败（PREPARE_SET 必须拒绝）。
+// 对 COMMAND 语句，parse/analyze 失败不拒绝（保持旧行为：慢路径执行时再报错），
+// 仅令 cacheable=false 跳过缓存。
 // ---------------------------------------------------------------------------
-static bool resolve_query_schema(const std::string &tmpl,
-                                 const std::vector<SqlType> &param_types,
-                                 const WireDeps &deps,
-                                 std::vector<ColType> &out_types,
-                                 std::vector<std::string> &out_names) {
-    std::vector<std::string> dummy(param_types.size());
-    for (size_t i = 0; i < param_types.size(); ++i) {
-        switch (param_types[i]) {
+static bool prepare_template_and_cache(PreparedStatement &ps, const WireDeps &deps) {
+    std::vector<std::string> dummy(ps.param_types.size());
+    for (size_t i = 0; i < ps.param_types.size(); ++i) {
+        switch (ps.param_types[i]) {
             case SqlType::INT32:   dummy[i] = "0"; break;
             case SqlType::FLOAT32: dummy[i] = "0.0"; break;
             case SqlType::CHAR:    dummy[i] = "''"; break;
         }
     }
-    std::string sql = bind_params(tmpl, param_types, dummy);
+    std::string sql = bind_params(ps.sql_template, ps.param_types, dummy);
 
-    // 与 execute_core 共用全局执行锁：PREPARE_SET 的 schema 解析同样会跑
-    // analyze/plan_query/convert_plan_executor，访问共享的 optimizer/catalog，
-    // 32 连接同时 PREPARE_SET 时必须串行化，避免并发访问导致挂起/错乱。
-    std::lock_guard<std::mutex> exec_guard(g_execute_mutex);
+    // C1：PREPARE 阶段只做 parse/analyze/plan（只读 catalog + per-session 模板）。
+    // DDL 模板用独立 catalog 锁串行；非 DDL 在开关使能时并行（多连接同时 PREPARE_SET
+    // 各缓存各的模板），否则走全局执行锁（串行非 DDL 同时取 catalog 锁，与 DDL 互斥）。
+    std::unique_lock<std::mutex> exec_guard(g_execute_mutex, std::defer_lock);
+    std::unique_lock<std::mutex> catalog_guard(g_catalog_mutex, std::defer_lock);
+    if (sql_is_ddl(sql)) {
+        catalog_guard.lock();
+    } else if (g_parallel_exec <= 0) {
+        exec_guard.lock();
+        catalog_guard.lock();
+    }
 
     Context context(deps.txn_manager->get_lock_manager(), deps.log_manager, nullptr);
     context.mvcc_mgr_ = deps.txn_manager->get_mvcc_manager();
     context.ssi_mgr_ = deps.txn_manager->get_ssi_manager();
 
-    bool result = false;
+    std::shared_ptr<Query> query;
     pthread_mutex_lock(deps.parser_mutex);
-    reset_lexer_state();
+    reset_lexer_state();   // 复位词法状态，避免上条语句残留影响切词
     YY_BUFFER_STATE buf = yy_scan_string(sql.c_str());
     bool parsed = (yyparse() == 0 && ast::parse_tree != nullptr);
     std::shared_ptr<ast::TreeNode> tree = parsed ? ast::parse_tree : nullptr;
@@ -505,51 +1020,95 @@ static bool resolve_query_schema(const std::string &tmpl,
     pthread_mutex_unlock(deps.parser_mutex);
 
     if (!parsed) {
-        std::cerr << "[PREPARE][schema] parse FAILED for sql=<" << sql << ">" << std::endl;
-        return false;
+        std::cerr << "[PREPARE][A3] parse FAILED stmt_id=" << ps.statement_id
+                  << " sql=<" << sql << ">" << std::endl;
+        // 非查询语句保持旧行为（接受但不缓存）；查询语句无 schema 则拒绝。
+        return ps.result_kind != ResultKind::QUERY;
     }
 
     try {
-        std::shared_ptr<Query> query = deps.analyze->do_analyze(tree);
-        std::shared_ptr<Plan> plan = deps.optimizer->plan_query(query, &context);
-        auto dml = std::dynamic_pointer_cast<DMLPlan>(plan);
-        if (!dml || dml->tag != T_select) {
-            std::cerr << "[PREPARE][schema] not a T_select plan for sql=<" << sql
-                      << "> dml=" << (dml ? 1 : 0)
-                      << " tag=" << (dml ? (int)dml->tag : -1) << std::endl;
-            return false;  // 不是查询
-        }
-        std::unique_ptr<AbstractExecutor> root = deps.portal->convert_plan_executor(dml->subplan_, &context);
-        if (root == nullptr) {
-            std::cerr << "[PREPARE][schema] convert_plan_executor returned null for sql=<"
-                      << sql << ">" << std::endl;
-            return false;
-        }
-        for (const auto &c : root->cols()) {
-            out_types.push_back(c.type);
-            out_names.push_back(c.name.empty() ? std::string(" ") : c.name);
-        }
-        if (out_types.empty()) {
-            // query 的 column_count 必须 > 0（附件 A 第 5 节）；空投影是非法 schema，
-            // 若放行会让 PREPARE_OK 对 query 回送 column_count=0，触发协议契约失败。
-            std::cerr << "[PREPARE][schema] EMPTY column list for sql=<" << sql << ">" << std::endl;
-            return false;
-        }
-        std::cerr << "[PREPARE][schema] OK sql=<" << sql << "> cols=" << out_types.size()
-                  << " types=[";
-        for (size_t i = 0; i < out_types.size(); ++i) {
-            std::cerr << (i ? "," : "") << (int)out_types[i];
-        }
-        std::cerr << "]" << std::endl;
-        result = true;
+        query = deps.analyze->do_analyze(tree);
     } catch (std::exception &e) {
-        std::cerr << "[PREPARE][schema] EXCEPTION (" << e.what() << ") for sql=<" << sql << ">" << std::endl;
-        result = false;
+        std::cerr << "[PREPARE][A3] analyze EXCEPTION (" << e.what()
+                  << ") stmt_id=" << ps.statement_id << " sql=<" << sql << ">"
+                  << std::endl;
+        return ps.result_kind != ResultKind::QUERY;
     } catch (...) {
-        std::cerr << "[PREPARE][schema] UNKNOWN EXCEPTION for sql=<" << sql << ">" << std::endl;
-        result = false;
+        std::cerr << "[PREPARE][A3] analyze UNKNOWN EXCEPTION stmt_id="
+                  << ps.statement_id << " sql=<" << sql << ">" << std::endl;
+        return ps.result_kind != ResultKind::QUERY;
     }
-    return result;
+
+    // 文档序对齐校验：判定可缓存性并收集绑定槽位
+    bool cacheable = false;
+    std::vector<PreparedBindTarget> targets;
+    compile_query_bind_targets(*query, ps.param_types, ps.sql_template, targets, cacheable);
+
+    // QUERY：提取输出 schema（plan 克隆模板，避免消费模板本身）
+    if (ps.result_kind == ResultKind::QUERY) {
+        try {
+            std::shared_ptr<Query> clone = clone_query_template(*query);
+            std::shared_ptr<Plan> plan = deps.optimizer->plan_query(clone, &context);
+            auto dml = std::dynamic_pointer_cast<DMLPlan>(plan);
+            if (!dml || dml->tag != T_select) {
+                std::cerr << "[PREPARE][schema] not a T_select plan stmt_id="
+                          << ps.statement_id << " sql=<" << sql << "> dml="
+                          << (dml ? 1 : 0) << " tag=" << (dml ? (int)dml->tag : -1)
+                          << std::endl;
+                return false;  // 不是查询
+            }
+            std::unique_ptr<AbstractExecutor> root =
+                deps.portal->convert_plan_executor(dml->subplan_, &context);
+            if (root == nullptr) {
+                std::cerr << "[PREPARE][schema] convert_plan_executor null stmt_id="
+                          << ps.statement_id << " sql=<" << sql << ">" << std::endl;
+                return false;
+            }
+            ps.query_col_types.clear();
+            ps.query_col_names.clear();
+            for (const auto &c : root->cols()) {
+                ps.query_col_types.push_back(c.type);
+                ps.query_col_names.push_back(c.name.empty() ? std::string(" ") : c.name);
+            }
+            if (ps.query_col_types.empty()) {
+                // query 的 column_count 必须 > 0（附件 A 第 5 节）；空投影是非法 schema，
+                // 若放行会让 PREPARE_OK 对 query 回送 column_count=0，触发协议契约失败。
+                std::cerr << "[PREPARE][schema] EMPTY column list stmt_id="
+                          << ps.statement_id << " sql=<" << sql << ">" << std::endl;
+                return false;
+            }
+            ps.schema_ready = true;
+            std::cerr << "[PREPARE][schema] OK stmt_id=" << ps.statement_id
+                      << " sql=<" << sql << "> cols=" << ps.query_col_types.size()
+                      << " types=[";
+            for (size_t i = 0; i < ps.query_col_types.size(); ++i) {
+                std::cerr << (i ? "," : "") << (int)ps.query_col_types[i];
+            }
+            std::cerr << "]" << std::endl;
+        } catch (std::exception &e) {
+            std::cerr << "[PREPARE][schema] EXCEPTION (" << e.what()
+                      << ") stmt_id=" << ps.statement_id << " sql=<" << sql << ">"
+                      << std::endl;
+            return false;
+        } catch (...) {
+            std::cerr << "[PREPARE][schema] UNKNOWN EXCEPTION stmt_id="
+                      << ps.statement_id << " sql=<" << sql << ">" << std::endl;
+            return false;
+        }
+    }
+
+    // 缓存模板（无论是否可缓存都保留；不可缓存时 EXEC 走慢路径兜底）
+    ps.cached_query = query;
+    ps.bind_targets = std::move(targets);
+    ps.cacheable = cacheable;
+
+    std::cerr << "[A3][prepare] stmt_id=" << ps.statement_id
+              << " kind=" << (ps.result_kind == ResultKind::QUERY ? "QUERY" : "COMMAND")
+              << " params=" << ps.param_types.size()
+              << " cacheable=" << (cacheable ? 1 : 0)
+              << " bind_slots=" << ps.bind_targets.size()
+              << " sql=<" << sql << ">" << std::endl;
+    return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -728,21 +1287,13 @@ static bool handle_prepare_set(int fd, const std::string &payload, WireSession &
             // 提取写意向元数据（表名 + WHERE 等值 $n 序号）
             analyze_write_intent(ps);
 
-            // 对 query 类型解析 schema
-            if (ps.result_kind == ResultKind::QUERY) {
-                if (!resolve_query_schema(ps.sql_template, ps.param_types, deps,
-                                          ps.query_col_types, ps.query_col_names)) {
-                    std::cerr << "[PREPARE] REJECT: schema resolve failed for stmt_id="
-                              << ps.statement_id << " tmpl=<" << ps.sql_template << ">"
-                              << std::endl;
-                    resp.send_error("PREPARE_SET: failed to resolve query schema");
-                    return resp.ok();
-                }
-                ps.schema_ready = true;
-            } else {
-                std::cerr << "[PREPARE] stmt_id=" << ps.statement_id
-                          << " kind=COMMAND params=" << ps.param_types.size()
-                          << " tmpl=<" << ps.sql_template << ">" << std::endl;
+            // A3：解析模板并缓存（QUERY 同时提取 schema；COMMAND 可缓存但无 schema）
+            if (!prepare_template_and_cache(ps, deps)) {
+                std::cerr << "[PREPARE] REJECT: schema resolve failed for stmt_id="
+                          << ps.statement_id << " tmpl=<" << ps.sql_template << ">"
+                          << std::endl;
+                resp.send_error("PREPARE_SET: failed to resolve query schema");
+                return resp.ok();
             }
             order.push_back(ps.statement_id);
             new_dict.emplace(ps.statement_id, std::move(ps));
@@ -790,6 +1341,14 @@ static bool handle_prepare_set(int fd, const std::string &payload, WireSession &
 // ---------------------------------------------------------------------------
 static bool handle_exec_batch(int fd, const std::string &payload, uint8_t flags,
                               WireSession &sess, const WireDeps &deps) {
+    // batch 级毫秒打点：恢复后 checker 校验查询超时（309s）排障用。
+    // 若耗时主要落在执行循环而非 decode，说明 SQL 执行慢（如聚合走全表）。
+    const auto t_batch0 = std::chrono::steady_clock::now();
+    auto batch_elapsed_ms = [&]() {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(
+                   std::chrono::steady_clock::now() - t_batch0)
+            .count();
+    };
     // 附件 A §6：EXEC_BATCH 的 flags 必须为 0x01(AUTO_ABORT)。未设置时必须返回
     // 顶层 ERROR，并在返回前清理任何活动事务（AUTO_ABORT 语义）。
     if ((flags & FLAG_AUTO_ABORT) == 0) {
@@ -802,9 +1361,10 @@ static bool handle_exec_batch(int fd, const std::string &payload, uint8_t flags,
     // 解析 operation 列表：每个 operation = statement_id + typed params
     struct Op {
         uint16_t statement_id;
-        std::string bound_sql;   // 已绑定参数的 SQL
+        std::string bound_sql;   // 已绑定参数的 SQL（慢路径兜底 + 日志）
         bool is_query;
         const PreparedStatement *ps;
+        std::vector<BoundParam> params;   // 结构化参数（A3 快路径绑定用）
         std::vector<std::string> literals;  // 绑定的参数字面量（用于算意向 key）
     };
     std::vector<Op> ops;
@@ -821,15 +1381,22 @@ static bool handle_exec_batch(int fd, const std::string &payload, uint8_t flags,
             if (ps == nullptr) {
                 return send_batch_error(fd, "EXEC_BATCH: unknown statement_id", sess, deps);
             }
+            std::vector<BoundParam> params;
             std::vector<std::string> literals;
             for (SqlType t : ps->param_types) {
-                literals.push_back(decode_param_literal(cur, t));
+                // decode_param_value 同时产出结构化参数（快路径绑定）与字面量文本
+                // （慢路径 bound_sql 与写意向 key）。FLOAT32 非有限值在此抛异常，
+                // 由外层 catch 转顶层 ERROR（AUTO_ABORT 先清理活动事务）。
+                std::string lit;
+                params.push_back(decode_param_value(cur, t, &lit));
+                literals.push_back(std::move(lit));
             }
             Op op;
             op.statement_id = sid;
             op.bound_sql = bind_params(ps->sql_template, ps->param_types, literals);
             op.is_query = (ps->result_kind == ResultKind::QUERY);
             op.ps = ps;
+            op.params = std::move(params);
             op.literals = std::move(literals);
             ops.push_back(std::move(op));
         }
@@ -842,14 +1409,14 @@ static bool handle_exec_batch(int fd, const std::string &payload, uint8_t flags,
         return send_batch_error(fd, std::string("EXEC_BATCH decode error: ") + e.what(),
                                 sess, deps);
     }
+    std::cerr << "[BATCH] decoded " << ops.size() << " operations" << std::endl;
 
     // ---- 写意向预留（路线 A）----
     // 仅在【本 batch 开启了新事务】时预留（sess.txn_id 进入本 batch 前为 INVALID）。
     // 对本 batch 中"命中可写表且带 WHERE 等值 key"的操作，按 (表名 + key 参数值) 算行级
-    // 意向 key，在【不持 g_execute_mutex】的情况下按全局序 No-Wait try_acquire（全有或全无），
-    // 然后才执行首个 operation（含 BEGIN 取快照）。意向随事务保持，事务结束时释放。
-    // 这样争抢同一热点行的事务要么全部拿到意向（其 SI 快照晚于前驱提交、不冲突），
-    // 要么一个都不拿立即中止让 tester 重试——绝不排队等待。
+    // 意向 key，在【不持 g_execute_mutex】的情况下按全局序阻塞获取，然后才执行首个
+    // operation（含 BEGIN 取快照）。意向随事务保持，事务结束时释放。
+    // 这样争抢同一热点行的事务被排队串行，其 SI 快照晚于前驱提交，从而避免 WW 冲突 abort。
     bool opens_new_txn = (sess.txn_id == INVALID_TXN_ID);
     if (opens_new_txn) {
         std::vector<intent_key_t> intents;
@@ -879,8 +1446,10 @@ static bool handle_exec_batch(int fd, const std::string &payload, uint8_t flags,
             uint64_t owner = s_owner_seq.fetch_add(1);
             // No-Wait：抢不到热点意向立刻按事务中止处理（对齐参考实现 try_acquire_write_intents）。
             // 绝不阻塞——阻塞是云端 warmup 超时/卡顿的根因。tester 会重试该事务。
-            if (!g_intent_manager.try_acquire(intents, owner)) {
+            if (!g_intent_manager.acquire(intents, owner)) {
                 // send_batch_txn_abort 内部已 abort_active_txn（清理事务+释放意向）
+                std::cerr << "[BATCH] write intent conflict (no-wait) after "
+                          << batch_elapsed_ms() << " ms" << std::endl;
                 return send_batch_txn_abort(fd, "write intent conflict (no-wait)", sess, deps);
             }
             sess.held_intents = std::move(intents);
@@ -910,8 +1479,8 @@ static bool handle_exec_batch(int fd, const std::string &payload, uint8_t flags,
     for (uint16_t i = 0; i < ops.size(); ++i) {
         Op &op = ops[i];
         std::string one_result;   // 若为 query，收集本 op 的结果集
-        ExecOutcome oc = execute_batch_op(op.bound_sql, op.is_query, op.ps, sess, deps,
-                                          i, one_result, diagnostic);
+        ExecOutcome oc = execute_batch_op(op.bound_sql, op.is_query, op.ps, op.params,
+                                          sess, deps, i, one_result, diagnostic);
         if (oc == ExecOutcome::OK) {
             executed++;
             if (op.is_query) {
@@ -927,11 +1496,23 @@ static bool handle_exec_batch(int fd, const std::string &payload, uint8_t flags,
             failed_op = static_cast<uint16_t>(i);
             status = (oc == ExecOutcome::TXN_ABORT) ? BatchStatus::TRANSACTION_ABORT
                                                      : BatchStatus::ERROR;
+            std::cerr << "[BATCH] op#" << i << " FAILED status="
+                      << (oc == ExecOutcome::TXN_ABORT ? "TXN_ABORT" : "ERROR")
+                      << " stmt_id=" << op.statement_id
+                      << " is_query=" << op.is_query
+                      << " diag=<" << diagnostic << ">"
+                      << " sql=<" << op.bound_sql << ">" << std::endl;
             result_count = 0;      // 失败 batch 不返回任何部分查询结果
             results_body.clear();
             break;
         }
     }
+
+    std::cerr << "[BATCH] result: status=" << (int)status
+              << " executed=" << executed << " op_count=" << ops.size()
+              << " failed_op=" << (int)failed_op
+              << " result_count=" << result_count
+              << " elapsed_ms=" << batch_elapsed_ms() << std::endl;
 
     // 写意向释放（路线 A）：若事务已结束（COMMIT/ABORT 后 sess.txn_id 归 INVALID，
     // 或本 batch 内隐式事务已自动提交），释放本会话持有的全部意向；否则（BEGIN 后

@@ -55,6 +55,10 @@ public:
         sm_manager_ = sm_manager;
         lock_manager_ = lock_manager;
         concurrency_mode_ = concurrency_mode;
+        // B3-2：让 MvccManager 的 GC 水位查询走 Watermark（O(1) 无锁）。
+        // 无活跃事务时 GetWatermark() 返回 INVALID_TS，与旧遍历语义一致。
+        mvcc_manager_.set_min_active_ts_provider(
+            [this]() { return running_txns_.GetWatermark(); });
     }
     
     ~TransactionManager() = default;

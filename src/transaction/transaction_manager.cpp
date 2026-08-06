@@ -11,7 +11,6 @@ See the Mulan PSL v2 for more details. */
 #include "transaction_manager.h"
 #include "record/rm_file_handle.h"
 #include "system/sm_manager.h"
-#include <cstdio>
 
 std::unordered_map<txn_id_t, Transaction *> TransactionManager::txn_map = {};
 
@@ -38,8 +37,16 @@ Transaction * TransactionManager::begin(Transaction* txn, LogManager* log_manage
     
     // MVCC: 设置事务开始时间戳和活跃事务快照
     // 注意：必须无条件执行，因为事务的隔离级别在 begin() 之后才由调用方设置
+    // C1：与 commit() 的"取号→发布→移出活跃集"共用 stmt_cc_latch_ 作为最外层锁，
+    // 使"取快照"与"提交发布"互斥——读者不可能观察到"已设 create_ts 但仍在活跃集"
+    // 的提交中间态（否则会把已提交事务误判为活跃而漏读，见 commit() 的对应说明）。
+    std::lock_guard<std::mutex> cc(stmt_cc_latch_);
     txn->set_start_ts(mvcc_manager_.get_current_ts());
     txn->set_active_at_begin(mvcc_manager_.get_active_txns_snapshot());
+    // B3-2：先登记 Watermark（current_reads_），再登记 MvccManager 活跃集合。
+    // 顺序保证 current_reads_ 恒为 MvccManager 活跃 start_ts 的超集，
+    // 使 get_min_active_start_ts() 返回保守下界（任何已 begin 未结束的事务都在集合内）。
+    running_txns_.AddTxn(txn->get_start_ts());
     mvcc_manager_.add_active_txn_with_ts(txn->get_transaction_id(), txn->get_start_ts());
     
     // SSI: 注册事务开始时间戳，用于 on_write 中判断 rw 依赖的可见性
@@ -88,9 +95,19 @@ void TransactionManager::commit(Transaction* txn, LogManager* log_manager) {
     // 否则有竞态：在 remove 后、commit 前，并发事务的 mark_delete 会看到
     // "create_ts == INVALID_TS 且 created_by 不活跃"的版本，误判为已 abort 版本而跳过，
     // 导致写写冲突漏检（Lost Update）。
+    // C1：取号→发布→移出活跃集→推进水位 用 stmt_cc_latch_ 包成原子段（最外层锁，
+    // 内部只取 mvcc 各分片锁/latch_，不会死锁）。与 begin() 的快照段互斥后：
+    //   1) 提交严格按 commit_ts 顺序发布，读者看到的永远是提交前缀（不会"读到较新提交
+    //      却缺较老提交"）；
+    //   2) 读者 begin 不可能插入"已发布但仍在活跃集"的中间态。
+    std::lock_guard<std::mutex> cc(stmt_cc_latch_);
     timestamp_t commit_ts = mvcc_manager_.alloc_commit_ts();
     mvcc_manager_.commit_versions(txn->get_transaction_id(), commit_ts);
     mvcc_manager_.remove_active_txn(txn->get_transaction_id());
+    // B3-2：单临界区内"推进提交前沿 + 移除结束事务"（FinishTxn），
+    // 避免先移除导致水位回退再推进的中间态。放在 remove_active_txn 之后，
+    // 使 current_reads_ 仍为活跃集合的超集（水位保守下界不变）。
+    running_txns_.FinishTxn(txn->get_start_ts(), commit_ts);
 
     // MVCC GC: 每隔一定数量的提交才触发一次
     {
@@ -273,6 +290,9 @@ void TransactionManager::abort(Transaction * txn, LogManager *log_manager) {
     // 5. MVCC: 撤销所有版本修改
     mvcc_manager_.abort_versions(txn->get_transaction_id());
     mvcc_manager_.remove_active_txn(txn->get_transaction_id());
+    // B3-2：从 Watermark 中移除已结束事务（放 remove_active_txn 之后，
+    // 保持 current_reads_ 为活跃集合超集，水位保守下界不变）。
+    running_txns_.RemoveTxn(txn->get_start_ts());
     
     // 6. SSI: 清理事务的读写集和依赖关系
     ssi_manager_.cleanup_txn(txn->get_transaction_id());
