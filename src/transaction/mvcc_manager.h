@@ -628,32 +628,24 @@ public:
                     // 找到最新的、对所有活跃事务都"存活可见"的已提交版本的索引；
                     // 该版本之前的所有旧版本对任意活跃事务都不可见（被该基线版本
                     // 直接覆盖），可以安全删除。
-                    // 【C 修复】基线版本必须满足：
-                    //   1) create_ts != INVALID_TS（未提交版本不能作为基线）；
-                    //   2) create_ts < watermark（否则部分活跃事务的 start_ts 更小，看不到它）；
-                    //   3) delete_ts == INVALID_TS（未被提交删除）。若基线版本已提交删除，
-                    //      对 start_ts >= delete_ts 的活跃读者它不可见，读者会沿链向下找
-                    //      更旧的版本——而它们已被清除 → 返回 0 行（NewOrder stock lookup
-                    //      期望恰好 1 行失败）。故已提交删除的版本必须跳过，基线前移到
-                    //      更旧的存活版本（或 keep_from=-1 什么都不删，保守安全）。
-                    int keep_from = -1;  // -1 表示还没找到
+                    // 【修复2】裁剪规则（与 gc_one_rid 一致，对齐参考库 GarbageCollection）：
+                    // 只按删除时间戳判断：历史层（已提交删除）若 delete_ts <= watermark，
+                    // 则删除早于所有活跃事务快照，对任意活跃读者不可见 → 可删；
+                    // 最新存活层（delete_ts == INVALID，当前行身份）、未提交层、
+                    // 以及 delete_ts > watermark 的历史层（活跃读者仍可见）必须保留。
+                    // 旧逻辑要求"存活版本 create_ts < watermark"作基线才裁剪，热点行
+                    // 最新存活层总是比 watermark 新 → 永不满足 → 链长无界增长。
+                    int keep_from = (int)versions.size();  // 删除 [0, keep_from)
                     for (int i = (int)versions.size() - 1; i >= 0; --i) {
                         const auto& ver = versions[i];
-                        if (ver.create_ts == INVALID_TS) continue;       // 未提交，跳过
-                        if (ver.create_ts >= min_active_start_ts) continue;  // 近期提交，跳过
-                        if (ver.delete_ts != INVALID_TS) continue;       // 已提交删除，跳过（见上）
-                        keep_from = i;  // 保留这条及之后的版本
-                        break;
+                        if (ver.create_ts == INVALID_TS) { keep_from = i; break; }    // 未提交层：保留
+                        if (ver.delete_ts == INVALID_TS) { keep_from = i; continue; } // 最新存活层：保留
+                        if (ver.delete_ts > min_active_start_ts) { keep_from = i; break; } // 读者仍可见
+                        // delete_ts <= watermark：对所有活跃读者不可见，可删
                     }
-
                     if (keep_from > 0) {
                         // 删除 keep_from 之前的所有旧版本
                         versions.erase(versions.begin(), versions.begin() + keep_from);
-                    } else if (keep_from == 0) {
-                        // 第一条就是最旧的可见版本，之前没有更旧的，什么都不删
-                    } else {
-                        // keep_from == -1：所有版本都是未提交，或所有版本的 create_ts >= min_ts
-                        // 什么都不删
                     }
 
                     // 额外清理：如果版本链只有已提交删除的版本，且对所有活跃事务不可见，
@@ -757,19 +749,24 @@ public:
             return;
         }
 
-        // 找到最新的、对所有活跃事务都"存活可见"的已提交版本的索引；
-        // 该版本之前的所有旧版本都可以安全删除。
-        // 【C 修复】与 gc_versions 相同：基线版本必须未提交删除（delete_ts == INVALID_TS）。
-        // 已提交删除的版本对 start_ts >= delete_ts 的活跃读者不可见，以其为基线会把
-        // 更旧的存活版本误删 → 读者 0 行。
-        int keep_from = -1;
+        // 【修复2】裁剪规则（对齐参考库 GarbageCollection：直接删除"已提交且已结束
+        // （end_ts <= 水位）"的版本，不要求存活层旧于水位）：
+        // 链上最新一层"存活"（delete_ts == INVALID，当前行身份，必须保留），
+        // 其余为历史层（被后续 UPDATE/DELETE 覆盖，delete_ts 已提交）。
+        // 历史层可删当且仅当 delete_ts <= min_ts：删除早于所有活跃事务快照，
+        // 任意 start_ts >= min_ts 的读者都看不到它。delete_ts > min_ts 的历史层
+        // 仍有活跃读者可见，必须保留。未提交层必须保留（写者可能仍在/将提交）。
+        // 旧 keep_from 逻辑要求"存活版本 create_ts < watermark"作基线才裁剪，
+        // 但热点行最新存活层总是比 watermark（最老活跃事务 start_ts）新 → 永不
+        // 满足 → 链长 = 累计写入（版本链只增不减）。本规则只按删除时间戳判断，
+        // 热点行历史层在删除早于水位后立即被回收，链长有界。
+        int keep_from = (int)versions.size();  // 删除 [0, keep_from)
         for (int i = (int)versions.size() - 1; i >= 0; --i) {
             const auto& ver = versions[i];
-            if (ver.create_ts == INVALID_TS) continue;          // 未提交，跳过
-            if (ver.create_ts >= min_ts) continue;              // 近期提交，跳过
-            if (ver.delete_ts != INVALID_TS) continue;          // 已提交删除，跳过（见上）
-            keep_from = i;
-            break;
+            if (ver.create_ts == INVALID_TS) { keep_from = i; break; }    // 未提交层：保留它及之前
+            if (ver.delete_ts == INVALID_TS) { keep_from = i; continue; } // 最新存活层：保留，继续向前检查历史
+            if (ver.delete_ts > min_ts) { keep_from = i; break; }         // 活跃读者仍可见：保留它及之前
+            // delete_ts <= min_ts：对所有活跃读者不可见，可删（keep_from 留给更前的保留层）
         }
         if (keep_from > 0) {
             versions.erase(versions.begin(), versions.begin() + keep_from);
