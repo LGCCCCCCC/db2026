@@ -38,6 +38,7 @@ class IndexScanExecutor : public AbstractExecutor {
     std::vector<ColMeta> cols_;                 // 需要读取的字段
     size_t len_;                                // 选取出来的一条记录的长度
     IndexMeta& index_meta_;                     // index scan涉及到的索引元数据
+    bool all_eq_{false};                        // Part 2（修复 A）：每个索引列恰好一个 OP_EQ 值条件
     
     Rid rid_;
     std::unique_ptr<IxScan> scan_;
@@ -181,6 +182,21 @@ class IndexScanExecutor : public AbstractExecutor {
         // 获取索引句柄
         const auto index_name = sm_manager_->get_ix_manager()->get_index_name(tab_name_, index_col_names_);
         ih_ = sm_manager_->ihs_[index_name].get();
+
+        // Part 2（修复 A）：all_eq 判定。每个索引列都恰好被一个"本表列 == 常量"
+        // 的条件覆盖（列与列比较 / 非 EQ 条件不算覆盖）。满足时索引范围退化为单点
+        // （或同键多行），若本表又无未稳定登记集合，索引即对当前快照权威，
+        // build_extra_records 可安全跳过（避免每次点查 O(全表脏行) 的补充扫描）。
+        all_eq_ = true;
+        for (const auto& icol : index_meta_.cols) {
+            bool covered = false;
+            for (const auto& cond : conds_) {
+                if (cond.op != OP_EQ || !cond.is_rhs_val) continue;
+                if (cond.lhs_col.tab_name != tab_name_) continue;
+                if (cond.lhs_col.col_name == icol.name) { covered = true; break; }
+            }
+            if (!covered) { all_eq_ = false; break; }
+        }
     }
 
     // ========== MVCC 和 SSI 辅助函数 ==========
@@ -207,6 +223,16 @@ class IndexScanExecutor : public AbstractExecutor {
         extra_idx_ = 0;
         if (context_ == nullptr || context_->mvcc_mgr_ == nullptr || context_->txn_ == nullptr) return;
         if (!is_mvcc_level(context_->txn_->get_isolation_level())) return;
+
+        // Part 2（修复 A）：all_eq 点查快速出口。
+        // all_eq_ 已保证"每个索引列恰有一个 EQ 值条件"，索引范围退化为单点；
+        // table_has_unsettled_entries 为 false 保证本表无"被并发删除/改键但对当前
+        // 快照仍可见"的行（dirty_rids_/deleted_rids_ 均为空）。两者兼得 ⇒ 索引对
+        // 当前快照完全权威，补充扫描必为空集，直接返回。
+        // 保守性：非 all_eq / 存在未稳定登记 / 非 MVCC 路径均走原补充扫描，行为不变。
+        if (all_eq_ && !context_->mvcc_mgr_->table_has_unsettled_entries(tab_name_)) {
+            return;
+        }
 
         // 谓词匹配器：只让满足本次扫描谓词的 MVCC 可见版本进入候选（在做 I/O 前过滤）。
         // 补充扫描本就只需要“谓词命中且索引流漏掉”的行；对热点更新表的点查，

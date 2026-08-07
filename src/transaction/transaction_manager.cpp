@@ -131,6 +131,15 @@ void TransactionManager::commit(Transaction* txn, LogManager* log_manager) {
     // 每次 commit 越慢的累积性开销）。GC 只回收 commit_ts <= watermark 的批次，
     // watermark 由 Watermark 保守下界保证只增不减，锁外执行不会误收仍在快照期内的版本。
     mvcc_manager_.gc_retired_versions();
+
+    // Part 1（修复 A）：水位化收敛 dirty/deleted 登记集合（预算制，锁外执行）。
+    // dirty_rids_/deleted_rids_ 的惰性剪枝只发生在"某次补充扫描恰好访问该行"时，
+    // 冷行更新后若不再被查询访问，登记永不收敛 → 集合膨胀到全表近期写入行数，
+    // 使每次 all_eq 点查的补充扫描退化为 O(全表脏行)（云端 500 万行 stock 瓶颈）。
+    // 这里按当前 watermark 批量剔除"已稳定"（settled）的登记；watermark 未前进时
+    // 函数内部门控跳过，预算耗尽时下个 commit 继续，单次 commit 开销有界。
+    mvcc_manager_.sweep_unsettled_sets(running_txns_.GetWatermark(),
+                                       MvccManager::kSweepBudgetPerCall);
     
     // 释放所有锁
     auto lock_set = txn->get_lock_set();

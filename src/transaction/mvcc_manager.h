@@ -87,6 +87,10 @@ struct RidCompare {
 class MvccManager {
 public:
     static constexpr size_t kVersionShardCount = 64;   // B3-1 分片数
+    // Part 1（修复 A）：每次 commit 收敛"未稳定登记集合"时最多访问的登记行数。
+    // 预算制保证单次 commit 的 GC 开销有界（4096 行 × 每行 O(链长)），
+    // 未完成的残留留待后续 commit 继续，稳态下脏集合收敛到 O(在途写入)。
+    static constexpr size_t kSweepBudgetPerCall = 4096;
 
     // 每个分片持有：该分片路由到的版本链 + 删除/脏行登记，锁粒度为单分片
     struct VersionShard {
@@ -755,6 +759,113 @@ public:
         }
     }
 
+    // ========== 未稳定登记集合的水位化收敛（Part 1，修复 A）==========
+    // dirty_rids_/deleted_rids_ 的惰性剪枝只发生在"某次扫描恰好访问该行"时：
+    // 冷行更新后若再不被任何查询访问，其登记永不收敛 → 集合膨胀到全表近期写入行数，
+    // 使每次点查的补充扫描退化为 O(全表脏行)（云端 500 万行 stock 下的规模化瓶颈）。
+    // 本函数在 commit 路径按 watermark 批量剔除"已稳定"（settled）的登记：
+    // settle 判据与惰性剪枝逐字节一致（chain_all_settled_before），已稳定的行对
+    // 任意活跃快照不可见，因此剔除不影响任何可见结果（保守正确）。
+    // 预算制（kSweepBudgetPerCall）限制单次开销；watermark 单调不减，未前进时
+    // 无新增可收割行，函数内部门控跳过。全部处理完才推进 last_sweep_watermark_，
+    // 预算耗尽时下个 commit 继续（ceil(脏行/预算) 次内收敛）。
+    void sweep_unsettled_sets(timestamp_t watermark, size_t budget) {
+        if (watermark == INVALID_TS) return;   // 无活跃事务：保守跳过（与惰性剪枝一致）
+        if (budget == 0) return;
+        timestamp_t last = last_sweep_watermark_.load(std::memory_order_acquire);
+        if (watermark <= last) return;         // watermark 未前进，无新增可收割行
+        bool expected = false;
+        if (!sweep_running_.compare_exchange_strong(expected, true)) return;  // 防重入
+        struct SweepFlagGuard {
+            std::atomic<bool>* f;
+            ~SweepFlagGuard() { f->store(false); }
+        } flag_guard{&sweep_running_};
+
+        size_t visited = 0;
+        bool budget_exhausted = false;
+        for (auto& shard : shards_) {
+            if (budget_exhausted) break;
+            std::lock_guard<std::mutex> lock(shard.latch);
+
+            // --- dirty_rids：剔除链为空或已稳定的行 ---
+            for (auto dit = shard.dirty_rids.begin(); dit != shard.dirty_rids.end(); ) {
+                auto it = shard.store.find(dit->first);
+                auto& dirty_set = dit->second;
+                for (auto rit = dirty_set.begin(); rit != dirty_set.end(); ) {
+                    if (visited >= budget) { budget_exhausted = true; break; }
+                    ++visited;  // 预算按"行"计（与惰性剪枝一致：一行一次 settle 判定）
+                    const Rid& rid = *rit;
+                    if (it == shard.store.end()) { rit = dirty_set.erase(rit); continue; }
+                    auto rid_it = it->second.find(rid);
+                    if (rid_it == it->second.end() || rid_it->second.empty()) {
+                        rit = dirty_set.erase(rit);  // 版本链已被清理
+                        continue;
+                    }
+                    if (chain_all_settled_before(rid_it->second, watermark)) {
+                        rit = dirty_set.erase(rit);  // 已稳定：对所有活跃快照不可见
+                        continue;
+                    }
+                    ++rit;
+                }
+                if (budget_exhausted) break;
+                if (dirty_set.empty()) dit = shard.dirty_rids.erase(dit);
+                else ++dit;
+            }
+            if (budget_exhausted) break;
+
+            // --- deleted_rids：剔除链为空或删除已稳定（水位前提交）的行 ---
+            for (auto det = shard.deleted_rids.begin(); det != shard.deleted_rids.end(); ) {
+                auto it = shard.store.find(det->first);
+                auto& del_set = det->second;
+                for (auto rit = del_set.begin(); rit != del_set.end(); ) {
+                    if (visited >= budget) { budget_exhausted = true; break; }
+                    ++visited;
+                    const Rid& rid = *rit;
+                    if (it == shard.store.end()) { rit = del_set.erase(rit); continue; }
+                    auto rid_it = it->second.find(rid);
+                    if (rid_it == it->second.end() || rid_it->second.empty()) {
+                        rit = del_set.erase(rit);  // 版本链已被清理
+                        continue;
+                    }
+                    if (chain_all_settled_before(rid_it->second, watermark)) {
+                        rit = del_set.erase(rit);  // 删除已在水位前提交，对所有活跃快照不可见
+                        continue;
+                    }
+                    ++rit;
+                }
+                if (budget_exhausted) break;
+                if (del_set.empty()) det = shard.deleted_rids.erase(det);
+                else ++det;
+            }
+        }
+
+        // 全部处理完（预算未耗尽）才推进水位标记；否则下个 commit 继续收割
+        if (!budget_exhausted) {
+            last_sweep_watermark_.store(watermark, std::memory_order_release);
+        }
+    }
+
+    // ========== 未稳定登记集合快速检查（Part 2，修复 A）==========
+    // 仅查"空/非空"不遍历内容（O(64 分片锁)）；登记集合由 sweep_unsettled_sets 收敛。
+    // 返回 false ⇒ 本表当前无任何未稳定版本链 ⇒ 不存在"被并发删除/改键但对活跃快照
+    // 仍可见"的行 ⇒ 对任意活跃快照，索引条目即为该键的全部可见行 ⇒ all_eq 点查可
+    // 跳过补充扫描（索引 O(log n) + 逐候选 get_mvcc_record 可见性判定）。
+    bool table_has_unsettled_entries(const std::string& tab_name) {
+        for (auto& shard : shards_) {
+            std::lock_guard<std::mutex> lock(shard.latch);
+            auto dit = shard.dirty_rids.find(tab_name);
+            if (dit != shard.dirty_rids.end() && !dit->second.empty()) return true;
+            auto det = shard.deleted_rids.find(tab_name);
+            if (det != shard.deleted_rids.end() && !det->second.empty()) return true;
+        }
+        return false;
+    }
+
+    // 上次 sweep 完成时的 watermark（供调用方/日志观测）
+    timestamp_t last_sweep_watermark() const {
+        return last_sweep_watermark_.load(std::memory_order_acquire);
+    }
+
     // ABORT: 撤销事务的所有版本修改，使用反向索引快速定位
     // B3-1：先取出反向索引（独立锁），再逐个 (表,rid) 路由分片锁处理。
     void abort_versions(txn_id_t txn_id) {
@@ -1266,4 +1377,13 @@ private:
     mutable std::mutex retired_latch_;
     std::map<timestamp_t, std::vector<std::pair<std::string, Rid>>> retired_versions_;
     std::atomic<bool> gc_running_{false};   // GC 防重入（对齐参考 try_to_lock）
+
+    // ========== 未稳定登记集合的水位化收敛（Part 1/2，修复 A）==========
+    // sweep_running_：sweep 防重入（与 gc_running_ 同模式，多提交线程并发触发时
+    // 只让一个线程执行，其余直接返回）。
+    // last_sweep_watermark_：上次"完整完成一轮 sweep（预算未耗尽）"时的 watermark。
+    // 单调不减；仅当 watermark 前进时才值得再扫（函数内部门控跳过，避免无谓的
+    // 64 分片加锁遍历）。基准值为 0：任何 >0 的 watermark 都能触发首轮 sweep。
+    std::atomic<bool> sweep_running_{false};
+    std::atomic<timestamp_t> last_sweep_watermark_{0};
 };
