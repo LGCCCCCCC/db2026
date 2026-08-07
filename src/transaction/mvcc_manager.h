@@ -384,90 +384,177 @@ public:
             return true;
         }
 
-        // 从最新版本向旧版本检查写写冲突
-        for (int i = (int)versions.size() - 1; i >= 0; i--) {
-            auto& ver = versions[i];
+        // =====================================================================
+        // O(1) 快速路径：只检查链尾（对齐参考库 check_write_conflict，2026-08-07）
+        // ---------------------------------------------------------------------
+        // 参考库（rmdb-newwww）对 UPDATE/DELETE 的写写冲突只检查版本链【链尾】+
+        // write_owner_ 注册表，从不全链遍历：链尾即该行的最新写入状态，中间历史
+        // 版本不参与并发冲突判定（已提交且 ≤ start_ts 的旧层对本事务快照可见，
+        // 更新它们只会在链尾新增版本，不会构成 SI 写写冲突）。
+        // 我们以"行锁（同 rid 物理写串行）+ 活跃快照"等价覆盖 write_owner_ 的
+        // 活跃写者判定（作者提交后其层已带有效时间戳、abort 后已被清理，活跃
+        // 判定即回落到链尾时间戳比较），因此正常并发路径只需判定链尾。
+        // 无法 O(1) 决断的罕见状态（abort 残留层、链尾为已提交删除层、自己已
+        // 标记删除的中间层）回退 scan_all()（即原全链逻辑），语义零变化。
+        // 消除"每次 UPDATE 遍历 O(链长)"对热点行（warehouse/district/stock）的
+        // 线性放大 —— 云端 Payment EXEC_BATCH 60s 超时（CPU ~190% 忙转）的根因方向。
+        // =====================================================================
+        auto& tail = versions.back();
 
-            // 跳过自己创建后又自己删除的版本（同一事务内多次 UPDATE 的中间版本）
-            if (ver.created_by == txn_id && ver.deleted_by == txn_id) {
-                continue;
-            }
-
-            // 自己创建的且尚未删除的版本 —— 标记删除即可（同一事务内再次 UPDATE）
-            if (ver.created_by == txn_id && ver.deleted_by == INVALID_TXN_ID) {
-                ver.deleted_by = txn_id;
-                shard.deleted_rids[tab_name].insert(rid);
-                return true;
-            }
-
-            // 跳过已被其他事务提交删除的版本，但需要检测冲突
-            if (ver.deleted_by != INVALID_TXN_ID && ver.deleted_by != txn_id) {
-                if (is_active_realtime(ver.deleted_by)) {
-                    // 其他活跃事务正在删除该记录 → 写写冲突
-                    // 采用 No-Wait 死锁预防策略：写请求被拒绝则立即中止当前事务
-                    return ww_conflict_abort(txn_id);
-                }
-                // 删除者已不活跃或正在 aborting：检查是否真的提交了
-                if (ver.delete_ts == INVALID_TS) {
-                    // 删除者已 abort（未提交的删除，但删除者已不活跃）
-                    // 该删除标记等价于不存在，清除后按正常版本处理
-                    ver.deleted_by = INVALID_TXN_ID;
-                    // 不 continue，落到下面的正常版本逻辑
-                } else {
-                    // 其他事务已提交删除：检查删除是否在本事务开始之后发生（含边界）
-                    if (ver.delete_ts > start_ts) {
-                        return ww_conflict_abort(txn_id);
-                    }
-                    // 检查该删除事务是否在本事务开始时还活跃（后来提交了）
-                    if (active_at_begin.count(ver.deleted_by)) {
-                        return ww_conflict_abort(txn_id);
-                    }
-                    continue;  // 已提交且在本事务快照之前的删除，跳过
-                }
-            }
-
-            // 其他事务创建的版本：检查活跃性（实时）
-            if (ver.created_by != INVALID_TXN_ID && ver.created_by != txn_id &&
-                is_active_realtime(ver.created_by)) {
-                // 另一个活跃事务未提交的写入 → 写写冲突
-                return ww_conflict_abort(txn_id);
-            }
-
-            // 如果版本未提交（create_ts==INVALID）且创建者已不活跃，说明创建者已 abort
-            // 该版本等价于不存在，跳过继续检查旧版本
-            if (ver.create_ts == INVALID_TS && ver.created_by != INVALID_TXN_ID &&
-                ver.created_by != txn_id && !is_active_realtime(ver.created_by)) {
-                continue;  // 已 abort 的事务的未提交版本，跳过
-            }
-
-            // 已提交版本：检查是否在本事务开始之后提交（或同时提交）
-            if (ver.create_ts != INVALID_TS && ver.create_ts != 0 && ver.create_ts > start_ts) {
-                return ww_conflict_abort(txn_id);
-            }
-
-            // active_at_begin：开始时活跃、之后提交（create_ts 必须有效才是真的提交）
-            if (ver.created_by != INVALID_TXN_ID &&
-                ver.create_ts != INVALID_TS &&
-                active_at_begin.count(ver.created_by) &&
-                !is_active_realtime(ver.created_by)) {
-                return ww_conflict_abort(txn_id);
-            }
-
-            // 无冲突，标记删除
-            ver.deleted_by = txn_id;
-            // 维护反向索引（该版本由其他事务创建，deleted_by 是本事务）
-            {
+        // 标记链尾被本事务删除。register_undo=true 时登记 txn_versions_（供 abort
+        // 撤销删除标记）；仅链尾由其他事务创建/占位层需要登记（与原文语义一致：
+        // 自己创建的层在 create_version 时已登记过本 (tab,rid)，无需重复登记）。
+        auto mark_tail = [&](bool register_undo) {
+            tail.deleted_by = txn_id;
+            if (register_undo) {
                 std::lock_guard<std::mutex> tl(txn_versions_latch_);
                 txn_versions_[txn_id].emplace_back(tab_name, rid);
             }
             shard.deleted_rids[tab_name].insert(rid);
+        };
+
+        // 全链回退：原实现（从链尾向旧版本遍历），仅在快速路径无法决断时执行。
+        // 与原实现的唯一差异：标记他人创建/占位层删除时登记 txn_versions_，
+        // 与 O(1) 快速路径保持一致（供 abort 撤销删除标记、commit 发布删除时间戳）。
+        auto scan_all = [&]() -> bool {
+            for (int i = (int)versions.size() - 1; i >= 0; i--) {
+                auto& ver = versions[i];
+
+                // 跳过自己创建后又自己删除的版本（同一事务内多次 UPDATE 的中间版本）
+                if (ver.created_by == txn_id && ver.deleted_by == txn_id) {
+                    continue;
+                }
+
+                // 自己创建的且尚未删除的版本 —— 标记删除即可（同一事务内再次 UPDATE）
+                if (ver.created_by == txn_id && ver.deleted_by == INVALID_TXN_ID) {
+                    ver.deleted_by = txn_id;
+                    shard.deleted_rids[tab_name].insert(rid);
+                    return true;
+                }
+
+                // 跳过已被其他事务提交删除的版本，但需要检测冲突
+                if (ver.deleted_by != INVALID_TXN_ID && ver.deleted_by != txn_id) {
+                    if (is_active_realtime(ver.deleted_by)) {
+                        // 其他活跃事务正在删除该记录 → 写写冲突
+                        return ww_conflict_abort(txn_id);
+                    }
+                    if (ver.delete_ts == INVALID_TS) {
+                        // 删除者已 abort（未提交的删除，但删除者已不活跃）：等价于不存在
+                        ver.deleted_by = INVALID_TXN_ID;
+                    } else {
+                        if (ver.delete_ts > start_ts) {
+                            return ww_conflict_abort(txn_id);
+                        }
+                        if (active_at_begin.count(ver.deleted_by)) {
+                            return ww_conflict_abort(txn_id);
+                        }
+                        continue;  // 已提交且在本事务快照之前的删除，跳过
+                    }
+                }
+
+                // 其他事务创建的版本：检查活跃性（实时）
+                if (ver.created_by != INVALID_TXN_ID && ver.created_by != txn_id &&
+                    is_active_realtime(ver.created_by)) {
+                    return ww_conflict_abort(txn_id);
+                }
+
+                // 未提交且创建者已不活跃（abort 残留）→ 等价于不存在，跳过
+                if (ver.create_ts == INVALID_TS && ver.created_by != INVALID_TXN_ID &&
+                    ver.created_by != txn_id && !is_active_realtime(ver.created_by)) {
+                    continue;
+                }
+
+                // 已提交版本：检查是否在本事务开始之后提交
+                if (ver.create_ts != INVALID_TS && ver.create_ts != 0 && ver.create_ts > start_ts) {
+                    return ww_conflict_abort(txn_id);
+                }
+
+                // 已提交但创建者在本事务开始时仍活跃（本事务快照后提交）→ 冲突
+                if (ver.created_by != INVALID_TXN_ID && ver.created_by != txn_id &&
+                    active_at_begin.count(ver.created_by)) {
+                    return ww_conflict_abort(txn_id);
+                }
+
+                // 该版本对本事务快照可见且无冲突 → 标记删除。
+                // 与原实现一致：由本事务创建之外的层需要登记 undo（供 abort 撤销标记）。
+                ver.deleted_by = txn_id;
+                if (ver.created_by != txn_id) {
+                    std::lock_guard<std::mutex> tl(txn_versions_latch_);
+                    txn_versions_[txn_id].emplace_back(tab_name, rid);
+                }
+                shard.deleted_rids[tab_name].insert(rid);
+                return true;
+            }
+            // 链上所有版本都不可见/被跳过 → 无冲突（与快速路径兜底一致）
+            return true;
+        };
+
+        // ---- 阶段一：O(1) 链尾写写冲突判定（对齐参考库 check_write_conflict）----
+        // 参考库对链尾的判定（tm.cpp）：
+        //   latest.creator != me && (!begin_committed || begin_ts > start_ts) → 冲突；
+        //   latest.deleter != INVALID && latest.deleter != me &&
+        //       (!end_committed || end_ts > start_ts) → 冲突。
+        // 其中 begin_committed/end_committed 对应我们的"create_ts/delete_ts 是否有效"，
+        // begin_ts/end_ts 对应 create_ts/delete_ts。我们以"活跃快照 + 时间戳 + 快照活跃集"
+        // 等价翻译；无法 O(1) 决断的罕见状态回退 scan_all()（上述全链原实现）。
+        const txn_id_t tail_creator = tail.created_by;
+        const txn_id_t tail_deleter = tail.deleted_by;
+
+        // 1) 自己创建且未被自己删除：直接标记删除（无需登记 undo，create_version 已登记）
+        if (tail_creator == txn_id && tail_deleter == INVALID_TXN_ID) {
+            mark_tail(false);
             return true;
         }
 
-        // 版本链中没有可标记的版本（全是自己删的中间版本或已 abort 的版本）
-        // 此时需要标记最后一个存活的版本（版本链底部的已提交旧版本）
-        // 如果走到这里说明版本链中全是自己操作的记录，无冲突
-        return true;
+        // 2) 自己创建后又自己删除（同一事务内多次改写的中间层）：回退全链
+        if (tail_creator == txn_id && tail_deleter == txn_id) {
+            return scan_all();
+        }
+
+        // 3) 链尾由其他事务创建：
+        if (tail_creator != INVALID_TXN_ID) {
+            // 创建者仍活跃（未提交的并发创建）→ 写写冲突
+            if (is_active_realtime(tail_creator)) {
+                return ww_conflict_abort(txn_id);
+            }
+            // 创建未提交但创建者已不活跃（abort 残留）→ 等价于不存在，回退全链
+            if (tail.create_ts == INVALID_TS) {
+                return scan_all();
+            }
+            // 创建提交于本事务快照之后 → 冲突（链尾对本快照不可见，不能覆写）
+            if (tail.create_ts > start_ts || active_at_begin.count(tail_creator)) {
+                return ww_conflict_abort(txn_id);
+            }
+        }
+        // 到此：链尾创建对本快照可见（占位层 create_ts==0 或已提交 ≤ start_ts 且创建者
+        // 快照前提交）——即"当前行身份"成立，再检查删除标记。
+
+        // 4) 未被任何事务标记删除 → 直接标记删除（占位/他人创建的版本需登记 undo）
+        if (tail_deleter == INVALID_TXN_ID) {
+            mark_tail(tail_creator != txn_id);
+            return true;
+        }
+
+        // 5) 自己已标记删除（罕见：DELETE 后同事务再写同一物理行）→ 回退全链
+        if (tail_deleter == txn_id) {
+            return scan_all();
+        }
+
+        // 6) 删除者是其他事务：
+        //    删除者仍活跃（未提交的并发删除）→ 写写冲突
+        if (is_active_realtime(tail_deleter)) {
+            return ww_conflict_abort(txn_id);
+        }
+        //    删除未提交但删除者已不活跃（abort 残留）→ 回退全链（scan_all 清理残留标记）
+        if (tail.delete_ts == INVALID_TS) {
+            return scan_all();
+        }
+        //    删除提交于本事务快照之后 → 冲突
+        if (tail.delete_ts > start_ts || active_at_begin.count(tail_deleter)) {
+            return ww_conflict_abort(txn_id);
+        }
+        //    已提交且在本事务快照之前 → 当前行对本快照不可见，回退全链找更旧可见层
+        return scan_all();
     }
 
     /**
