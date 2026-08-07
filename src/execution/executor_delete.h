@@ -42,33 +42,19 @@ class DeleteExecutor : public AbstractExecutor {
 
     std::unique_ptr<RmRecord> Next() override {
         for (auto &rid : rids_) {
-            // 写路径串行化：对要删除的记录加行级排他锁。
-            // 非 MVCC 模式沿用 2PL（wait-die 阻塞等待）；MVCC 模式使用 No-Wait 版本
-            // （冲突即 abort 重试，绝不阻塞，避免 g_execute_mutex 下的环状死锁）。
-            // MVCC 加锁与 mark_delete 的写写冲突检测互补：锁保证同一行的物理写
-            // 串行化，使恢复期 undo 的 pre-image 永远是新鲜已提交值（对齐参考代码）。
-            if (context_ != nullptr && context_->txn_ != nullptr && context_->lock_mgr_ != nullptr) {
+            // 写路径并发控制：MVCC 模式【不】取 LockManager 行锁（对齐参考实现
+            // rmdb-newwww —— DELETE 与 UPDATE 一致，只做 visible_record →
+            // check_write_conflict → register_delete，全程无行锁、无退避、无排队）。
+            // mark_delete 的 O(1) 链尾写写冲突检测已保证同一 rid 并发写至多一个事务
+            // 成功（冲突即 abort，零阻塞），物理写由此串行化；abort 回滚有 WriteRecord
+            // post-image 的 first-committer-wins 保护，无需行锁兜底。
+            // 行锁的 nowait_retry（200ms 退避）+ 2PL 跨 batch 持有会让热点行
+            // 每笔事务被串行化，是云端 Payment EXEC_BATCH 60s 超时的根因方向。
+            // 非 MVCC 模式（2PL wait-die）沿用原行锁路径。
+            if (context_ != nullptr && context_->txn_ != nullptr && context_->lock_mgr_ != nullptr &&
+                !is_mvcc_level(context_->txn_->get_isolation_level())) {
                 int tab_fd = fh_->GetFd();
-                if (is_mvcc_level(context_->txn_->get_isolation_level())) {
-                    if (context_->row_lock_wait_) {
-                        // 并行档：有限退避重试吸收热点行瞬时竞争；超时仍失败则 abort。
-                        if (!context_->lock_mgr_->lock_exclusive_on_record_nowait_retry(
-                                context_->txn_, rid, tab_fd)) {
-                            throw TransactionAbortException(context_->txn_->get_transaction_id(),
-                                                            AbortReason::DEADLOCK_PREVENTION);
-                        }
-                    } else {
-                        // 串行档/2PL（持 g_execute_mutex）：必须 No-Wait 立即失败，
-                        // 否则等待会阻塞持锁者提交形成语句级死锁窗口。
-                        if (!context_->lock_mgr_->lock_exclusive_on_record_nowait(
-                                context_->txn_, rid, tab_fd)) {
-                            throw TransactionAbortException(context_->txn_->get_transaction_id(),
-                                                            AbortReason::DEADLOCK_PREVENTION);
-                        }
-                    }
-                } else {
-                    context_->lock_mgr_->lock_exclusive_on_record(context_->txn_, rid, tab_fd);
-                }
+                context_->lock_mgr_->lock_exclusive_on_record(context_->txn_, rid, tab_fd);
             }
 
             // MVCC 可见性检查：先确认该记录对当前事务可见

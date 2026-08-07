@@ -1458,7 +1458,8 @@ static bool handle_exec_batch(int fd, const std::string &payload, uint8_t flags,
     // 仅在【本 batch 开启了新事务】时预留（sess.txn_id 进入本 batch 前为 INVALID）。
     // 对本 batch 中"命中可写表且带 WHERE 等值 key"的操作，按 (表名 + key 参数值) 算行级
     // 意向 key，在【不持 g_execute_mutex】的情况下按全局序 No-Wait 抢占，然后才执行首个
-    // operation（含 BEGIN 取快照）。意向随事务保持，事务结束时释放。
+    // operation（含 BEGIN 取快照）。意向仅在本 batch 内持有，batch 结束时立即释放
+    // （见文件尾部释放点，不跨 batch 保留）。
     // 任一 key 已被其他事务持有 → 立即在 BEGIN 前中止（零 SQL 执行代价），tester 重试；
     // 对齐参考实现 rmdb-guan-final_2 的 try_acquire_write_intents。绝不阻塞——阻塞排队
     // （10s × 多 key）在云端正式数据下会突破 60s 响应截止，且超时跳过意向会退化为
@@ -1570,12 +1571,14 @@ static bool handle_exec_batch(int fd, const std::string &payload, uint8_t flags,
               << " result_count=" << result_count
               << " elapsed_ms=" << batch_elapsed_ms() << std::endl;
 
-    // 写意向释放（路线 A）：若事务已结束（COMMIT/ABORT 后 sess.txn_id 归 INVALID，
-    // 或本 batch 内隐式事务已自动提交），释放本会话持有的全部意向；否则（BEGIN 后
-    // 事务仍活动、跨到下一个 batch）保留意向直到结束。
-    if (sess.txn_id == INVALID_TXN_ID) {
-        release_session_intents(sess);
-    }
+    // 写意向释放（路线 A）：改为在 batch 结束时立即无条件释放，即使 BEGIN 后事务
+    // 仍活动、跨到下一个 batch（COMMIT 在后续 batch）也不再持有意向。
+    // 参考实现 rmdb-newwww 完全没有写意向机制——并发正确性完全由 MVCC mark_delete
+    // 的链尾写写冲突检测保证（冲突即 abort，零阻塞）。原"持有到事务结束"会让热点行
+    // （warehouse/district）意向被单事务占满整个 batch 往返周期，其他客户端在 BEGIN
+    // 前被 No-Wait 拒绝 → 热点区整笔串行化，放大 Payment 60s 超时。
+    // 释放后本事务后续 batch 的写不持意向，跨事务冲突由 mark_delete 兜底。
+    release_session_intents(sess);
 
     // 构造 BATCH_RESULT
     // 字段布局（参照附件A + 参考实现 EncodeBatchResult）：
