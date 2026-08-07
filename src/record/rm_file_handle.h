@@ -16,10 +16,12 @@ See the Mulan PSL v2 for more details. */
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <unordered_set>
 
 #include "bitmap.h"
 #include "common/context.h"
+#include "common/writer_preferred_shared_mutex.h"
 #include "rm_defs.h"
 
 class RmManager;
@@ -54,7 +56,12 @@ class RmFileHandle {
     BufferPoolManager *buffer_pool_manager_;
     int fd_;        // 打开文件后产生的文件句柄
     RmFileHdr file_hdr_;    // 文件头，维护当前表文件的元数据
-    mutable std::mutex latch_;      // 保护并发 insert/delete/update 对 file_hdr_ 和页面的修改
+    // 写者优先共享锁：读路径（get_record/is_record/get_file_hdr）持共享锁并行，
+    // 写路径（insert/delete/update/publish）持排他锁。对齐参考实现
+    // rmdb-newwww 的 RmFileHandle::latch_ —— 同一张表的并发点查不再互为串行。
+    // 锁序（RM.latch_ → version_shard_latch → latch_）与排他时代完全一致，
+    // 仅把读获取从"排他"放宽为"共享"，不改变任何嵌套/顺序关系。
+    mutable WriterPreferredSharedMutex latch_;      // 保护并发 insert/delete/update 对 file_hdr_ 和页面的修改
 
     // 「待发布插入」集合：物理行已写入 slot、但 MVCC 版本链尚未建立的 rid。
     // 这段窗口内该行对外必须不可见，否则并发扫描会走 get_visible_version 的
@@ -84,8 +91,8 @@ class RmFileHandle {
 
     RmFileHdr get_file_hdr() {
         // C1：file_hdr_ 由写路径（insert/delete/update/create_new_page_handle）在
-        // latch_ 内修改，此处无锁读拷贝会与写路径竞争，改为锁内拷贝。
-        std::lock_guard<std::mutex> guard(latch_);
+        // latch_ 内修改，此处无锁读拷贝会与写路径竞争，改为共享锁内拷贝。
+        std::shared_lock<WriterPreferredSharedMutex> guard(latch_);
         return file_hdr_;
     }
     int GetFd() { return fd_; }
@@ -103,8 +110,8 @@ class RmFileHandle {
 
     /* 判断指定位置上是否已经存在一条记录，通过Bitmap来判断 */
     bool is_record(const Rid &rid) const {
-        std::lock_guard<std::mutex> guard(latch_);
-        if (is_pending_nolock(rid)) return false;  // 版本链未建立前视作不存在
+        std::shared_lock<WriterPreferredSharedMutex> guard(latch_);
+        if (is_pending_nolock(rid)) return false;  // 版本链建立前视作不存在
         RmPageHandle page_handle = fetch_page_handle(rid.page_no);
         bool result = Bitmap::is_set(page_handle.bitmap, rid.slot_no);
         buffer_pool_manager_->unpin_page(PageId{fd_, rid.page_no}, false);
@@ -134,7 +141,7 @@ class RmFileHandle {
 
     /* 发布一条 defer_visibility 插入的记录，使其对外可见 */
     void publish_insert(const Rid &rid) {
-        std::lock_guard<std::mutex> guard(latch_);
+        std::lock_guard<WriterPreferredSharedMutex> guard(latch_);
         pending_inserts_.erase(pending_key(rid));
     }
 

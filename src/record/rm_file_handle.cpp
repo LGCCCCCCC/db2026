@@ -37,7 +37,9 @@ std::unique_ptr<RmRecord> RmFileHandle::get_record(const Rid& rid, Context* cont
     // Todo:
     // 1. 获取指定记录所在的page handle
     // 2. 初始化一个指向RmRecord的指针（赋值其内部的data和size）
-    std::lock_guard<std::mutex> guard(latch_);
+    // 共享锁：同一张表的并发点查并行执行（对齐参考实现 get_record 的 shared_lock）。
+    // 只读操作（is_pending_nolock 的 empty/count、fetch+bitmap+memcpy）对并发读者安全。
+    std::shared_lock<WriterPreferredSharedMutex> guard(latch_);
     
     // 版本链尚未建立的插入：对外视作不存在，避免并发扫描脏读未提交插入
     if (is_pending_nolock(rid)) {
@@ -69,7 +71,7 @@ std::unique_ptr<RmRecord> RmFileHandle::get_record(const Rid& rid, Context* cont
  * @return {Rid} 插入的记录的记录号（位置）
  */
 void RmFileHandle::rebuild_file_hdr_from_disk() {
-    std::lock_guard<std::mutex> guard(latch_);
+    std::lock_guard<WriterPreferredSharedMutex> guard(latch_);
     int64_t file_size = disk_manager_->get_file_size(disk_manager_->get_file_name(fd_));
     int actual_num_pages =
         file_size <= 0 ? 1 : static_cast<int>((file_size + PAGE_SIZE - 1) / PAGE_SIZE);
@@ -92,7 +94,7 @@ Rid RmFileHandle::insert_record(char* buf, Context* context,
     // 【MVCC 延迟槽位回收】can_reuse 非空时，跳过那些"物理已空闲但版本链仍被活跃快照需要"
     // 的 slot。这类阻塞是暂时的（水位推进后即可复用），因此只跳过、不把所在页从空闲链摘除，
     // 保证这些空间稍后仍会被重新利用，不会永久泄漏。
-    std::lock_guard<std::mutex> guard(latch_);
+    std::lock_guard<WriterPreferredSharedMutex> guard(latch_);
 
     // 将记录写入指定 slot，并在页满时把该页从空闲链摘除；返回 Rid
     auto finalize = [&](RmPageHandle& page_handle, int page_no, int slot_no,
@@ -166,7 +168,7 @@ Rid RmFileHandle::insert_record(char* buf, Context* context,
  * @param {char*} buf 要插入记录的数据
  */
 void RmFileHandle::insert_record(const Rid& rid, char* buf) {
-    std::lock_guard<std::mutex> guard(latch_);
+    std::lock_guard<WriterPreferredSharedMutex> guard(latch_);
     
     RmPageHandle page_handle = fetch_page_handle(rid.page_no);
     
@@ -197,7 +199,7 @@ void RmFileHandle::delete_record(const Rid& rid, Context* context) {
     // 1. 获取指定记录所在的page handle
     // 2. 更新page_handle.page_hdr中的数据结构
     // 注意考虑删除一条记录后页面未满的情况，需要调用release_page_handle()
-    std::lock_guard<std::mutex> guard(latch_);
+    std::lock_guard<WriterPreferredSharedMutex> guard(latch_);
 
     // 未发布的插入被回滚（唯一键冲突/写写冲突）时会走到这里：一并清除待发布登记
     pending_inserts_.erase(pending_key(rid));
@@ -237,7 +239,7 @@ void RmFileHandle::update_record(const Rid& rid, char* buf, Context* context) {
     // Todo:
     // 1. 获取指定记录所在的page handle
     // 2. 更新记录
-    std::lock_guard<std::mutex> guard(latch_);
+    std::lock_guard<WriterPreferredSharedMutex> guard(latch_);
     
     RmPageHandle page_handle = fetch_page_handle(rid.page_no);
     

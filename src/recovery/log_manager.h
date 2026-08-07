@@ -13,6 +13,9 @@ See the Mulan PSL v2 for more details. */
 #include <mutex>
 #include <vector>
 #include <iostream>
+#include <atomic>
+#include <condition_variable>
+#include <exception>
 #include "log_defs.h"
 #include "common/config.h"
 #include "record/rm_defs.h"
@@ -430,16 +433,17 @@ public:
 /* 日志管理器，负责把日志写入日志缓冲区，以及把日志缓冲区中的内容写入磁盘中 */
 class LogManager {
 public:
-    LogManager(DiskManager* disk_manager) { disk_manager_ = disk_manager; persist_lsn_ = INVALID_LSN; }
-    
+    explicit LogManager(DiskManager* disk_manager) : disk_manager_(disk_manager) {
+        pending_buffer_.reserve(LOG_BUFFER_SIZE);
+        flush_buffer_.reserve(LOG_BUFFER_SIZE);
+    }
+
     lsn_t add_log_to_buffer(LogRecord* log_record);
     void flush_log_to_disk();
-    // B2-2：把日志缓冲区刷到目标 LSN 为止。当前库是单缓冲 append-only：
-    // 只要 target_lsn 尚未持久化（> persist_lsn_），整块写盘即覆盖该 LSN 及之后
-    // 的全部记录（过度刷写但正确）；target 已持久化时直接跳过，实现"驱逐脏页时
-    // 只刷该页对应的日志段"，消除每次驱逐整缓冲 flush 的热点。
-    // 注意：单缓冲语义下"只刷到 target"与"整缓冲刷"等价，因此该接口的收益在于
-    // 已持久化时零开销跳过，而非字节级精确截断。
+    // B2-2：把日志缓冲区刷到目标 LSN 为止（驱逐脏页前调用，WAL-before-page）。
+    // 组提交语义下与 flush_log_to_disk() 等价：flush 会等待 persist_lsn_ 越过
+    // 调用时刻的 last_appended_lsn_（>= target_lsn，LSN 单调递增）；
+    // 目标已持久化时 flush 内部按 persist_lsn_ 早退，零开销跳过。
     void flush_log_to_disk_until(lsn_t target_lsn);
     // B2-2：返回当前已持久化的最大 LSN（供 WAL-safe victim 预判等场景使用）
     lsn_t get_persist_lsn();
@@ -452,20 +456,42 @@ public:
     int write_checkpoint_log();
     // 把日志缓冲区写出并对 WAL 执行 fdatasync（COMMIT 应答前必须调用）。
     // 决赛持久化审计契约：先正字节写入，再同步同一存储对象。
+    // 组提交：内部就是 flush_log_to_disk()（persist_lsn_ 早退 + leader/follower
+    // 共享同一次 fdatasync）。返回时本事务的 commit record（调用前刚 append）
+    // 必已稳定化：target=last_appended_lsn_ >= 本 commit lsn，且 flush 只在
+    // persist_lsn_ >= target 后返回。多笔并发提交共享 leader 的一次 write+fdatasync，
+    // 消除"每笔 commit 各自 fdatasync 持全局 latch_"的串行化（云端 32 连接
+    // 热点写放大下把单批 EXEC_BATCH 拖到 60s 的根因）。
     void flush_and_sync();
+    // 崩溃恢复完成后对齐 LSN 计数：global_lsn_ 从 max_lsn+1 起分配，
+    // last_appended_lsn_/persist_lsn_ 置为 max_lsn，使重启后的 flush 早退判断
+    // 与已持久化日志一致（对齐参考实现 initialize_after_recovery）。
+    void initialize_after_recovery(lsn_t max_lsn) {
+        std::lock_guard<std::mutex> lock(latch_);
+        const lsn_t next = max_lsn == INVALID_LSN ? 0 : max_lsn + 1;
+        global_lsn_.store(next);
+        last_appended_lsn_ = max_lsn;
+        persist_lsn_ = max_lsn;
+    }
 
-    LogBuffer* get_log_buffer() { return &log_buffer_; }
-    
     // 返回当前日志文件已持久化的字节偏移（即下一条日志将写入的位置）
     int get_persist_offset() {
         std::unique_lock<std::mutex> lock(latch_);
-        return disk_manager_->get_log_file_size() + log_buffer_.offset_;
+        return disk_manager_->get_log_file_size() + static_cast<int>(pending_buffer_.size());
     }
 
-private:    
+private:
     std::atomic<lsn_t> global_lsn_{0};  // 全局lsn，递增，用于为每条记录分发lsn
-    std::mutex latch_;                  // 用于对log_buffer_的互斥访问
-    LogBuffer log_buffer_;              // 日志缓冲区
-    lsn_t persist_lsn_;                 // 记录已经持久化到磁盘中的最后一条日志的日志号
+    std::mutex latch_;                  // 保护待刷日志与组提交状态
+    std::condition_variable flush_cv_;
+    // 组提交双缓冲：add_log_to_buffer 只追加 pending_buffer_（不碰磁盘）；
+    // flush 时 leader 把 pending 换入 flush_buffer_ 后在锁外 write+fdatasync，
+    // follower 在 flush_cv_ 上等待共享同一次落盘。
+    std::vector<char> pending_buffer_;
+    std::vector<char> flush_buffer_;
+    lsn_t last_appended_lsn_ = INVALID_LSN;  // 已追加但可能未落盘的最后一条 LSN
+    lsn_t persist_lsn_ = INVALID_LSN;        // 已稳定化到磁盘的最后一条 LSN
+    bool flush_in_progress_ = false;         // 是否有 leader 正在锁外写盘
+    std::exception_ptr flush_error_;         // leader 写盘失败时通知所有等待者
     DiskManager* disk_manager_;
 }; 

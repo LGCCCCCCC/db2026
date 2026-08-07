@@ -35,7 +35,9 @@ void RmScan::next() {
     while (rid_.page_no < file_handle_->file_hdr_.num_pages) {
         RmPageHandle page_handle = file_handle_->fetch_page_handle(rid_.page_no);
         {
-            std::lock_guard<std::mutex> guard(file_handle_->latch_);
+            // latch_ 已改为写者优先共享锁：扫描是只读路径，持共享锁即可
+            // （与 get_record/is_record 一致），写者仍排他进入。
+            std::shared_lock<WriterPreferredSharedMutex> guard(file_handle_->latch_);
             // 锁内重读 num_pages：并发新建页时避免用越界 page_no 构造位图句柄
             if (rid_.page_no >= file_handle_->file_hdr_.num_pages) {
                 file_handle_->buffer_pool_manager_->unpin_page(

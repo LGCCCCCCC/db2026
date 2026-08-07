@@ -547,6 +547,10 @@ int main(int argc, char **argv) {
 
         // recovery database
         recovery->analyze();
+        // 对齐 LogManager 的 LSN 计数：从日志最大 LSN 之后继续分配（对齐参考实现
+        // initialize_after_recovery）。必须在 redo 之前调用——组提交的
+        // persist_lsn_ 早退判断依赖"已持久化 LSN >= 目标"的准确语义。
+        log_manager->initialize_after_recovery(recovery->max_lsn());
         recovery->redo();
         recovery->undo();
 

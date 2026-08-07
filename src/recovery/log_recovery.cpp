@@ -369,6 +369,10 @@ void RecoveryManager::analyze() {
         if (header.log_tid_ > max_txn_id_) {
             max_txn_id_ = header.log_tid_;
         }
+        // 记录日志中出现过的最大 LSN（供重启后对齐 LogManager 的 LSN 计数）
+        if (header.lsn_ > max_lsn_) {
+            max_lsn_ = header.lsn_;
+        }
 
         switch (header.log_type_) {
             case LogType::begin:

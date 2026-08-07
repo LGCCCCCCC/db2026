@@ -51,6 +51,11 @@ public:
     // 用于恢复后推进事务 ID 计数器，避免跨进程重启复用旧 ID 导致误 undo。
     txn_id_t max_txn_id() const { return max_txn_id_; }
 
+    // 日志中出现的最大 LSN（analyze 扫描全日志后可用）。
+    // 用于恢复后对齐 LogManager 的 LSN 计数（initialize_after_recovery），
+    // 避免新日志复用旧 LSN、组提交的 persist_lsn_ 早退判断失效。
+    lsn_t max_lsn() const { return max_lsn_; }
+
 private:
     // 确保记录文件中 target_page_no 对应的页面存在，正确处理 pin/unpin
     void ensure_page_exists(RmFileHandle* fh, int target_page_no);
@@ -87,6 +92,7 @@ private:
     std::set<txn_id_t> undo_list_;       // 未提交事务（需要undo）
     std::vector<LogEntry> log_entries_;   // 所有操作日志条目
     txn_id_t max_txn_id_ = 0;            // 日志中出现的最大事务 ID
+    lsn_t max_lsn_ = INVALID_LSN;        // 日志中出现的最大 LSN
 
     // redo 阶段为已提交 INSERT 占用的 rid（记录文件 fd + page + slot）。
     // 解决纯 key 表（如 new_orders：仅 3 个 int 列）的 slot 复用问题：多个中止
