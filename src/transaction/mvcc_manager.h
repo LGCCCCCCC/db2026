@@ -1312,27 +1312,11 @@ private:
             // 继续向更旧版本查找，而非立即终止整条链。
             continue;
         }
-        // 候选1（防御性回退）：整条链对该快照均不可见。若链上所有层都是
-        // 快照之后的已提交写入（create_ts > start_ts），说明本应存在的链底
-        // 基准层（LOAD 层 / mark_delete 占位层，create_ts==0，参考库由
-        // ensure_version_locked 保证永不缺失）已被 GC 提前裁掉——读者快照
-        // 早于该行全部已提交写入，物理行 = 最新已提交值。返回 0 触发调用方
-        // 按"无版本链"语义回退物理读，避免"恰好 1 行"的索引点查退化为 0 行。
-        // 保守门控（绝不脏读，且不破坏 DELETE 语义）：
-        //   - 存在未提交层（create_ts == INVALID_TS）→ 物理行可能是未提交值，不回退；
-        //   - 存在 create_ts == 0 的保护层 → 保护层仍在链上，其删除可见性已判定
-        //     （DELETE 场景应判不可见），以 -1 为准，不回退；
-        //   - 存在 create_ts <= start_ts 的已提交层 → 行对快照的可见性本应由该层
-        //     决定（删除可见即行已删除），以 -1 为准，不回退。
-        bool snapshot_before_all_commits = true;
-        for (const auto& ver : versions) {
-            if (ver.create_ts == INVALID_TS || ver.create_ts == 0 || ver.create_ts <= start_ts) {
-                snapshot_before_all_commits = false;
-                break;
-            }
-        }
-        if (snapshot_before_all_commits) return 0;
-        return -1;  // 版本链非空但没有可见版本
+        // 版本链非空但没有可见版本。（注意：这里不能"回退物理读"——单层链
+        // [v(ct=C)] 可能是快照之后提交的 INSERT 行，回退会把本不可见的行错误
+        // 暴露给旧快照读者；链底保护层缺失的防御应由 GC 不误裁链底层来保证，
+        // 而不是在可见性判定里做近似。）
+        return -1;
     }
 
 public:
