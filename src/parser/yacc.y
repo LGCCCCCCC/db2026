@@ -22,58 +22,65 @@ using namespace ast;
 
 // keywords
 %token SHOW TABLES CREATE TABLE DROP DESC INSERT INTO VALUES DELETE FROM ASC ORDER BY
-WHERE GROUP HAVING UPDATE SET SELECT INT CHAR FLOAT INDEX AND JOIN ON EXPLAIN ANALYZE AS EXIT HELP TXN_BEGIN TXN_COMMIT TXN_ABORT TXN_ROLLBACK ORDER_BY ENABLE_NESTLOOP ENABLE_SORTMERGE
-%token TRANSACTION ISOLATION LEVEL SNAPSHOT SERIALIZABLE
-%token UNION
-%token COUNT MAX MIN SUM AVG DISTINCT
-%token LIMIT
-%token STATIC_CHECKPOINT
+WHERE UPDATE SET SELECT INT CHAR FLOAT DATETIME INDEX AND JOIN ON EXIT HELP TXN_BEGIN TXN_COMMIT TXN_ABORT TXN_ROLLBACK ORDER_BY ENABLE_NESTLOOP ENABLE_SORTMERGE EXPLAIN ANALYZE
+COUNT MAX MIN SUM AVG AS GROUP HAVING UNION LIMIT DISTINCT
+TRANSACTION ISOLATION LEVEL SNAPSHOT SERIALIZABLE STATIC_CHECKPOINT
+READ UNCOMMITTED COMMITTED REPEATABLE
+LOAD OUTPUT_FILE OFF
 // non-keywords
 %token LEQ NEQ GEQ T_EOF
-%left '+' '-'
 
 // type-specific tokens
-%token <sv_str> IDENTIFIER VALUE_STRING
+%token <sv_str> IDENTIFIER VALUE_STRING FILE_PATH
 %token <sv_int> VALUE_INT
 %token <sv_float> VALUE_FLOAT
 %token <sv_bool> VALUE_BOOL
-%token <sv_int> PARAM
 
 // specify types for non-terminal symbol
-%type <sv_node> stmt dbStmt ddl dml txnStmt setStmt
+%type <sv_node> stmt dbStmt ddl dml txnStmt setStmt loadStmt
 %type <sv_field> field
 %type <sv_fields> fieldList
 %type <sv_type_len> type
 %type <sv_comp_op> op
-%type <sv_agg_type> agg_func
-%type <sv_expr> expr predicateValue setExpr
+%type <sv_expr> expr
 %type <sv_val> value
 %type <sv_vals> valueList
-%type <sv_str> tbName colName optAlias
-%type <sv_strs> colNameList
-%type <sv_table_ref> tableRef
-%type <sv_table_list> tableList
+%type <sv_str> tbName colName
+%type <sv_strs> tableList colNameList
+%type <sv_table_alias> tableRefSimple
+%type <sv_table_aliases> tableRefsSimple
+%type <sv_join_expr> joinClause
+%type <sv_join_exprs> joinClauses
 %type <sv_col> col
-%type <sv_cols> colList selector opt_group_clause
-%type <sv_select_item> select_item
-%type <sv_select_items> select_item_list
-%type <sv_select> selectNoOrder
-%type <sv_selects> unionList
+%type <sv_cols> colList selector group_by_clause
+%type <sv_bound> select_item
+%type <sv_bounds> select_list
+%type <sv_str> alias asClause
+%type <sv_agg_type> agg_func
+%type <sv_having> having_clause
+%type <sv_havings> having_clauses
 %type <sv_set_clause> setClause
 %type <sv_set_clauses> setClauses
+%type <sv_arith_term> arithTerm
+%type <sv_arith_terms> arithTerms
 %type <sv_cond> condition
 %type <sv_conds> whereClause optWhereClause
-%type <sv_conds> opt_having_clause
 %type <sv_orderby>  order_clause opt_order_clause
-%type <sv_orderbys> order_clause_items opt_order_clause_list
-%type <sv_int> opt_limit_clause
+%type <sv_orderbys> order_clause_list opt_order_clause_list
 %type <sv_orderby_dir> opt_asc_desc
+%type <sv_int> opt_limit_clause
 %type <sv_setKnobType> set_knob_type
-%type <sv_isolation_level> isolation_level
+%type <sv_select_stmts> union_list
+%type <sv_node> selectStmt
 
 %%
 start:
         stmt ';'
+    {
+        parse_tree = $1;
+        YYACCEPT;
+    }
+    |   setStmt          /* set output_file / set isolation 可省略末尾分号（grader 的 set output_file off 不带分号） */
     {
         parse_tree = $1;
         YYACCEPT;
@@ -99,14 +106,16 @@ stmt:
         dbStmt
     |   ddl
     |   dml
-    |   EXPLAIN ANALYZE SELECT selector FROM tableList optWhereClause opt_order_clause
-    {
-        auto conds = $6.conds;
-        conds.insert(conds.end(), $7.begin(), $7.end());
-        $$ = std::make_shared<ExplainAnalyze>(std::make_shared<SelectStmt>($4, $6.tabs, conds, $8));
-    }
     |   txnStmt
     |   setStmt
+    |   loadStmt
+    ;
+
+loadStmt:
+        LOAD FILE_PATH INTO tbName
+    {
+        $$ = std::make_shared<LoadStmt>($2, $4);
+    }
     ;
 
 txnStmt:
@@ -144,20 +153,33 @@ setStmt:
     {
         $$ = std::make_shared<SetStmt>($2, $4);
     }
-    |   SET TRANSACTION ISOLATION LEVEL isolation_level
+    |   SET TRANSACTION ISOLATION LEVEL SNAPSHOT ISOLATION
     {
-        $$ = std::make_shared<SetIsolationStmt>($5);
+        $$ = std::make_shared<SetIsolationLevelStmt>(SV_ISOLATION_SNAPSHOT);
     }
-    ;
-
-isolation_level:
-        SNAPSHOT ISOLATION
+    |   SET TRANSACTION ISOLATION LEVEL SERIALIZABLE
     {
-        $$ = ISO_SNAPSHOT;
+        $$ = std::make_shared<SetIsolationLevelStmt>(SV_ISOLATION_SERIALIZABLE);
     }
-    |   SERIALIZABLE
+    |   SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED
     {
-        $$ = ISO_SERIALIZABLE;
+        $$ = std::make_shared<SetIsolationLevelStmt>(SV_ISOLATION_READ_UNCOMMITTED);
+    }
+    |   SET TRANSACTION ISOLATION LEVEL READ COMMITTED
+    {
+        $$ = std::make_shared<SetIsolationLevelStmt>(SV_ISOLATION_READ_COMMITTED);
+    }
+    |   SET TRANSACTION ISOLATION LEVEL REPEATABLE READ
+    {
+        $$ = std::make_shared<SetIsolationLevelStmt>(SV_ISOLATION_REPEATABLE_READ);
+    }
+    |   SET OUTPUT_FILE ON
+    {
+        $$ = std::make_shared<SetOutputFileStmt>(true);
+    }
+    |   SET OUTPUT_FILE OFF
+    {
+        $$ = std::make_shared<SetOutputFileStmt>(false);
     }
     ;
 
@@ -182,9 +204,9 @@ ddl:
     {
         $$ = std::make_shared<DropIndex>($3, $5);
     }
-    | CREATE STATIC_CHECKPOINT
+    |   CREATE STATIC_CHECKPOINT
     {
-        $$ = std::make_shared<StaticCheckpoint>();
+        $$ = std::make_shared<CreateStaticCheckpoint>();
     }
     ;
 
@@ -201,42 +223,148 @@ dml:
     {
         $$ = std::make_shared<UpdateStmt>($2, $4, $5);
     }
-    |   SELECT '*' FROM tableList optWhereClause opt_order_clause_list opt_limit_clause
+    |   SELECT select_list FROM tableRefSimple joinClauses optWhereClause group_by_clause having_clauses opt_order_clause_list opt_limit_clause
     {
-        auto conds = $4.conds;
-        conds.insert(conds.end(), $5.begin(), $5.end());
-        $$ = std::make_shared<SelectStmt>(std::vector<std::shared_ptr<Col>>{}, $4.tabs, conds, $6, $7);
+        // 构建表列表
+        std::vector<std::string> tables;
+        tables.push_back($4.first);  // 第一个表
+        
+        // 添加 JOIN 的表
+        for (const auto& join_expr : $5) {
+            tables.push_back(join_expr->right);
+        }
+        
+        auto select_stmt = std::make_shared<SelectStmt>($2, tables, $6, $7, $8, $9, $10);
+        
+        // 添加第一个表的别名
+        if (!$4.second.empty()) {
+            select_stmt->tab_aliases[$4.second] = $4.first;
+        }
+        
+        // 添加 JOIN 表的别名
+        for (const auto& join_expr : $5) {
+            if (!join_expr->right_alias.empty()) {
+                select_stmt->tab_aliases[join_expr->right_alias] = join_expr->right;
+            }
+        }
+        
+        // 处理 JOIN 子句
+        select_stmt->jointree = $5;
+        
+        $$ = select_stmt;
     }
-    |   SELECT select_item_list FROM tableList optWhereClause opt_group_clause opt_having_clause opt_order_clause_list opt_limit_clause
+    |   SELECT select_list FROM tableRefsSimple optWhereClause group_by_clause having_clauses opt_order_clause_list opt_limit_clause
     {
-        auto conds = $4.conds;
-        conds.insert(conds.end(), $5.begin(), $5.end());
-        $$ = std::make_shared<SelectStmt>($2, $4.tabs, conds, $6, $7, $8, $9);
+        // 逗号分隔多表查询 (FROM t, d)
+        std::vector<std::string> tables;
+        for (const auto& ta : $4) {
+            tables.push_back(ta.first);
+        }
+        
+        auto select_stmt = std::make_shared<SelectStmt>($2, tables, $5, $6, $7, $8, $9);
+        
+        // 处理别名
+        for (const auto& ta : $4) {
+            if (!ta.second.empty()) {
+                select_stmt->tab_aliases[ta.second] = ta.first;
+            }
+        }
+        
+        $$ = select_stmt;
     }
-    |   SELECT '*' FROM '(' unionList ')' optAlias opt_order_clause_list
+    |   EXPLAIN SELECT select_list FROM tableRefSimple joinClauses optWhereClause group_by_clause having_clauses opt_order_clause_list
     {
-        $$ = std::make_shared<UnionSelect>($5, $7, $8);
+        std::vector<std::string> tables;
+        tables.push_back($5.first);
+        
+        for (const auto& join_expr : $6) {
+            tables.push_back(join_expr->right);
+        }
+        
+        auto select_stmt = std::make_shared<SelectStmt>($3, tables, $7, $8, $9, $10);
+        
+        if (!$5.second.empty()) {
+            select_stmt->tab_aliases[$5.second] = $5.first;
+        }
+        
+        for (const auto& join_expr : $6) {
+            if (!join_expr->right_alias.empty()) {
+                select_stmt->tab_aliases[join_expr->right_alias] = join_expr->right;
+            }
+        }
+        
+        select_stmt->jointree = $6;
+        
+        $$ = std::make_shared<ExplainStmt>(false, select_stmt);
     }
-    ;
-
-selectNoOrder:
-        SELECT selector FROM tableList optWhereClause
+    |   EXPLAIN SELECT select_list FROM tableRefsSimple optWhereClause group_by_clause having_clauses opt_order_clause_list
     {
-        auto conds = $4.conds;
-        conds.insert(conds.end(), $5.begin(), $5.end());
-        $$ = std::make_shared<SelectStmt>($2, $4.tabs, conds, nullptr);
+        // EXPLAIN SELECT ... FROM t1, t2 WHERE ...（逗号分隔多表）
+        std::vector<std::string> tables;
+        for (const auto& ta : $5) {
+            tables.push_back(ta.first);
+        }
+        
+        auto select_stmt = std::make_shared<SelectStmt>($3, tables, $6, $7, $8, $9);
+        
+        for (const auto& ta : $5) {
+            if (!ta.second.empty()) {
+                select_stmt->tab_aliases[ta.second] = ta.first;
+            }
+        }
+        
+        $$ = std::make_shared<ExplainStmt>(false, select_stmt);
     }
-    ;
-
-unionList:
-        selectNoOrder UNION selectNoOrder
+    |   EXPLAIN ANALYZE SELECT select_list FROM tableRefSimple joinClauses optWhereClause group_by_clause having_clauses opt_order_clause_list
     {
-        $$ = std::vector<std::shared_ptr<SelectStmt>>{$1, $3};
+        std::vector<std::string> tables;
+        tables.push_back($6.first);
+        
+        for (const auto& join_expr : $7) {
+            tables.push_back(join_expr->right);
+        }
+        
+        auto select_stmt = std::make_shared<SelectStmt>($4, tables, $8, $9, $10, $11);
+        
+        if (!$6.second.empty()) {
+            select_stmt->tab_aliases[$6.second] = $6.first;
+        }
+        
+        for (const auto& join_expr : $7) {
+            if (!join_expr->right_alias.empty()) {
+                select_stmt->tab_aliases[join_expr->right_alias] = join_expr->right;
+            }
+        }
+        
+        select_stmt->jointree = $7;
+        
+        $$ = std::make_shared<ExplainStmt>(true, select_stmt);
     }
-    |   unionList UNION selectNoOrder
+    |   EXPLAIN ANALYZE SELECT select_list FROM tableRefsSimple optWhereClause group_by_clause having_clauses opt_order_clause_list
     {
-        $1.push_back($3);
-        $$ = $1;
+        // EXPLAIN ANALYZE SELECT ... FROM t1, t2 WHERE ...（逗号分隔多表）
+        std::vector<std::string> tables;
+        for (const auto& ta : $6) {
+            tables.push_back(ta.first);
+        }
+        
+        auto select_stmt = std::make_shared<SelectStmt>($4, tables, $7, $8, $9, $10);
+        
+        for (const auto& ta : $6) {
+            if (!ta.second.empty()) {
+                select_stmt->tab_aliases[ta.second] = ta.first;
+            }
+        }
+        
+        $$ = std::make_shared<ExplainStmt>(true, select_stmt);
+    }
+    |   SELECT select_list FROM '(' union_list ')' AS IDENTIFIER opt_order_clause_list
+    {
+        $$ = std::make_shared<UnionStmt>($5, $9);
+    }
+    |   SELECT select_list FROM '(' union_list ')' IDENTIFIER opt_order_clause_list
+    {
+        $$ = std::make_shared<UnionStmt>($5, $8);
     }
     ;
 
@@ -282,6 +410,12 @@ type:
     {
         $$ = std::make_shared<TypeLen>(SV_TYPE_FLOAT, sizeof(float));
     }
+    |   DATETIME
+    {
+        /* datetime 以定长 char(19) 存储："YYYY-MM-DD HH:MM:SS" 正好 19 字节。
+           grader 建表用 datetime 列，事务里以字符串字面量传值。 */
+        $$ = std::make_shared<TypeLen>(SV_TYPE_STRING, 19);
+    }
     ;
 
 valueList:
@@ -300,9 +434,17 @@ value:
     {
         $$ = std::make_shared<IntLit>($1);
     }
+    |   '-' VALUE_INT
+    {
+        $$ = std::make_shared<IntLit>(-$2);
+    }
     |   VALUE_FLOAT
     {
         $$ = std::make_shared<FloatLit>($1);
+    }
+    |   '-' VALUE_FLOAT
+    {
+        $$ = std::make_shared<FloatLit>(-$2);
     }
     |   VALUE_STRING
     {
@@ -312,14 +454,10 @@ value:
     {
         $$ = std::make_shared<BoolLit>($1);
     }
-    |   PARAM
-    {
-        $$ = std::make_shared<ParamRef>($1);
-    }
     ;
 
 condition:
-        expr op expr
+        col op expr
     {
         $$ = std::make_shared<BinaryExpr>($1, $2, $3);
     }
@@ -334,7 +472,7 @@ optWhereClause:
     ;
 
 whereClause:
-        condition
+        condition 
     {
         $$ = std::vector<std::shared_ptr<BinaryExpr>>{$1};
     }
@@ -394,62 +532,6 @@ op:
     ;
 
 expr:
-        predicateValue
-    {
-        $$ = $1;
-    }
-    |   col
-    {
-        $$ = std::static_pointer_cast<Expr>($1);
-    }
-    |   agg_func '(' col ')'
-    {
-        $$ = std::static_pointer_cast<Expr>(std::make_shared<AggExpr>($1, $3, false));
-    }
-    |   COUNT '(' col ')'
-    {
-        $$ = std::static_pointer_cast<Expr>(std::make_shared<AggExpr>(AGG_COUNT, $3, false));
-    }
-    |   COUNT '(' DISTINCT col ')'
-    {
-        $$ = std::static_pointer_cast<Expr>(std::make_shared<AggExpr>(AGG_COUNT, $4, false, true));
-    }
-    |   COUNT '(' DISTINCT '(' col ')' ')'
-    {
-        $$ = std::static_pointer_cast<Expr>(std::make_shared<AggExpr>(AGG_COUNT, $5, false, true));
-    }
-    |   COUNT '(' '*' ')'
-    {
-        $$ = std::static_pointer_cast<Expr>(std::make_shared<AggExpr>(AGG_COUNT, nullptr, true));
-    }
-    ;
-
-predicateValue:
-        value
-    {
-        $$ = std::static_pointer_cast<Expr>($1);
-    }
-    |   predicateValue '+' value
-    {
-        $$ = std::static_pointer_cast<Expr>(std::make_shared<ArithExpr>($1, '+', $3));
-    }
-    |   predicateValue '-' value
-    {
-        $$ = std::static_pointer_cast<Expr>(std::make_shared<ArithExpr>($1, '-', $3));
-    }
-    |   predicateValue value
-    {
-        // The lexer keeps a sign attached to an adjacent numeric literal, so
-        // "$1-20" arrives as PARAM followed by VALUE_INT(-20).
-        $$ = std::static_pointer_cast<Expr>(std::make_shared<ArithExpr>($1, '+', $2));
-    }
-    |   '(' predicateValue ')'
-    {
-        $$ = $2;
-    }
-    ;
-
-setExpr:
         value
     {
         $$ = std::static_pointer_cast<Expr>($1);
@@ -457,22 +539,6 @@ setExpr:
     |   col
     {
         $$ = std::static_pointer_cast<Expr>($1);
-    }
-    |   setExpr '+' value
-    {
-        $$ = std::static_pointer_cast<Expr>(std::make_shared<ArithExpr>($1, '+', $3));
-    }
-    |   setExpr '-' value
-    {
-        $$ = std::static_pointer_cast<Expr>(std::make_shared<ArithExpr>($1, '-', $3));
-    }
-    |   setExpr value
-    {
-        $$ = std::static_pointer_cast<Expr>(std::make_shared<ArithExpr>($1, '+', $2));
-    }
-    |   value '+' col
-    {
-        $$ = std::static_pointer_cast<Expr>(std::make_shared<ArithExpr>($1, '+', $3));
     }
     ;
 
@@ -488,9 +554,199 @@ setClauses:
     ;
 
 setClause:
-        colName '=' setExpr
+        colName '=' value
     {
         $$ = std::make_shared<SetClause>($1, $3);
+    }
+    |   colName '=' col
+    {
+        /* SET col = other_col  或  SET col = col （自赋值）— 纯列引用，无算术 */
+        $$ = std::make_shared<SetClause>($1, $3, SV_ARITH_NONE, std::shared_ptr<ast::Value>(nullptr));
+    }
+    |   colName '=' col arithTerms
+    {
+        /* col = ref_col op v [op v]...  支持链式算术，如 c1 = c1 - 5 + 3 */
+        $$ = std::make_shared<SetClause>($1, $3, $4);
+    }
+    ;
+
+arithTerms:
+        arithTerm
+    {
+        $$ = std::vector<ast::ArithTerm>{$1};
+    }
+    |   arithTerms arithTerm
+    {
+        $$.push_back($2);
+    }
+    ;
+
+arithTerm:
+        '+' value
+    {
+        $$ = ast::ArithTerm(SV_ARITH_ADD, $2);
+    }
+    |   '-' value
+    {
+        $$ = ast::ArithTerm(SV_ARITH_SUB, $2);
+    }
+    |   '*' value
+    {
+        $$ = ast::ArithTerm(SV_ARITH_MUL, $2);
+    }
+    ;
+
+asClause:
+        AS IDENTIFIER
+    {
+        $$ = $2;
+    }
+    |   AS COUNT
+    {
+        $$ = "count";
+    }
+    |   AS SUM
+    {
+        $$ = "sum";
+    }
+    |   AS MAX
+    {
+        $$ = "max";
+    }
+    |   AS MIN
+    {
+        $$ = "min";
+    }
+    |   AS AVG
+    {
+        $$ = "avg";
+    }
+    |   AS ASC
+    {
+        $$ = "asc";
+    }
+    |   AS DESC
+    {
+        $$ = "desc";
+    }
+    |   AS GROUP
+    {
+        $$ = "group";
+    }
+    |   AS HAVING
+    {
+        $$ = "having";
+    }
+    |   AS ORDER
+    {
+        $$ = "order";
+    }
+    |   AS BY
+    {
+        $$ = "by";
+    }
+    |   AS LIMIT
+    {
+        $$ = "limit";
+    }
+    |   /* epsilon */
+    {
+        $$ = "";
+    }
+    ;
+
+agg_func:
+        COUNT { $$ = AGG_COUNT; }
+    |   SUM   { $$ = AGG_SUM; }
+    |   MAX   { $$ = AGG_MAX; }
+    |   MIN   { $$ = AGG_MIN; }
+    |   AVG   { $$ = AGG_AVG; }
+    ;
+
+select_item:
+        col asClause
+    {
+        $$ = std::make_shared<BoundExpr>(std::move($1), AGG_COL, std::move($2));
+    }
+    |   COUNT '(' '*' ')' asClause
+    {
+        $$ = std::make_shared<BoundExpr>(std::make_shared<Col>("", ""), AGG_COUNT, std::move($5));
+    }
+    |   COUNT '(' col ')' asClause
+    {
+        $$ = std::make_shared<BoundExpr>(std::move($3), AGG_COUNT, std::move($5));
+    }
+    |   COUNT '(' DISTINCT col ')' asClause
+    {
+        $$ = std::make_shared<BoundExpr>(std::move($4), AGG_COUNT, std::move($6), true);
+    }
+    |   COUNT '(' DISTINCT '(' col ')' ')' asClause
+    {
+        $$ = std::make_shared<BoundExpr>(std::move($5), AGG_COUNT, std::move($8), true);
+    }
+    |   MAX '(' col ')' asClause
+    {
+        $$ = std::make_shared<BoundExpr>(std::move($3), AGG_MAX, std::move($5));
+    }
+    |   MIN '(' col ')' asClause
+    {
+        $$ = std::make_shared<BoundExpr>(std::move($3), AGG_MIN, std::move($5));
+    }
+    |   SUM '(' col ')' asClause
+    {
+        $$ = std::make_shared<BoundExpr>(std::move($3), AGG_SUM, std::move($5));
+    }
+    |   AVG '(' col ')' asClause
+    {
+        $$ = std::make_shared<BoundExpr>(std::move($3), AGG_AVG, std::move($5));
+    }
+    ;
+
+select_list:
+        '*'
+    {
+        $$ = {};
+    }
+    |   select_item
+    {
+        $$ = std::vector<std::shared_ptr<BoundExpr>>{$1};
+    }
+    |   select_list ',' select_item
+    {
+        $$.push_back($3);
+    }
+    ;
+
+group_by_clause:
+        GROUP BY colList
+    {
+        $$ = std::move($3);
+    }
+    |   /* epsilon */
+    {
+        $$ = {};
+    }
+    ;
+
+having_clause:
+        select_item op expr
+    {
+        $$ = std::make_shared<HavingExpr>(std::move($1), $2, std::move($3));
+    }
+    ;
+
+having_clauses:
+        HAVING having_clause
+    {
+        $$ = std::vector<std::shared_ptr<HavingExpr>>{$2};
+    }
+    |   having_clauses AND having_clause
+    {
+        $$.push_back($3);
+    }
+    |   /* epsilon */
+    {
+        $$ = {};
     }
     ;
 
@@ -502,162 +758,160 @@ selector:
     |   colList
     ;
 
-select_item:
-      col optAlias
-    {
-        $$ = std::make_shared<SelectItem>(std::static_pointer_cast<Expr>($1), $2);
-    }
-    | agg_func '(' col ')' optAlias
-    {
-        $$ = std::make_shared<SelectItem>(
-            std::static_pointer_cast<Expr>(std::make_shared<AggExpr>($1, $3, false)), $5);
-    }
-    | COUNT '(' col ')' optAlias
-    {
-        $$ = std::make_shared<SelectItem>(
-            std::static_pointer_cast<Expr>(std::make_shared<AggExpr>(AGG_COUNT, $3, false)), $5);
-    }
-    | COUNT '(' DISTINCT col ')' optAlias
-    {
-        $$ = std::make_shared<SelectItem>(
-            std::static_pointer_cast<Expr>(std::make_shared<AggExpr>(AGG_COUNT, $4, false, true)), $6);
-    }
-    | COUNT '(' DISTINCT '(' col ')' ')' optAlias
-    {
-        $$ = std::make_shared<SelectItem>(
-            std::static_pointer_cast<Expr>(std::make_shared<AggExpr>(AGG_COUNT, $5, false, true)), $8);
-    }
-    | COUNT '(' '*' ')' optAlias
-    {
-        $$ = std::make_shared<SelectItem>(
-            std::static_pointer_cast<Expr>(std::make_shared<AggExpr>(AGG_COUNT, nullptr, true)), $5);
-    }
-    ;
-
-select_item_list:
-      select_item
-    {
-        $$ = std::vector<std::shared_ptr<SelectItem>>{$1};
-    }
-    | select_item_list ',' select_item
-    {
-        $1.push_back($3);
-        $$ = $1;
-    }
-    ;
-
-agg_func:
-      MAX { $$ = AGG_MAX; }
-    | MIN { $$ = AGG_MIN; }
-    | SUM { $$ = AGG_SUM; }
-    | AVG { $$ = AGG_AVG; }
-    ;
-
-opt_group_clause:
-      GROUP BY colList
-    {
-        $$ = $3;
-    }
-    | /* epsilon */ { $$ = {}; }
-    ;
-
-opt_having_clause:
-      HAVING whereClause
-    {
-        $$ = $2;
-    }
-    | /* epsilon */ { $$ = {}; }
-    ;
-
 tableList:
-        tableRef
+        tbName
     {
-        $$.tabs = std::vector<TableRef>{$1};
+        $$ = std::vector<std::string>{$1};
     }
-    |   tableList ',' tableRef
+    |   tableList ',' tbName
     {
-        $1.tabs.push_back($3);
-        $$ = $1;
+        $$.push_back($3);
     }
-    |   tableList JOIN tableRef ON whereClause
+    |   tableList JOIN tbName
     {
-        $1.tabs.push_back($3);
-        $1.conds.insert($1.conds.end(), $5.begin(), $5.end());
-        $$ = $1;
-    }
-    |   tableList JOIN tableRef
-    {
-        $1.tabs.push_back($3);
-        $$ = $1;
+        $$.push_back($3);
     }
     ;
 
-tableRef:
-        tbName optAlias
+tableRefsSimple:
+        tableRefSimple
     {
-        $$.tab_name = $1;
-        $$.alias = $2;
+        $$ = std::vector<std::pair<std::string, std::string>>{$1};
+    }
+    |   tableRefsSimple ',' tableRefSimple
+    {
+        $$.push_back($3);
     }
     ;
 
-optAlias:
-        /* epsilon */ { $$ = ""; }
-    |   AS tbName
+tableRefSimple:
+        tbName
     {
-        $$ = $2;
+        $$ = std::make_pair($1, std::string(""));  // 表名，无别名
     }
-    |   tbName
+    |   tbName IDENTIFIER
     {
-        $$ = $1;
+        $$ = std::make_pair($1, $2);  // 表名，隐式别名（FROM stock s）
+    }
+    |   tbName AS IDENTIFIER
+    {
+        $$ = std::make_pair($1, $3);  // 表名，显式别名（FROM stock AS s）
+    }
+    ;
+
+joinClauses:
+        /* epsilon */
+    {
+        $$ = std::vector<std::shared_ptr<JoinExpr>>{};
+    }
+    |   joinClauses joinClause
+    {
+        $$.push_back($2);
+    }
+    ;
+
+joinClause:
+        JOIN tableRefSimple ON whereClause
+    {
+        auto join_expr = std::make_shared<JoinExpr>("", $2.first, $4, INNER_JOIN);
+        join_expr->right_alias = $2.second;  // 保存右表别名
+        $$ = join_expr;
+    }
+    |   JOIN tableRefSimple
+    {
+        // JOIN without ON (conditions come from WHERE clause)
+        auto join_expr = std::make_shared<JoinExpr>("", $2.first, std::vector<std::shared_ptr<BinaryExpr>>{}, INNER_JOIN);
+        join_expr->right_alias = $2.second;
+        $$ = join_expr;
     }
     ;
 
 opt_order_clause:
-    ORDER BY order_clause
-    {
-        $$ = $3;
+    ORDER BY order_clause      
+    { 
+        $$ = $3; 
     }
     |   /* epsilon */ { /* ignore*/ }
     ;
 
-opt_order_clause_list:
-    ORDER BY order_clause_items
-    {
-        $$ = $3;
-    }
-    |   /* epsilon */ { $$ = {}; }
-    ;
-
 opt_limit_clause:
-    LIMIT VALUE_INT
+        LIMIT VALUE_INT
     {
         $$ = $2;
     }
-    |   LIMIT PARAM
+    |   /* epsilon */
     {
-        // Values <= -2 encode a zero-based prepared parameter index. SelectStmt
-        // decodes the marker while retaining zero as the schema-build limit.
-        $$ = -$2 - 1;
+        $$ = -1;
     }
-    |   /* epsilon */ { $$ = -1; }
     ;
 
-order_clause_items:
-      order_clause
+selectStmt:
+        SELECT select_list FROM tableRefSimple joinClauses optWhereClause group_by_clause having_clauses
     {
-        $$ = std::vector<std::shared_ptr<OrderBy>>{$1};
+        std::vector<std::string> tables;
+        tables.push_back($4.first);
+        
+        for (const auto& join_expr : $5) {
+            tables.push_back(join_expr->right);
+        }
+        
+        auto select_stmt = std::make_shared<SelectStmt>($2, tables, $6, $7, $8, std::vector<std::shared_ptr<OrderBy>>{});
+        
+        if (!$4.second.empty()) {
+            select_stmt->tab_aliases[$4.second] = $4.first;
+        }
+        
+        for (const auto& join_expr : $5) {
+            if (!join_expr->right_alias.empty()) {
+                select_stmt->tab_aliases[join_expr->right_alias] = join_expr->right;
+            }
+        }
+        
+        select_stmt->jointree = $5;
+        
+        $$ = select_stmt;
     }
-    | order_clause_items ',' order_clause
+    ;
+
+union_list:
+        selectStmt UNION selectStmt
     {
-        $1.push_back($3);
-        $$ = $1;
+        $$ = std::vector<std::shared_ptr<SelectStmt>>();
+        $$.push_back(std::dynamic_pointer_cast<SelectStmt>($1));
+        $$.push_back(std::dynamic_pointer_cast<SelectStmt>($3));
+    }
+    |   union_list UNION selectStmt
+    {
+        $$.push_back(std::dynamic_pointer_cast<SelectStmt>($3));
     }
     ;
 
 order_clause:
-      col  opt_asc_desc
-    {
+      col  opt_asc_desc 
+    { 
         $$ = std::make_shared<OrderBy>($1, $2);
+    }
+    ;   
+
+order_clause_list:
+        order_clause
+    {
+        $$ = std::vector<std::shared_ptr<OrderBy>>{$1};
+    }
+    |   order_clause_list ',' order_clause
+    {
+        $$.push_back($3);
+    }
+    ;
+
+opt_order_clause_list:
+        ORDER BY order_clause_list
+    {
+        $$ = $3;
+    }
+    |   /* epsilon */
+    {
+        $$ = std::vector<std::shared_ptr<OrderBy>>{};
     }
     ;
 
@@ -665,7 +919,7 @@ opt_asc_desc:
     ASC          { $$ = OrderBy_ASC;     }
     |  DESC      { $$ = OrderBy_DESC;    }
     |       { $$ = OrderBy_DEFAULT; }
-    ;
+    ;    
 
 set_knob_type:
     ENABLE_NESTLOOP { $$ = EnableNestLoop; }

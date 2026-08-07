@@ -26,9 +26,6 @@ extern std::atomic<bool> enable_logging;
 /** If ENABLE_LOGGING is true, the log should be flushed to disk every LOG_TIMEOUT. */
 extern std::chrono::duration<int64_t> log_timeout;
 
-/** True if query results should be appended to output.txt. */
-inline std::atomic<bool> enable_output_file{true};
-
 static constexpr int INVALID_FRAME_ID = -1;                                   // invalid frame id
 static constexpr int INVALID_PAGE_ID = -1;                                    // invalid page id
 static constexpr int INVALID_TXN_ID = -1;                                     // invalid transaction id
@@ -37,9 +34,8 @@ static constexpr int64_t INVALID_LSN = -1;                                    //
 static constexpr int64_t TXN_START_ID = 1LL << 62;                            // first txn id
 static constexpr int64_t INVALID_TS = -1;                                     // invalid log sequence number
 static constexpr int HEADER_PAGE_ID = 0;                                      // the header page id
-static constexpr int PAGE_SIZE = 4096;                                        // size of a data page in byte  4KB
-static constexpr int BUFFER_POOL_SIZE = 65536;                                // size of buffer pool 256MB
-// static constexpr int BUFFER_POOL_SIZE = 262144;                                // size of buffer pool 1GB
+static constexpr int PAGE_SIZE = 8192;                                        // size of a data page in byte  8KB
+static constexpr int BUFFER_POOL_SIZE = 262144;                               // size of buffer pool 2GB
 static constexpr int LOG_BUFFER_SIZE = (1024 * PAGE_SIZE);                    // size of a log buffer in byte
 static constexpr int BUCKET_SIZE = 50;                                        // size of extendible hash bucket
 
@@ -53,6 +49,20 @@ using timestamp_t = int64_t;  // timestamp type, used for transaction concurrenc
 
 // log file
 static const std::string LOG_FILE_NAME = "db.log";
+
+// 检查点元数据文件。
+// 决赛 WAL 命名契约只承认数据库目录下的 db.log、具有非空后缀的 db.log.* 分片，
+// 以及 wal/ 子目录中的普通文件；其它同级文件不属于 WAL 命名空间。
+// 因此检查点元信息使用 db.log.ckpt 这一 db.log.* 形式的名字。
+static const std::string CHECKPOINT_META_NAME = "db.log.ckpt";
+
+// 干净关闭标记文件。
+// 正常关闭（close_db）时创建；进程被强制终止（SIGKILL 等）时不会创建。
+// open_db 时若该文件不存在，说明数据库目录来自一次未正常关闭的进程：
+// 磁盘上的旧索引树可能处于"父节点已刷盘、子节点未落盘"的半落盘状态，
+// 必须走崩溃恢复路径——从数据页全量重建索引，而不是直接打开旧索引树。
+// 注意：该名字不在 db.log.* / wal/ 命名空间内，不会与 WAL 分片契约冲突。
+static const std::string DB_CLEAN_SHUTDOWN_MARKER = ".clean_shutdown";
 
 // replacer
 static const std::string REPLACER_TYPE = "LRU";

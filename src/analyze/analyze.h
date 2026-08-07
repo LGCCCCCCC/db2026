@@ -14,7 +14,6 @@ See the Mulan PSL v2 for more details. */
 #include <cstring>
 #include <memory>
 #include <string>
-#include <unordered_map>
 #include <vector>
 
 #include "parser/parser.h"
@@ -29,24 +28,28 @@ class Query{
     std::vector<Condition> conds;
     // 投影列
     std::vector<TabCol> cols;
+    // 投影列的别名（与 cols 一一对应）
+    std::vector<std::string> col_aliases;
+    // 聚合类型（对应每个投影列）
+    std::vector<AggType> agg_types;
+    // 聚合是否为 DISTINCT（对应每个投影列，与 agg_types 一一对应）
+    std::vector<bool> agg_is_distinct;
+    // GROUP BY列
+    std::vector<TabCol> group_by_cols;
+    // HAVING条件
+    std::vector<Condition> having_conds;
     // 表名
     std::vector<std::string> tables;
-    std::unordered_map<std::string, std::string> alias_to_table;
-    std::unordered_map<std::string, std::string> table_to_alias;
-    bool is_explain_analyze = false;
-    bool select_all = false;
-    std::vector<std::shared_ptr<Query>> union_branches;
-    std::vector<std::shared_ptr<ast::OrderBy>> union_order_bys;
-    std::vector<ColMeta> union_cols;
-    std::vector<std::shared_ptr<ast::SelectItem>> select_items;
-    std::vector<std::string> output_names;
-    std::vector<TabCol> group_cols;
-    std::vector<Condition> having_conds;
-    bool has_aggregate = false;
+    // 表别名映射：别名 -> 真实表名
+    std::map<std::string, std::string> alias_map;
+    // 反向映射：真实表名 -> 别名（用于 EXPLAIN 输出）
+    std::map<std::string, std::string> table_to_alias;
     // update 的set 值
     std::vector<SetClause> set_clauses;
     //insert 的values值
     std::vector<Value> values;
+    // 是否为 SELECT *
+    bool is_select_star = false;
 
     Query(){}
 
@@ -56,24 +59,18 @@ class Analyze
 {
 private:
     SmManager *sm_manager_;
-    const std::vector<Value> *prepared_params_ = nullptr;
 public:
     Analyze(SmManager *sm_manager) : sm_manager_(sm_manager){}
     ~Analyze(){}
 
-    std::shared_ptr<Query> do_analyze(std::shared_ptr<ast::TreeNode> root,
-                                      const std::vector<Value> *prepared_params = nullptr);
+    std::shared_ptr<Query> do_analyze(std::shared_ptr<ast::TreeNode> root);
 
 private:
-    std::shared_ptr<Query> do_analyze_impl(std::shared_ptr<ast::TreeNode> root);
-    TabCol check_column(const std::vector<ColMeta> &all_cols, TabCol target,
-                        const std::unordered_map<std::string, std::string> &alias_to_table = {});
+    TabCol check_column(const std::vector<ColMeta> &all_cols, TabCol target);
     void get_all_cols(const std::vector<std::string> &tab_names, std::vector<ColMeta> &all_cols);
     void get_clause(const std::vector<std::shared_ptr<ast::BinaryExpr>> &sv_conds, std::vector<Condition> &conds);
-    void check_clause(const std::vector<std::string> &tab_names, std::vector<Condition> &conds,
-                      const std::unordered_map<std::string, std::string> &alias_to_table = {});
+    void check_clause(const std::vector<std::string> &tab_names, std::vector<Condition> &conds);
     Value convert_sv_value(const std::shared_ptr<ast::Value> &sv_val);
-    Value convert_predicate_value(const std::shared_ptr<ast::Expr> &expr);
     CompOp convert_sv_comp_op(ast::SvCompOp op);
 };
 

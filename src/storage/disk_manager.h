@@ -15,7 +15,6 @@ See the Mulan PSL v2 for more details. */
 #include <unistd.h>    
 
 #include <atomic>
-#include <cstdint>
 #include <fstream>
 #include <iostream>
 #include <string>
@@ -59,30 +58,36 @@ class DiskManager {
 
     void close_file(int fd);
 
-    std::int64_t get_file_size(const std::string &file_name);
+    int get_file_size(const std::string &file_name);
 
     std::string get_file_name(int fd);
 
     int get_file_fd(const std::string &file_name);
 
-    void sync_file(int fd);
-
-    void sync_directory(const std::string &path);
-
-    void write_file_atomic(const std::string &path, const std::string &contents);
-
     /*日志操作*/
-    int read_log(char *log_data, int size, std::int64_t offset);
+    int read_log(char *log_data, int size, int offset);
 
-    void write_log(const char *log_data, int size);
+    void write_log(char *log_data, int size);
 
-    void sync_log();
+    // 对 WAL 文件执行可核验的稳定化操作（fdatasync）。
+    // 决赛强制要求：COMMIT 成功应答前，对应 commit record 必须已被同一 ACK 窗口内的
+    // 稳定化操作覆盖。返回 true 表示同步成功。
+    bool sync_log();
 
-    void truncate_log(std::int64_t size);
+    // 截断 WAL 日志文件到 0 字节（正常关闭时调用）。
+    // 正常关闭（close_db）已将所有脏页落盘，WAL 不再需要；截断可避免下次启动
+    // 重复重放陈旧日志，也让崩溃恢复只在真正崩溃后发生。
+    void truncate_log();
 
     void SetLogFd(int log_fd) { log_fd_ = log_fd; }
 
     int GetLogFd() { return log_fd_; }
+    
+    // 获取日志文件当前大小（用于检查点）
+    int get_log_file_size() {
+        if (log_fd_ == -1) return 0;
+        return lseek(log_fd_, 0, SEEK_END);
+    }
 
     /**
      * @description: 设置文件已经分配的页面个数

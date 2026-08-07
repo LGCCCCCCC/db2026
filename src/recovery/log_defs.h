@@ -16,7 +16,6 @@ See the Mulan PSL v2 for more details. */
 
 #include <atomic>
 #include <chrono>
-#define RESTART_FILE_NAME "restart_file"
 
 static constexpr std::chrono::duration<int64_t> FLUSH_TIMEOUT = std::chrono::seconds(3);
 // the offset of log_type_ in log header
@@ -33,5 +32,4 @@ static constexpr int OFFSET_PREV_LSN = OFFSET_LOG_TID + sizeof(txn_id_t);
 static constexpr int OFFSET_LOG_DATA = OFFSET_PREV_LSN + sizeof(lsn_t);
 // sizeof log_header
 static constexpr int LOG_HEADER_SIZE = OFFSET_LOG_DATA;
-
 

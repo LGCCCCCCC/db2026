@@ -10,20 +10,26 @@ See the Mulan PSL v2 for more details. */
 
 #include "execution_manager.h"
 
-#include <algorithm>
-#include <map>
-#include <sstream>
-#include <set>
-
 #include "executor_delete.h"
 #include "executor_index_scan.h"
 #include "executor_insert.h"
 #include "executor_nestedloop_join.h"
+#include "executor_index_nested_loop_join.h"
 #include "executor_projection.h"
 #include "executor_seq_scan.h"
 #include "executor_update.h"
+#include "executor_filter.h"
+#include <cstdio>
+#include <cstdlib>
+#include <cerrno>
+#include <fstream>
 #include "index/ix.h"
 #include "record_printer.h"
+#include "../portal.h"
+#include "net/wire_response.h"
+#include <sstream>
+#include <set>
+#include <algorithm>
 
 const char *help_info = "Supported SQL syntax:\n"
                    "  command ;\n"
@@ -55,18 +61,19 @@ void QlManager::run_mutli_query(std::shared_ptr<Plan> plan, Context *context){
         switch(x->tag) {
             case T_CreateTable:
             {
-                if (context != nullptr && context->txn_mgr_ != nullptr) {
-                    context->txn_mgr_->clear_table(x->tab_name_);
-                }
                 sm_manager_->create_table(x->tab_name_, x->cols_, context);
                 break;
             }
             case T_DropTable:
             {
-                if (context != nullptr && context->txn_mgr_ != nullptr) {
-                    context->txn_mgr_->clear_table(x->tab_name_);
-                }
                 sm_manager_->drop_table(x->tab_name_, context);
+                // 清理 MVCC 版本链和 SSI 记录，避免旧数据干扰同名新表
+                if (context->mvcc_mgr_ != nullptr) {
+                    context->mvcc_mgr_->clear_table_versions(x->tab_name_);
+                }
+                if (context->ssi_mgr_ != nullptr) {
+                    context->ssi_mgr_->clear_table(x->tab_name_);
+                }
                 break;
             }
             case T_CreateIndex:
@@ -81,7 +88,7 @@ void QlManager::run_mutli_query(std::shared_ptr<Plan> plan, Context *context){
             }
             default:
                 throw InternalError("Unexpected field type");
-                break;
+                break;  
         }
     }
 }
@@ -92,8 +99,11 @@ void QlManager::run_cmd_utility(std::shared_ptr<Plan> plan, txn_id_t *txn_id, Co
         switch(x->tag) {
             case T_Help:
             {
-                memcpy(context->data_send_ + *(context->offset_), help_info, strlen(help_info));
-                *(context->offset_) = strlen(help_info);
+                // Wire Protocol 路径没有文本缓冲区，跳过写入（否则 nullptr-1 越界写）
+                if (context->text_buffer_writable()) {
+                    memcpy(context->data_send_ + *(context->offset_), help_info, strlen(help_info));
+                    *(context->offset_) = strlen(help_info);
+                }
                 break;
             }
             case T_ShowTable:
@@ -101,14 +111,14 @@ void QlManager::run_cmd_utility(std::shared_ptr<Plan> plan, txn_id_t *txn_id, Co
                 sm_manager_->show_tables(context);
                 break;
             }
-            case T_ShowIndex:
-            {
-                sm_manager_->show_index(x->tab_name_, context);
-                break;
-            }
             case T_DescTable:
             {
                 sm_manager_->desc_table(x->tab_name_, context);
+                break;
+            }
+            case T_ShowIndex:
+            {
+                sm_manager_->show_index(x->tab_name_, context);
                 break;
             }
             case T_Transaction_begin:
@@ -116,40 +126,66 @@ void QlManager::run_cmd_utility(std::shared_ptr<Plan> plan, txn_id_t *txn_id, Co
                 // 显示开启一个事务
                 context->txn_->set_txn_mode(true);
                 break;
-            }
-            case T_SetIsolation:
-            {
-                if (context->session_isolation_ != nullptr) {
-                    *context->session_isolation_ = x->isolation_level_;
-                }
-                break;
-            }
+            }  
             case T_Transaction_commit:
             {
                 context->txn_ = txn_mgr_->get_transaction(*txn_id);
-                txn_mgr_->commit(context->txn_, context->log_mgr_);
+                // 只有显式事务（txn_mode=true）才真正执行commit
+                // 如果是abort后残留的隐式事务，直接跳过commit操作
+                if (context->txn_ != nullptr && context->txn_->get_txn_mode() == true) {
+                    txn_mgr_->commit(context->txn_, context->log_mgr_);
+                    context->txn_->set_txn_mode(false);
+                }
+                *txn_id = INVALID_TXN_ID;
                 break;
-            }
+            }    
             case T_Transaction_rollback:
             {
                 context->txn_ = txn_mgr_->get_transaction(*txn_id);
-                txn_mgr_->abort(context->txn_, context->log_mgr_);
+                if (context->txn_ != nullptr && context->txn_->get_txn_mode() == true) {
+                    txn_mgr_->abort(context->txn_, context->log_mgr_);
+                    context->txn_->set_txn_mode(false);
+                }
+                *txn_id = INVALID_TXN_ID;
                 break;
-            }
+            }    
             case T_Transaction_abort:
             {
                 context->txn_ = txn_mgr_->get_transaction(*txn_id);
-                txn_mgr_->abort(context->txn_, context->log_mgr_);
+                if (context->txn_ != nullptr && context->txn_->get_txn_mode() == true) {
+                    txn_mgr_->abort(context->txn_, context->log_mgr_);
+                    context->txn_->set_txn_mode(false);
+                }
+                *txn_id = INVALID_TXN_ID;
                 break;
             }
             case T_StaticCheckpoint:
             {
-                // 后面第五步实现
+                // 创建静态检查点（静态检查点要求无活跃事务，此处直接执行）
+                if (context->log_mgr_ != nullptr) {
+                    // (1)(2)(3) 原子完成：刷日志缓冲 → 记录 CHECKPOINT 写入前偏移
+                    // → 写入并刷盘 CHECKPOINT 记录，返回检查点之后的偏移（恢复起点）。
+                    // 必须整体持日志锁：否则并发事务在"读偏移"与"写 CHECKPOINT 记录"
+                    // 之间追加日志，会使返回的偏移指向某条日志记录中间，
+                    // 恢复时 analyze 从错误偏移解析失败、丢日志。
+                    int after_ckpt_offset = context->log_mgr_->write_checkpoint_log();
+
+                    // (4) 将所有缓冲池中的脏页刷入磁盘
+                    sm_manager_->flush_all_pages();
+
+                    // (5) 把检查点日志之后的偏移写入重启文件（db.log.ckpt）
+                    //     恢复时从此偏移开始扫描，跳过 CHECKPOINT 记录本身后继续
+                    std::ofstream ckpt_file(CHECKPOINT_META_NAME, std::ios::trunc);
+                    if (ckpt_file.is_open()) {
+                        ckpt_file << after_ckpt_offset;
+                        ckpt_file.close();
+                    }
+                }
                 break;
             }
             default:
                 throw InternalError("Unexpected field type");
-                break;
+                break;                        
         }
 
     } else if(auto x = std::dynamic_pointer_cast<SetKnobPlan>(plan)) {
@@ -168,518 +204,251 @@ void QlManager::run_cmd_utility(std::shared_ptr<Plan> plan, txn_id_t *txn_id, Co
             break;
         }
         }
-    }
-}
-
-namespace {
-
-struct ExplainRow {
-    std::vector<ColMeta> cols;
-    std::vector<char> data;
-};
-
-struct ExplainTableResult {
-    std::vector<ExplainRow> rows;
-    size_t scan_rows = 0;
-    size_t filter_rows = 0;
-    bool has_filter = false;
-};
-
-struct ExplainNode {
-    std::string text;
-    std::vector<ExplainNode> children;
-};
-
-struct ExplainPlanNode {
-    enum class Type { Base, Join };
-
-    Type type = Type::Base;
-    std::string table;
-    std::set<std::string> tables;
-    std::vector<Condition> join_conds;
-    std::shared_ptr<ExplainPlanNode> left;
-    std::shared_ptr<ExplainPlanNode> right;
-    std::vector<ExplainRow> rows;
-    std::vector<ColMeta> cols;
-    size_t cost = 0;
-};
-
-std::string explain_display_table(const std::unordered_map<std::string, std::string> &aliases,
-                                  const std::string &tab_name) {
-    auto pos = aliases.find(tab_name);
-    return pos == aliases.end() ? tab_name : pos->second;
-}
-
-std::string explain_col_name(const std::unordered_map<std::string, std::string> &aliases, const TabCol &col) {
-    return explain_display_table(aliases, col.tab_name) + "." + col.col_name;
-}
-
-std::string explain_op(CompOp op) {
-    switch (op) {
-        case OP_EQ: return "=";
-        case OP_NE: return "<>";
-        case OP_LT: return "<";
-        case OP_GT: return ">";
-        case OP_LE: return "<=";
-        case OP_GE: return ">=";
-    }
-    return "";
-}
-
-std::string explain_value(const Value &val, ColType type, int len) {
-    std::ostringstream os;
-    const char *raw = val.raw == nullptr ? nullptr : val.raw->data;
-    if (type == TYPE_INT) {
-        os << (raw == nullptr ? val.int_val : *reinterpret_cast<const int *>(raw));
-    } else if (type == TYPE_FLOAT) {
-        os << (raw == nullptr ? val.float_val : *reinterpret_cast<const float *>(raw));
-    } else {
-        std::string str = raw == nullptr ? val.str_val : std::string(raw, len);
-        str.resize(strlen(str.c_str()));
-        os << "'" << str << "'";
-    }
-    return os.str();
-}
-
-const ColMeta &explain_find_col(const std::vector<ColMeta> &cols, const TabCol &target) {
-    return *find_col_meta(cols, target);
-}
-
-std::string explain_condition(const std::unordered_map<std::string, std::string> &aliases,
-                              const std::vector<ColMeta> &cols, const Condition &cond) {
-    std::string out = explain_col_name(aliases, cond.lhs_col) + explain_op(cond.op);
-    if (cond.is_rhs_val) {
-        const auto &lhs = explain_find_col(cols, cond.lhs_col);
-        out += explain_value(cond.rhs_val, lhs.type, lhs.len);
-    } else {
-        out += explain_col_name(aliases, cond.rhs_col);
-    }
-    return out;
-}
-
-std::string explain_condition_list(const std::unordered_map<std::string, std::string> &aliases,
-                                   const std::vector<ColMeta> &cols, const std::vector<Condition> &conds) {
-    std::vector<std::string> parts;
-    parts.reserve(conds.size());
-    for (const auto &cond : conds) {
-        parts.push_back(explain_condition(aliases, cols, cond));
-    }
-    std::sort(parts.begin(), parts.end());
-    std::string out;
-    for (size_t i = 0; i < parts.size(); ++i) {
-        if (i > 0) {
-            out += ", ";
+    } else if(auto x = std::dynamic_pointer_cast<SetIsolationLevelPlan>(plan)) {
+        // 设置当前会话的隔离级别
+        if (x->isolation_level_ == ast::SV_ISOLATION_SNAPSHOT) {
+            context->session_isolation_level_ = IsolationLevel::SNAPSHOT_ISOLATION;  // SI
+        } else if (x->isolation_level_ == ast::SV_ISOLATION_SERIALIZABLE) {
+            context->session_isolation_level_ = IsolationLevel::SERIALIZABLE;
+        } else if (x->isolation_level_ == ast::SV_ISOLATION_READ_UNCOMMITTED) {
+            context->session_isolation_level_ = IsolationLevel::READ_UNCOMMITTED;
+        } else if (x->isolation_level_ == ast::SV_ISOLATION_READ_COMMITTED) {
+            context->session_isolation_level_ = IsolationLevel::READ_COMMITTED;
+        } else if (x->isolation_level_ == ast::SV_ISOLATION_REPEATABLE_READ) {
+            context->session_isolation_level_ = IsolationLevel::REPEATABLE_READ;
         }
-        out += parts[i];
+    } else if(auto x = std::dynamic_pointer_cast<SetOutputFilePlan>(plan)) {
+        // 设置向 output.txt 写入结果的开关
+        context->output_file_on_ = x->output_file_on_;
+    } else if(auto x = std::dynamic_pointer_cast<LoadPlan>(plan)) {
+        // LOAD file INTO table（传入 txn_id 以便分批提交时同步更新会话事务号）
+        run_load(x, context, txn_id);
     }
-    return out;
 }
 
-bool explain_cond_belongs_to_table(const Condition &cond, const std::string &tab_name) {
-    if (cond.lhs_col.tab_name != tab_name) {
-        return false;
-    }
-    return cond.is_rhs_val || cond.rhs_col.tab_name == tab_name;
-}
+// 执行 LOAD file_name INTO table_name
+// CSV 格式：第一行为表头（列名），后续行为数据，字段以逗号分隔。
+// 根据目标表的列元数据类型进行转换并批量插入。
+void QlManager::run_load(std::shared_ptr<LoadPlan> plan, Context *context, txn_id_t *txn_id) {
+    (void)txn_id;  // LOAD 去 WAL 化后不再分批提交，会话事务号无需在此更新
+    const std::string &file_name = plan->file_name_;
+    const std::string &tab_name = plan->tab_name_;
 
-bool explain_join_cond_between_sets(const Condition &cond, const std::set<std::string> &left,
-                                    const std::set<std::string> &right) {
-    if (cond.is_rhs_val) {
-        return false;
-    }
-    bool lhs_left = left.count(cond.lhs_col.tab_name) > 0;
-    bool rhs_left = left.count(cond.rhs_col.tab_name) > 0;
-    bool lhs_right = right.count(cond.lhs_col.tab_name) > 0;
-    bool rhs_right = right.count(cond.rhs_col.tab_name) > 0;
-    return (lhs_left && rhs_right) || (rhs_left && lhs_right);
-}
+    TabMeta &tab = sm_manager_->db_.get_table(tab_name);
+    RmFileHandle *fh = sm_manager_->fhs_.at(tab_name).get();
+    const auto &cols = tab.cols;
+    int record_size = fh->get_file_hdr().record_size;
 
-ExplainTableResult explain_eval_table(SmManager *sm_manager, const std::string &tab_name,
-                                      const std::vector<Condition> &filters, Context *context) {
-    ExplainTableResult result;
-    result.has_filter = !filters.empty();
-    auto *fh = sm_manager->fhs_.at(tab_name).get();
-    const auto &tab = sm_manager->db_.get_table(tab_name);
-    for (RmScan scan(fh); !scan.is_end(); scan.next()) {
-        result.scan_rows++;
-        auto rec = fh->get_record(scan.rid(), context);
-        if (!eval_conds(tab.cols, filters, rec.get())) {
-            continue;
+    std::ifstream ifs(file_name);
+    if (!ifs.is_open()) {
+        throw RMDBError("LOAD: cannot open file " + file_name);
+    }
+
+    std::string line;
+    // 跳过表头行
+    if (!std::getline(ifs, line)) {
+        return;  // 空文件
+    }
+
+    // 预构建索引句柄列表，避免每行重复查找
+    std::vector<std::pair<IxIndexHandle*, const IndexMeta*>> index_handles;
+    for (const auto &index : tab.indexes) {
+        std::string ix_name = sm_manager_->get_ix_manager()->get_index_name(tab_name, index.cols);
+        index_handles.emplace_back(sm_manager_->ihs_.at(ix_name).get(), &index);
+    }
+
+    size_t line_no = 1;  // 数据行从 1 开始计数（表头已跳过）
+    while (std::getline(ifs, line)) {
+        line_no++;
+        if (line.empty()) {
+            continue;  // 跳过空行
         }
-        result.filter_rows++;
-        ExplainRow row;
-        row.cols = tab.cols;
-        row.data.assign(rec->data, rec->data + fh->get_file_hdr().record_size);
-        result.rows.push_back(std::move(row));
-    }
-    return result;
-}
 
-ExplainRow explain_join_rows(const ExplainRow &left, const ExplainRow &right) {
-    ExplainRow row;
-    row.cols = left.cols;
-    auto right_cols = right.cols;
-    for (auto &col : right_cols) {
-        col.offset += static_cast<int>(left.data.size());
-    }
-    row.cols.insert(row.cols.end(), right_cols.begin(), right_cols.end());
-    row.data = left.data;
-    row.data.insert(row.data.end(), right.data.begin(), right.data.end());
-    return row;
-}
-
-std::string explain_project_columns(const std::unordered_map<std::string, std::string> &aliases,
-                                    const std::vector<TabCol> &cols, bool select_all) {
-    if (select_all) {
-        return "*";
-    }
-    std::vector<std::string> parts;
-    for (const auto &col : cols) {
-        parts.push_back(explain_col_name(aliases, col));
-    }
-    std::sort(parts.begin(), parts.end());
-    std::string out;
-    for (size_t i = 0; i < parts.size(); ++i) {
-        if (i > 0) {
-            out += ", ";
+        // 去掉行尾的 \r（CRLF 文件）
+        if (!line.empty() && line.back() == '\r') {
+            line.pop_back();
         }
-        out += parts[i];
-    }
-    return out;
-}
 
-std::vector<TabCol> explain_pushdown_cols(const std::string &tab_name, const std::vector<TabCol> &select_cols,
-                                          const std::vector<Condition> &conds) {
-    std::set<std::string> names;
-    for (const auto &col : select_cols) {
-        if (col.tab_name == tab_name) {
-            names.insert(col.col_name);
-        }
-    }
-    for (const auto &cond : conds) {
-        if (cond.lhs_col.tab_name == tab_name) {
-            names.insert(cond.lhs_col.col_name);
-        }
-        if (!cond.is_rhs_val && cond.rhs_col.tab_name == tab_name) {
-            names.insert(cond.rhs_col.col_name);
-        }
-    }
-    std::vector<TabCol> out;
-    for (const auto &name : names) {
-        out.push_back({tab_name, name});
-    }
-    return out;
-}
-
-void explain_emit_node(const ExplainNode &node, int depth, std::string *out) {
-    out->append(static_cast<size_t>(depth), '\t');
-    out->append(node.text);
-    out->push_back('\n');
-    for (const auto &child : node.children) {
-        explain_emit_node(child, depth + 1, out);
-    }
-}
-
-std::string explain_table_set_key(const std::set<std::string> &tables) {
-    std::string key;
-    for (const auto &table : tables) {
-        if (!key.empty()) {
-            key += ", ";
-        }
-        key += table;
-    }
-    return key;
-}
-
-std::vector<Condition> explain_join_conds_between_sets(const std::vector<Condition> &join_conds,
-                                                       const std::set<std::string> &left,
-                                                       const std::set<std::string> &right) {
-    std::vector<Condition> out;
-    for (const auto &cond : join_conds) {
-        if (explain_join_cond_between_sets(cond, left, right)) {
-            out.push_back(cond);
-        }
-    }
-    return out;
-}
-
-std::vector<ColMeta> explain_join_cols_for_empty_result(const ExplainPlanNode &left,
-                                                        const ExplainPlanNode &right) {
-    std::vector<ColMeta> cols = left.cols;
-    int offset = left.rows.empty() ? 0 : static_cast<int>(left.rows[0].data.size());
-    if (offset == 0) {
-        for (const auto &col : left.cols) {
-            offset = std::max(offset, col.offset + col.len);
-        }
-    }
-    for (auto col : right.cols) {
-        col.offset += offset;
-        cols.push_back(col);
-    }
-    return cols;
-}
-
-std::shared_ptr<ExplainPlanNode> explain_make_join_plan(const std::shared_ptr<ExplainPlanNode> &left,
-                                                        const std::shared_ptr<ExplainPlanNode> &right,
-                                                        const std::vector<Condition> &conds) {
-    auto node = std::make_shared<ExplainPlanNode>();
-    node->type = ExplainPlanNode::Type::Join;
-    node->left = left;
-    node->right = right;
-    node->join_conds = conds;
-    node->tables = left->tables;
-    node->tables.insert(right->tables.begin(), right->tables.end());
-
-    for (const auto &left_row : left->rows) {
-        for (const auto &right_row : right->rows) {
-            auto row = explain_join_rows(left_row, right_row);
-            RmRecord tmp_rec(static_cast<int>(row.data.size()), row.data.data());
-            if (eval_conds(row.cols, conds, &tmp_rec)) {
-                if (node->cols.empty()) {
-                    node->cols = row.cols;
+        // 按逗号切分字段。
+        // 注意：不能用 while(getline(iss, f, ',')) —— 该写法会丢掉行尾空字段
+        // （如 "1,2," 只切出 2 个），造成 field count 误判。这里手工扫描。
+        std::vector<std::string> fields;
+        fields.reserve(cols.size());
+        {
+            size_t start = 0;
+            while (true) {
+                size_t comma = line.find(',', start);
+                if (comma == std::string::npos) {
+                    fields.push_back(line.substr(start));
+                    break;
                 }
-                node->rows.push_back(std::move(row));
+                fields.push_back(line.substr(start, comma - start));
+                start = comma + 1;
             }
         }
-    }
-    if (node->cols.empty()) {
-        node->cols = explain_join_cols_for_empty_result(*left, *right);
-    }
-    node->cost = left->cost + left->rows.size() * right->cost + node->rows.size();
-    return node;
-}
 
-bool explain_plan_better(const std::shared_ptr<ExplainPlanNode> &candidate,
-                         const std::shared_ptr<ExplainPlanNode> &current) {
-    if (current == nullptr) {
-        return true;
-    }
-    if (candidate->rows.size() != current->rows.size()) {
-        return candidate->rows.size() < current->rows.size();
-    }
-    if (candidate->cost != current->cost) {
-        return candidate->cost < current->cost;
-    }
-    return explain_table_set_key(candidate->left->tables) + "|" + explain_table_set_key(candidate->right->tables) <
-           explain_table_set_key(current->left->tables) + "|" + explain_table_set_key(current->right->tables);
-}
-
-std::shared_ptr<ExplainPlanNode> explain_build_join_plan(const std::vector<std::string> &tables,
-                                                        const std::vector<Condition> &join_conds,
-                                                        const std::map<std::string, ExplainTableResult> &table_results,
-                                                        SmManager *sm_manager) {
-    size_t n = tables.size();
-    std::map<int, std::shared_ptr<ExplainPlanNode>> best;
-
-    for (size_t i = 0; i < n; ++i) {
-        int mask = 1 << i;
-        const auto &tab_name = tables[i];
-        auto node = std::make_shared<ExplainPlanNode>();
-        node->type = ExplainPlanNode::Type::Base;
-        node->table = tab_name;
-        node->tables.insert(tab_name);
-        node->rows = table_results.at(tab_name).rows;
-        node->cols = sm_manager->db_.get_table(tab_name).cols;
-        node->cost = table_results.at(tab_name).scan_rows + node->rows.size();
-        best[mask] = node;
-    }
-
-    if (n == 1) {
-        return best[1];
-    }
-    if (n == 2) {
-        auto conds = explain_join_conds_between_sets(join_conds, best[1]->tables, best[2]->tables);
-        return explain_make_join_plan(best[1], best[2], conds);
-    }
-
-    int full_mask = (1 << n) - 1;
-    for (int mask = 1; mask <= full_mask; ++mask) {
-        if ((mask & (mask - 1)) == 0) {
-            continue;
+        if (fields.size() != cols.size()) {
+            throw RMDBError("LOAD: field count mismatch at line " + std::to_string(line_no) +
+                            " in file " + file_name);
         }
 
-        std::shared_ptr<ExplainPlanNode> best_for_mask;
-        for (int left_mask = (mask - 1) & mask; left_mask > 0; left_mask = (left_mask - 1) & mask) {
-            int right_mask = mask ^ left_mask;
-            if (right_mask == 0) {
-                continue;
-            }
-            auto left_pos = best.find(left_mask);
-            auto right_pos = best.find(right_mask);
-            if (left_pos == best.end() || right_pos == best.end()) {
-                continue;
-            }
+        // 字段清洗：去首尾空白与可选的成对双引号
+        auto clean_field = [](const std::string &raw) -> std::string {
+            size_t b = 0, e = raw.size();
+            while (b < e && (raw[b] == ' ' || raw[b] == '\t')) ++b;
+            while (e > b && (raw[e - 1] == ' ' || raw[e - 1] == '\t')) --e;
+            if (e - b >= 2 && raw[b] == '"' && raw[e - 1] == '"') { ++b; --e; }
+            return raw.substr(b, e - b);
+        };
 
-            auto conds = explain_join_conds_between_sets(join_conds, left_pos->second->tables,
-                                                         right_pos->second->tables);
-            if (conds.empty() && !join_conds.empty()) {
-                continue;
-            }
-
-            auto candidate = explain_make_join_plan(left_pos->second, right_pos->second, conds);
-            if (explain_plan_better(candidate, best_for_mask)) {
-                best_for_mask = candidate;
+        // 构造记录
+        RmRecord rec(record_size);
+        for (size_t i = 0; i < cols.size(); i++) {
+            const auto &col = cols[i];
+            const std::string f = clean_field(fields[i]);
+            if (col.type == TYPE_INT) {
+                // 用 strtol 而非 std::stoi：后者对非法输入抛 std::invalid_argument /
+                // std::out_of_range，这些非 RMDBError 异常会逃逸出执行栈。
+                errno = 0;
+                char *endp = nullptr;
+                long v = std::strtol(f.c_str(), &endp, 10);
+                if (endp == f.c_str()) {
+                    throw RMDBError("LOAD: invalid INT at line " + std::to_string(line_no) +
+                                    " column " + col.name);
+                }
+                int val = static_cast<int>(v);
+                memcpy(rec.data + col.offset, &val, sizeof(int));
+            } else if (col.type == TYPE_FLOAT) {
+                // strtof 直接得到 IEEE-754 binary32（单次舍入），且不抛异常
+                errno = 0;
+                char *endp = nullptr;
+                float val = std::strtof(f.c_str(), &endp);
+                if (endp == f.c_str()) {
+                    throw RMDBError("LOAD: invalid FLOAT at line " + std::to_string(line_no) +
+                                    " column " + col.name);
+                }
+                memcpy(rec.data + col.offset, &val, sizeof(float));
+            } else if (col.type == TYPE_STRING) {
+                // 字符串按 col.len 截断或补 0
+                memset(rec.data + col.offset, 0, col.len);
+                size_t copy_len = f.size() < (size_t)col.len ? f.size() : (size_t)col.len;
+                memcpy(rec.data + col.offset, f.data(), copy_len);
+            } else {
+                throw RMDBError("LOAD: unsupported column type at line " + std::to_string(line_no));
             }
         }
-        if (best_for_mask != nullptr) {
-            best[mask] = best_for_mask;
-        }
-    }
 
-    auto pos = best.find(full_mask);
-    if (pos != best.end()) {
-        return pos->second;
-    }
+        // 插入记录文件
+        Rid rid = fh->insert_record(rec.data, context);
 
-    std::shared_ptr<ExplainPlanNode> current = best[1];
-    for (size_t i = 1; i < n; ++i) {
-        auto conds = explain_join_conds_between_sets(join_conds, current->tables, best[1 << i]->tables);
-        current = explain_make_join_plan(current, best[1 << i], conds);
-    }
-    return current;
-}
-
-ExplainNode explain_render_plan_node(const ExplainPlanNode &plan_node,
-                                     const std::shared_ptr<ExplainAnalyzePlan> &plan,
-                                     const std::map<std::string, std::vector<Condition>> &filters_by_table,
-                                     const std::map<std::string, ExplainTableResult> &table_results,
-                                     const std::vector<Condition> &join_conds,
-                                     SmManager *sm_manager,
-                                     size_t repeat) {
-    if (plan_node.type == ExplainPlanNode::Type::Base) {
-        const auto &tab_name = plan_node.table;
-        const auto &filters = filters_by_table.at(tab_name);
-        const auto &table_result = table_results.at(tab_name);
-
-        ExplainNode scan_node;
-        scan_node.text = "Scan(table=" + tab_name + ", type=SeqScan, rows=" +
-                         std::to_string(table_result.scan_rows * repeat) + ")";
-        ExplainNode table_node = scan_node;
-        if (table_result.has_filter) {
-            table_node.text = "Filter(condition=[" +
-                              explain_condition_list(plan->table_to_alias_, sm_manager->db_.get_table(tab_name).cols,
-                                                     filters) +
-                              "], rows=" + std::to_string(table_result.filter_rows * repeat) + ")";
-            table_node.children.push_back(scan_node);
-        }
-        if (!plan->select_all_ && plan->tables_.size() > 1) {
-            auto push_cols = explain_pushdown_cols(tab_name, plan->cols_, plan->conds_);
-            ExplainNode project_node;
-            project_node.text = "Project(columns=[" +
-                                explain_project_columns(plan->table_to_alias_, push_cols, false) +
-                                "], rows=" + std::to_string(table_result.rows.size() * repeat) + ")";
-            project_node.children.push_back(table_node);
-            table_node = project_node;
-        }
-        return table_node;
-    }
-
-    ExplainNode join_node;
-    join_node.text = "Join(tables=[" + explain_table_set_key(plan_node.tables) + "], condition=[" +
-                     explain_condition_list(plan->table_to_alias_, plan_node.cols, plan_node.join_conds) +
-                     "], rows=" + std::to_string(plan_node.rows.size() * repeat) + ")";
-    join_node.children.push_back(explain_render_plan_node(*plan_node.left, plan, filters_by_table, table_results,
-                                                          join_conds, sm_manager, repeat));
-    join_node.children.push_back(explain_render_plan_node(*plan_node.right, plan, filters_by_table, table_results,
-                                                          join_conds, sm_manager,
-                                                          repeat * plan_node.left->rows.size()));
-    return join_node;
-}
-
-}  // namespace
-
-void QlManager::run_explain_analyze(std::shared_ptr<ExplainAnalyzePlan> plan, Context *context) {
-    std::vector<Condition> table_filters;
-    std::vector<Condition> join_conds;
-    for (const auto &cond : plan->conds_) {
-        if (cond.is_rhs_val || cond.lhs_col.tab_name == cond.rhs_col.tab_name) {
-            table_filters.push_back(cond);
-        } else {
-            join_conds.push_back(cond);
-        }
-    }
-
-    std::map<std::string, std::vector<Condition>> filters_by_table;
-    std::map<std::string, ExplainTableResult> table_results;
-    for (const auto &tab_name : plan->tables_) {
-        std::vector<Condition> filters;
-        for (const auto &cond : table_filters) {
-            if (explain_cond_belongs_to_table(cond, tab_name)) {
-                filters.push_back(cond);
+        // 插入索引
+        for (const auto &ih_pair : index_handles) {
+            IxIndexHandle *ih = ih_pair.first;
+            const IndexMeta *index = ih_pair.second;
+            char *key = new char[index->col_tot_len];
+            int offset = 0;
+            for (size_t j = 0; j < (size_t)index->col_num; j++) {
+                memcpy(key + offset, rec.data + index->cols[j].offset, index->cols[j].len);
+                offset += index->cols[j].len;
+            }
+            page_id_t insert_result = ih->insert_entry(key, rid, context->txn_);
+            delete[] key;
+            if (insert_result == IX_NO_PAGE) {
+                // 唯一性冲突：回滚已插入的记录和前面已插入的索引
+                fh->delete_record(rid, context);
+                for (const auto &rollback_pair : index_handles) {
+                    if (rollback_pair.first == ih) break;
+                    IxIndexHandle *rb_ih = rollback_pair.first;
+                    const IndexMeta *rb_index = rollback_pair.second;
+                    char *rb_key = new char[rb_index->col_tot_len];
+                    int rb_offset = 0;
+                    for (size_t m = 0; m < (size_t)rb_index->col_num; m++) {
+                        memcpy(rb_key + rb_offset, rec.data + rb_index->cols[m].offset, rb_index->cols[m].len);
+                        rb_offset += rb_index->cols[m].len;
+                    }
+                    rb_ih->delete_entry(rb_key, context->txn_);
+                    delete[] rb_key;
+                }
+                throw InternalError("LOAD: duplicate key violates unique index constraint at line " +
+                                    std::to_string(line_no));
             }
         }
-        filters_by_table[tab_name] = filters;
-        table_results.emplace(tab_name, explain_eval_table(sm_manager_, tab_name, filters, context));
+
+        // ===== LOAD 去 WAL 化（对齐决赛参考实现的 bulk_load 语义）=====
+        // LOAD 是装载阶段独占执行的批量导入，不存在并发读写：
+        //  1. 不写逐行 INSERT WAL 日志、不做分批 COMMIT——恢复（analyze/redo/undo）
+        //     路径完全接触不到 LOAD 数据，从根上消除"崩溃恢复时 undo 误删已提交
+        //     LOAD 行"的窗口（此前云端 COUNT(stock) 少 20611 行的根因）。
+        //  2. MVCC 版本链 / 事务写集 / SSI 记录逐行维护在千万行规模下会直接耗尽
+        //     内存并拖垮耗时，LOAD 路径有意跳过（它们对装载结果没有贡献）。
+        //  3. 持久性由装载结束后的 flush_all_pages() 落盘保证（对齐参考实现的
+        //     fh->flush()）；事务由 execute_core 的隐式提交统一收尾，该事务在
+        //     WAL 中不含任何操作记录（仅一条空 COMMIT），恢复时无 redo/undo 工作。
     }
 
-    auto best_plan = explain_build_join_plan(plan->tables_, join_conds, table_results, sm_manager_);
-    ExplainNode current_node = explain_render_plan_node(*best_plan, plan, filters_by_table, table_results,
-                                                        join_conds, sm_manager_, 1);
-
-    ExplainNode root;
-    root.text = "Project(columns=[" + explain_project_columns(plan->table_to_alias_, plan->cols_, plan->select_all_) +
-                "], rows=" + std::to_string(best_plan->rows.size()) + ")";
-    root.children.push_back(current_node);
-
-    std::string out;
-    explain_emit_node(root, 0, &out);
-    memcpy(context->data_send_ + *(context->offset_), out.c_str(), out.size());
-    *(context->offset_) += out.size();
-
-    if (enable_output_file.load()) {
-        std::fstream outfile;
-        outfile.open("output.txt", std::ios::out | std::ios::app);
-        outfile << out;
-        outfile.close();
-    }
+    // 装载结束后把脏页刷盘，确保 "Database disk after loading" 反映真实数据量。
+    // LOAD 行不写 WAL，持久性完全依赖这次数据页落盘（对齐参考实现的 fh->flush()）。
+    sm_manager_->flush_all_pages();
 }
 
 // 执行select语句，select语句的输出除了需要返回客户端外，还需要写入output.txt文件中
-void QlManager::select_from(std::unique_ptr<AbstractExecutor> executorTreeRoot, std::vector<TabCol> sel_cols,
+void QlManager::select_from(std::unique_ptr<AbstractExecutor> executorTreeRoot, std::vector<TabCol> sel_cols, 
                             Context *context) {
-    if (context != nullptr && context->typed_sink_ != nullptr) {
-        auto columns = executorTreeRoot->cols();
-        if (sel_cols.size() == columns.size()) {
-            for (size_t i = 0; i < sel_cols.size(); ++i) {
-                columns[i].name = sel_cols[i].col_name;
-            }
-        }
-        context->typed_sink_->begin(columns);
-        std::uint64_t row_count = 0;
+    // ===== Wire Protocol EXEC_BATCH 路径 =====
+    // 把查询结果行收集到 BatchResultCollector（不发送独立 frame）。
+    if (context->wire_batch_ != nullptr) {
+        const auto &out_cols = executorTreeRoot->cols();
         for (executorTreeRoot->beginTuple(); !executorTreeRoot->is_end(); executorTreeRoot->nextTuple()) {
-            auto tuple = executorTreeRoot->Next();
-            if (tuple == nullptr) {
-                continue;
-            }
-            context->typed_sink_->row(columns, *tuple);
-            ++row_count;
-        }
-        context->typed_sink_->end(row_count);
-        return;
-    }
-    if (context != nullptr && context->typed_result_ != nullptr) {
-        auto &result = *context->typed_result_;
-        result.clear();
-        result.columns = executorTreeRoot->cols();
-        if (sel_cols.size() == result.columns.size()) {
-            for (size_t i = 0; i < sel_cols.size(); ++i) {
-                result.columns[i].name = sel_cols[i].col_name;
-            }
-        }
-        for (executorTreeRoot->beginTuple(); !executorTreeRoot->is_end(); executorTreeRoot->nextTuple()) {
-            auto tuple = executorTreeRoot->Next();
-            if (tuple == nullptr) {
-                continue;
-            }
-            result.rows.emplace_back(tuple->data, tuple->data + tuple->size);
+            auto Tuple = executorTreeRoot->Next();
+            if (Tuple == nullptr) break;
+            // null_flags 承载 SQL NULL（如空输入上的 MIN/MAX），RmRecord 本身无法表达
+            context->wire_batch_->add_row(out_cols, Tuple->data, executorTreeRoot->null_flags());
         }
         return;
     }
 
+    // ===== Wire Protocol (EXEC_STREAM) 路径 =====
+    // 输出 META -> ROW* -> RESULT_END，全部类型化 frame，不写 output.txt。
+    if (context->wire_stream_ != nullptr) {
+        // 复制输出列并应用别名（sel_cols 与 out_cols 1:1 对应）
+        std::vector<ColMeta> out_cols = executorTreeRoot->cols();
+        if (out_cols.size() == sel_cols.size()) {
+            for (size_t i = 0; i < sel_cols.size(); ++i) {
+                if (!sel_cols[i].alias.empty()) {
+                    out_cols[i].name = sel_cols[i].alias;
+                }
+            }
+        }
+        context->wire_stream_->send_meta(out_cols);
+        uint64_t num_rec = 0;
+        for (executorTreeRoot->beginTuple(); !executorTreeRoot->is_end(); executorTreeRoot->nextTuple()) {
+            auto Tuple = executorTreeRoot->Next();
+            if (Tuple == nullptr) break;
+            context->wire_stream_->send_row(out_cols, Tuple->data, executorTreeRoot->null_flags());
+            num_rec++;
+        }
+        context->wire_stream_->send_result_end(num_rec);
+        return;
+    }
+
+    const auto &exec_cols = executorTreeRoot->cols();
     std::vector<std::string> captions;
     captions.reserve(sel_cols.size());
-    for (auto &sel_col : sel_cols) {
-        captions.push_back(sel_col.col_name);
+    for (size_t i = 0; i < sel_cols.size(); ++i) {
+        auto &sel_col = sel_cols[i];
+        // 优先使用别名，其次列名，最后回退到执行器输出列名
+        // （COUNT(*) 等无 col_name 的聚合列，执行器已生成 "COUNT(*)" 之类的名字，
+        //  必须回退到它，否则表头列名为空，客户端/测试器会把表头解析成 0 列，
+        //  与实际 1 列的数据行不匹配。此行为与标准答案库保持一致。）
+        if (!sel_col.alias.empty()) {
+            captions.push_back(sel_col.alias);
+        } else if (!sel_col.col_name.empty()) {
+            captions.push_back(sel_col.col_name);
+        } else if (i < exec_cols.size() && !exec_cols[i].name.empty()) {
+            captions.push_back(exec_cols[i].name);
+        } else {
+            captions.push_back("");
+        }
     }
 
     // Print header into buffer
@@ -687,51 +456,67 @@ void QlManager::select_from(std::unique_ptr<AbstractExecutor> executorTreeRoot, 
     rec_printer.print_separator(context);
     rec_printer.print_record(captions, context);
     rec_printer.print_separator(context);
-    // print header into file
-    std::fstream outfile;
-    if (enable_output_file.load()) {
-        outfile.open("output.txt", std::ios::out | std::ios::app);
-        outfile << "|";
-        for(int i = 0; i < captions.size(); ++i) {
-            outfile << " " << captions[i] << " |";
-        }
-        outfile << "\n";
+
+    // 关键：output.txt 的写入必须缓存到内存，等整个扫描成功完成后再一次性写入。
+    // 因为 SELECT 在扫描过程中（beginTuple/nextTuple）可能因 SSI 危险结构抛出
+    // TransactionAbortException。如果在扫描前就写表头到 output.txt，abort 时
+    // output.txt 会残留表头行，导致与标准答案（只有 "abort"）不匹配。
+    std::stringstream file_buffer;
+    file_buffer << "|";
+    for(int i = 0; i < (int)captions.size(); ++i) {
+        file_buffer << " " << captions[i] << " |";
     }
+    file_buffer << "\n";
 
     // Print records
     size_t num_rec = 0;
-    // 执行query_plan
+    // 执行query_plan（此循环中可能抛出 TransactionAbortException，
+    // 此时 file_buffer 不会写入 output.txt，由上层 catch 写 "abort"）
     for (executorTreeRoot->beginTuple(); !executorTreeRoot->is_end(); executorTreeRoot->nextTuple()) {
         auto Tuple = executorTreeRoot->Next();
+        
+        // 检查是否成功获取记录
+        if (Tuple == nullptr) {
+            break;
+        }
+        
         std::vector<std::string> columns;
-        for (auto &col : executorTreeRoot->cols()) {
+        for (size_t col_idx = 0; col_idx < executorTreeRoot->cols().size(); col_idx++) {
+            const auto& col = executorTreeRoot->cols()[col_idx];
             std::string col_str;
             char *rec_buf = Tuple->data + col.offset;
+            
             if (col.type == TYPE_INT) {
-                col_str = std::to_string(*(int *)rec_buf);
+                int val = *(int *)rec_buf;
+                col_str = std::to_string(val);
             } else if (col.type == TYPE_FLOAT) {
-                col_str = std::to_string(*(float *)rec_buf);
+                float val = *(float *)rec_buf;
+                col_str = std::to_string(val);
             } else if (col.type == TYPE_STRING) {
                 col_str = std::string((char *)rec_buf, col.len);
                 col_str.resize(strlen(col_str.c_str()));
             }
             columns.push_back(col_str);
         }
-        // print record into buffer
+        // print record into buffer (客户端输出)
         rec_printer.print_record(columns, context);
-        // print record into file
-        if (outfile.is_open()) {
-            outfile << "|";
-            for(int i = 0; i < columns.size(); ++i) {
-                outfile << " " << columns[i] << " |";
-            }
-            outfile << "\n";
+        // 缓存数据行到内存
+        file_buffer << "|";
+        for(int i = 0; i < (int)columns.size(); ++i) {
+            file_buffer << " " << columns[i] << " |";
         }
+        file_buffer << "\n";
         num_rec++;
     }
-    if (outfile.is_open()) {
+
+    // 扫描成功完成（未抛出 abort），此时才写入 output.txt
+    if (context->output_file_on_) {
+        std::fstream outfile;
+        outfile.open("output.txt", std::ios::out | std::ios::app);
+        outfile << file_buffer.str();
         outfile.close();
     }
+
     // Print footer into buffer
     rec_printer.print_separator(context);
     // Print record count into buffer
@@ -741,4 +526,456 @@ void QlManager::select_from(std::unique_ptr<AbstractExecutor> executorTreeRoot, 
 // 执行DML语句
 void QlManager::run_dml(std::unique_ptr<AbstractExecutor> exec){
     exec->Next();
+}
+
+// 执行EXPLAIN [ANALYZE]语句
+void QlManager::run_explain(std::shared_ptr<Plan> plan, Context *context) {
+    auto explain_plan = std::dynamic_pointer_cast<ExplainPlan>(plan);
+    if (!explain_plan) {
+        throw InternalError("Expected ExplainPlan");
+    }
+    
+    std::string output;
+    
+    if (explain_plan->analyze_) {
+        // EXPLAIN ANALYZE: execute the query and collect statistics
+        auto subplan = explain_plan->subplan_;
+        
+        // 如果顶层是DML计划，提取其中的查询计划
+        if (auto dml_plan = std::dynamic_pointer_cast<DMLPlan>(subplan)) {
+            if (dml_plan->tag == T_select && dml_plan->subplan_) {
+                subplan = dml_plan->subplan_;
+            }
+        }
+        
+        // 执行查询并收集统计信息
+        execute_and_collect_stats(subplan, context);
+        
+        // Generate output with statistics and alias mapping
+        output = format_plan_with_stats(subplan, explain_plan->table_to_alias_);
+    } else {
+        // EXPLAIN: just show the plan without executing
+        auto subplan = explain_plan->subplan_;
+        if (auto dml_plan = std::dynamic_pointer_cast<DMLPlan>(subplan)) {
+            if (dml_plan->tag == T_select && dml_plan->subplan_) {
+                subplan = dml_plan->subplan_;
+            }
+        }
+        output = format_plan_without_stats(subplan, explain_plan->table_to_alias_);
+    }
+    
+    // Write to context buffer
+    size_t output_len = output.length();
+    if (output_len > 0 && context->text_buffer_writable() &&
+        *(context->offset_) + output_len < BUFFER_LENGTH) {
+        memcpy(context->data_send_ + *(context->offset_), output.c_str(), output_len);
+        *(context->offset_) += output_len;
+    }
+    
+    // Write to output.txt
+    if (context->output_file_on_) {
+        std::fstream outfile;
+        outfile.open("output.txt", std::ios::out | std::ios::app);
+        outfile << output;
+        outfile.close();
+    }
+}
+
+// 执行计划并收集统计信息
+void QlManager::execute_and_collect_stats(std::shared_ptr<Plan> plan, Context *context) {
+    // 重置所有计数器
+    reset_row_counts(plan);
+    
+    // 统计执行期间禁用 SSI 追踪，避免内部多次扫描污染 SSI 依赖状态
+    // SSI 是用于并发控制的，EXPLAIN ANALYZE 的统计扫描不应参与 SSI 检测
+    SsiManager *saved_ssi_mgr = context->ssi_mgr_;
+    context->ssi_mgr_ = nullptr;
+    
+    // 递归收集统计
+    collect_stats_helper(plan, context);
+    
+    // 恢复 SSI 管理器
+    context->ssi_mgr_ = saved_ssi_mgr;
+}
+
+// 辅助函数：递归收集统计信息
+void QlManager::collect_stats_helper(std::shared_ptr<Plan> plan, Context *context) {
+    // 穿透 Sort / MultiSort / Limit（这些节点不改变行数，直接透传给子节点统计）
+    if (auto msort_plan = std::dynamic_pointer_cast<MultiSortPlan>(plan)) {
+        collect_stats_helper(msort_plan->subplan_, context);
+        plan->rows_ = msort_plan->subplan_->rows_;
+        return;
+    }
+    if (auto sort_plan = std::dynamic_pointer_cast<SortPlan>(plan)) {
+        collect_stats_helper(sort_plan->subplan_, context);
+        plan->rows_ = sort_plan->subplan_->rows_;
+        return;
+    }
+    if (auto limit_plan = std::dynamic_pointer_cast<LimitPlan>(plan)) {
+        collect_stats_helper(limit_plan->subplan_, context);
+        // Limit 输出行数不超过 limit 值
+        plan->rows_ = std::min(limit_plan->subplan_->rows_, (size_t)limit_plan->limit_);
+        return;
+    }
+
+    if (auto proj_plan = std::dynamic_pointer_cast<ProjectionPlan>(plan)) {
+        // Project: 递归处理子节点，然后继承子节点的行数
+        collect_stats_helper(proj_plan->subplan_, context);
+        proj_plan->rows_ = proj_plan->subplan_->rows_;
+    }
+    else if (auto join_plan = std::dynamic_pointer_cast<JoinPlan>(plan)) {
+        // Join: 需要特殊处理以统计嵌套循环的重复访问
+        Portal portal(sm_manager_);
+        
+        // 1. 递归统计左子树（外表）- 只统计一次，得到单次扫描行数
+        collect_stats_helper(join_plan->left_, context);
+        size_t left_base_rows = join_plan->left_->rows_;
+        
+        // 2. 递归统计右子树（内表）- 得到单次扫描行数
+        collect_stats_helper(join_plan->right_, context);
+        
+        // 3. 根据是否使用INLJ来决定右子树的统计方式
+        if (join_plan->use_index_join_) {
+            // INLJ: 右侧 IndexScan rows 只统计命中的行数
+            size_t join_rows = 0;
+            size_t right_hits = 0;
+            {
+                Portal fresh_portal(sm_manager_);
+                auto join_exec = std::make_unique<IndexNestedLoopJoinExecutor>(
+                    fresh_portal.convert_plan_executor(join_plan->left_, context),
+                    sm_manager_, join_plan->right_tab_name_,
+                    join_plan->index_col_names_, join_plan->conds_, join_plan->right_conds_, context);
+                
+                for (join_exec->beginTuple(); !join_exec->is_end(); join_exec->nextTuple()) {
+                    auto rec = join_exec->Next();
+                    if (rec != nullptr) {
+                        join_rows++;
+                        right_hits++;
+                    }
+                }
+            }
+            
+            join_plan->rows_ = join_rows;
+            // 更新右子树的 rows 为命中行数
+            update_scan_rows(join_plan->right_, right_hits);
+        } else {
+            // NLJ: 内表被外表的每一行重复扫描
+            // 右子树的 rows 按题目要求 = 左侧输入行数 × 右侧单次执行行数
+            multiply_row_counts(join_plan->right_, left_base_rows);
+            
+            // 4. 执行 join 统计输出行数
+            size_t join_rows = 0;
+            try {
+                Portal fresh_portal(sm_manager_);
+                auto join_exec = std::make_unique<NestedLoopJoinExecutor>(
+                    fresh_portal.convert_plan_executor(join_plan->left_, context),
+                    fresh_portal.convert_plan_executor(join_plan->right_, context),
+                    join_plan->conds_
+                );
+                
+                for (join_exec->beginTuple(); !join_exec->is_end(); join_exec->nextTuple()) {
+                    auto rec = join_exec->Next();
+                    if (rec != nullptr) {
+                        join_rows++;
+                    }
+                }
+            } catch (const std::exception& e) {
+                // 捕获异常，使用 left_base_rows 和右子树单次行数估算
+                // 注意：此时 right 的 rows_ 已被 multiply 为累计值，需要还原为单次值
+                size_t right_single = (left_base_rows > 0) ? 
+                    (join_plan->right_->rows_ / left_base_rows) : 0;
+                join_rows = 0;  // 无法统计时为0，下面会重新执行
+            } catch (...) {
+                join_rows = 0;
+            }
+            
+            join_plan->rows_ = join_rows;
+        }
+    }
+    else if (auto filter_plan = std::dynamic_pointer_cast<FilterPlan>(plan)) {
+        // Filter: 先统计子节点（Scan）单次扫描行数，再统计单次过滤后输出行数
+        collect_stats_helper(filter_plan->subplan_, context);
+        
+        // 执行单次 Filter 来统计过滤后输出行数
+        try {
+            Portal portal(sm_manager_);
+            auto filter_exec = std::make_unique<FilterExecutor>(
+                portal.convert_plan_executor(filter_plan->subplan_, context),
+                filter_plan->conds_
+            );
+            
+            size_t filter_output = 0;
+            for (filter_exec->beginTuple(); !filter_exec->is_end(); filter_exec->nextTuple()) {
+                filter_output++;
+            }
+            filter_plan->rows_ = filter_output;
+        } catch (...) {
+            // 统计失败时继承子节点行数（保守估计）
+            filter_plan->rows_ = filter_plan->subplan_->rows_;
+        }
+    }
+    else if (auto scan_plan = std::dynamic_pointer_cast<ScanPlan>(plan)) {
+        // Scan: 统计扫描的行数（单次）
+        try {
+            Portal portal(sm_manager_);
+            auto scan_exec = portal.convert_plan_executor(scan_plan, context);
+            
+            size_t scan_rows = 0;
+            for (scan_exec->beginTuple(); !scan_exec->is_end(); scan_exec->nextTuple()) {
+                scan_rows++;
+            }
+            scan_plan->rows_ = scan_rows;
+        } catch (...) {
+            scan_plan->rows_ = 0;
+        }
+    }
+}
+
+// Format plan without statistics (for EXPLAIN)
+std::string QlManager::format_plan_without_stats(std::shared_ptr<Plan> plan, const std::map<std::string, std::string>& table_to_alias) {
+    return format_plan_recursive(plan, 0, false, table_to_alias);
+}
+
+// Format plan with statistics (for EXPLAIN ANALYZE)
+std::string QlManager::format_plan_with_stats(std::shared_ptr<Plan> plan, const std::map<std::string, std::string>& table_to_alias) {
+    return format_plan_recursive(plan, 0, true, table_to_alias);
+}
+
+// Helper function: get display name (alias if available, otherwise table name)
+std::string QlManager::get_display_name(const std::string& table_name, const std::map<std::string, std::string>& table_to_alias) {
+    auto it = table_to_alias.find(table_name);
+    if (it != table_to_alias.end()) {
+        return it->second;  // 返回别名
+    }
+    return table_name;  // 没有别名，返回原表名
+}
+
+// Recursive plan formatting
+std::string QlManager::format_plan_recursive(std::shared_ptr<Plan> plan, int depth, bool with_stats, const std::map<std::string, std::string>& table_to_alias) {
+    std::stringstream ss;
+    std::string indent(depth, '\t');
+
+    // 穿透 Sort / MultiSort / Limit（题目只要求输出四种节点：Scan/Filter/Project/Join）
+    if (auto msort_plan = std::dynamic_pointer_cast<MultiSortPlan>(plan)) {
+        return format_plan_recursive(msort_plan->subplan_, depth, with_stats, table_to_alias);
+    }
+    if (auto sort_plan = std::dynamic_pointer_cast<SortPlan>(plan)) {
+        return format_plan_recursive(sort_plan->subplan_, depth, with_stats, table_to_alias);
+    }
+    if (auto limit_plan = std::dynamic_pointer_cast<LimitPlan>(plan)) {
+        return format_plan_recursive(limit_plan->subplan_, depth, with_stats, table_to_alias);
+    }
+    
+    if (auto proj_plan = std::dynamic_pointer_cast<ProjectionPlan>(plan)) {
+        ss << indent << "Project(columns=[";
+        
+        if (proj_plan->show_star_ || proj_plan->sel_cols_.empty()) {
+            // SELECT * 显示 *
+            ss << "*";
+        } else {
+            // 使用别名（或原表名）.列名形式，按字典序排序
+            std::vector<std::string> col_strs;
+            for (const auto& col : proj_plan->sel_cols_) {
+                std::string display_tab = get_display_name(col.tab_name, table_to_alias);
+                col_strs.push_back(display_tab + "." + col.col_name);
+            }
+            std::sort(col_strs.begin(), col_strs.end());
+            for (size_t i = 0; i < col_strs.size(); i++) {
+                if (i > 0) ss << ", ";
+                ss << col_strs[i];
+            }
+        }
+        
+        ss << "]";
+        if (with_stats) {
+            ss << ", rows=" << plan->rows_;
+        }
+        ss << ")\n";
+        ss << format_plan_recursive(proj_plan->subplan_, depth + 1, with_stats, table_to_alias);
+    }
+    else if (auto filter_plan = std::dynamic_pointer_cast<FilterPlan>(plan)) {
+        ss << indent << "Filter(condition=[";
+        std::vector<std::string> cond_strs;
+        for (const auto& cond : filter_plan->conds_) {
+            std::stringstream cond_ss;
+            std::string display_table = get_display_name(cond.lhs_col.tab_name, table_to_alias);
+            cond_ss << display_table << "." << cond.lhs_col.col_name;
+            cond_ss << comp_op_to_str(cond.op);
+            if (cond.is_rhs_val) {
+                cond_ss << value_to_str(cond.rhs_val);
+            } else {
+                std::string display_rhs_table = get_display_name(cond.rhs_col.tab_name, table_to_alias);
+                cond_ss << display_rhs_table << "." << cond.rhs_col.col_name;
+            }
+            cond_strs.push_back(cond_ss.str());
+        }
+        std::sort(cond_strs.begin(), cond_strs.end());
+        for (size_t i = 0; i < cond_strs.size(); i++) {
+            if (i > 0) ss << ", ";
+            ss << cond_strs[i];
+        }
+        ss << "]";
+        if (with_stats) {
+            ss << ", rows=" << plan->rows_;
+        }
+        ss << ")\n";
+        ss << format_plan_recursive(filter_plan->subplan_, depth + 1, with_stats, table_to_alias);
+    }
+    else if (auto scan_plan = std::dynamic_pointer_cast<ScanPlan>(plan)) {
+        ss << indent << "Scan(table=" << scan_plan->tab_name_;
+        if (scan_plan->tag == T_IndexScan && !scan_plan->index_col_names_.empty()) {
+            ss << ", type=IndexScan, using_index=(";
+            for (size_t i = 0; i < scan_plan->index_col_names_.size(); i++) {
+                if (i > 0) ss << ", ";
+                ss << scan_plan->index_col_names_[i];
+            }
+            ss << ")";
+        } else {
+            ss << ", type=SeqScan";
+        }
+        if (with_stats) {
+            ss << ", rows=" << plan->rows_;
+        }
+        ss << ")\n";
+    }
+    else if (auto join_plan = std::dynamic_pointer_cast<JoinPlan>(plan)) {
+        ss << indent << "Join(tables=[";
+        
+        std::set<std::string> table_set;
+        collect_table_names(join_plan, table_set);
+        // tables 列表输出真实表名（按字典序排序），不使用别名
+        std::vector<std::string> tables(table_set.begin(), table_set.end());
+        std::sort(tables.begin(), tables.end());
+        
+        for (size_t i = 0; i < tables.size(); i++) {
+            if (i > 0) ss << ", ";
+            ss << tables[i];
+        }
+        ss << "], condition=[";
+        
+        std::vector<std::string> cond_strs;
+        for (const auto& cond : join_plan->conds_) {
+            std::stringstream cond_ss;
+            std::string display_lhs_table = get_display_name(cond.lhs_col.tab_name, table_to_alias);
+            cond_ss << display_lhs_table << "." << cond.lhs_col.col_name;
+            cond_ss << comp_op_to_str(cond.op);
+            if (cond.is_rhs_val) {
+                cond_ss << value_to_str(cond.rhs_val);
+            } else {
+                std::string display_rhs_table = get_display_name(cond.rhs_col.tab_name, table_to_alias);
+                cond_ss << display_rhs_table << "." << cond.rhs_col.col_name;
+            }
+            cond_strs.push_back(cond_ss.str());
+        }
+        std::sort(cond_strs.begin(), cond_strs.end());
+        for (size_t i = 0; i < cond_strs.size(); i++) {
+            if (i > 0) ss << ", ";
+            ss << cond_strs[i];
+        }
+        
+        ss << "]";
+        if (with_stats) {
+            ss << ", rows=" << plan->rows_;
+        }
+        ss << ")\n";
+        ss << format_plan_recursive(join_plan->left_, depth + 1, with_stats, table_to_alias);
+        ss << format_plan_recursive(join_plan->right_, depth + 1, with_stats, table_to_alias);
+    }
+    
+    return ss.str();
+}
+
+void QlManager::collect_table_names(std::shared_ptr<Plan> plan, std::set<std::string>& tables) {
+    if (auto scan_plan = std::dynamic_pointer_cast<ScanPlan>(plan)) {
+        tables.insert(scan_plan->tab_name_);
+    }
+    else if (auto filter_plan = std::dynamic_pointer_cast<FilterPlan>(plan)) {
+        collect_table_names(filter_plan->subplan_, tables);
+    }
+    else if (auto proj_plan = std::dynamic_pointer_cast<ProjectionPlan>(plan)) {
+        collect_table_names(proj_plan->subplan_, tables);
+    }
+    else if (auto join_plan = std::dynamic_pointer_cast<JoinPlan>(plan)) {
+        collect_table_names(join_plan->left_, tables);
+        collect_table_names(join_plan->right_, tables);
+    }
+}
+
+std::string QlManager::comp_op_to_str(CompOp op) {
+    switch (op) {
+        case OP_EQ: return "=";
+        case OP_NE: return "<>";
+        case OP_LT: return "<";
+        case OP_GT: return ">";
+        case OP_LE: return "<=";
+        case OP_GE: return ">=";
+        default: return "?";
+    }
+}
+
+std::string QlManager::value_to_str(const Value& val) {
+    std::stringstream ss;
+    if (val.type == TYPE_INT) {
+        ss << val.int_val;
+    } else if (val.type == TYPE_FLOAT) {
+        char buf[64];
+        snprintf(buf, sizeof(buf), "%f", (double)val.float_val);
+        ss << buf;
+    } else if (val.type == TYPE_STRING) {
+        ss << "'" << std::string(val.str_val) << "'";
+    }
+    return ss.str();
+}
+
+// 辅助函数：重置计数
+void QlManager::reset_row_counts(std::shared_ptr<Plan> plan) {
+    plan->rows_ = 0;
+    if (auto filter_plan = std::dynamic_pointer_cast<FilterPlan>(plan)) {
+        reset_row_counts(filter_plan->subplan_);
+    } else if (auto proj_plan = std::dynamic_pointer_cast<ProjectionPlan>(plan)) {
+        reset_row_counts(proj_plan->subplan_);
+    } else if (auto join_plan = std::dynamic_pointer_cast<JoinPlan>(plan)) {
+        reset_row_counts(join_plan->left_);
+        reset_row_counts(join_plan->right_);
+    } else if (auto sort_plan = std::dynamic_pointer_cast<SortPlan>(plan)) {
+        reset_row_counts(sort_plan->subplan_);
+    } else if (auto msort_plan = std::dynamic_pointer_cast<MultiSortPlan>(plan)) {
+        reset_row_counts(msort_plan->subplan_);
+    } else if (auto limit_plan = std::dynamic_pointer_cast<LimitPlan>(plan)) {
+        reset_row_counts(limit_plan->subplan_);
+    }
+}
+
+// 辅助函数：递归统计行数
+void QlManager::count_rows_recursive(std::shared_ptr<Plan> plan) {
+    plan->rows_++;
+    if (auto filter_plan = std::dynamic_pointer_cast<FilterPlan>(plan)) {
+        count_rows_recursive(filter_plan->subplan_);
+    } else if (auto proj_plan = std::dynamic_pointer_cast<ProjectionPlan>(plan)) {
+        count_rows_recursive(proj_plan->subplan_);
+    }
+}
+
+// 辅助函数：递归乘以行数（用于内表重复扫描）
+void QlManager::multiply_row_counts(std::shared_ptr<Plan> plan, size_t multiplier) {
+    plan->rows_ *= multiplier;
+    if (auto filter_plan = std::dynamic_pointer_cast<FilterPlan>(plan)) {
+        multiply_row_counts(filter_plan->subplan_, multiplier);
+    } else if (auto proj_plan = std::dynamic_pointer_cast<ProjectionPlan>(plan)) {
+        multiply_row_counts(proj_plan->subplan_, multiplier);
+    }
+}
+
+
+// 辅助函数：更新 Scan 节点的行数（用于 INLJ 统计命中行数）
+void QlManager::update_scan_rows(std::shared_ptr<Plan> plan, size_t rows) {
+    if (auto scan_plan = std::dynamic_pointer_cast<ScanPlan>(plan)) {
+        scan_plan->rows_ = rows;
+    } else if (auto filter_plan = std::dynamic_pointer_cast<FilterPlan>(plan)) {
+        filter_plan->rows_ = rows;
+        update_scan_rows(filter_plan->subplan_, rows);
+    } else if (auto proj_plan = std::dynamic_pointer_cast<ProjectionPlan>(plan)) {
+        proj_plan->rows_ = rows;
+        update_scan_rows(proj_plan->subplan_, rows);
+    }
 }

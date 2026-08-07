@@ -1,22 +1,43 @@
+/* Copyright (c) 2023 Renmin University of China
+RMDB is licensed under Mulan PSL v2.
+You can use this software according to the terms and conditions of the Mulan PSL v2.
+You may obtain a copy of Mulan PSL v2 at:
+        http://license.coscl.org.cn/MulanPSL2
+THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
+EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
+MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+See the Mulan PSL v2 for more details. */
+
 #pragma once
 
-#include <cstdint>
-#include <memory>
+#include <map>
 #include <set>
-#include <string>
-#include <unordered_map>
-#include <utility>
+#include <tuple>
 #include <vector>
-
+#include <unordered_map>
 #include "log_manager.h"
 #include "storage/disk_manager.h"
 #include "system/sm_manager.h"
+#include "record/rm_file_handle.h"
+
+// 日志条目（用于 redo/undo 阶段）
+struct LogEntry {
+    int offset;           // 日志在文件中的偏移
+    LogType log_type;     // 操作类型
+    txn_id_t txn_id;      // 事务ID
+    uint32_t log_tot_len; // 日志总长度
+};
+
+class RedoLogsInPage {
+public:
+    RedoLogsInPage() { table_file_ = nullptr; }
+    RmFileHandle* table_file_;
+    std::vector<lsn_t> redo_logs_;
+};
 
 class RecoveryManager {
 public:
-    RecoveryManager(DiskManager* disk_manager,
-                    BufferPoolManager* buffer_pool_manager,
-                    SmManager* sm_manager) {
+    RecoveryManager(DiskManager* disk_manager, BufferPoolManager* buffer_pool_manager, SmManager* sm_manager) {
         disk_manager_ = disk_manager;
         buffer_pool_manager_ = buffer_pool_manager;
         sm_manager_ = sm_manager;
@@ -26,52 +47,56 @@ public:
     void redo();
     void undo();
 
-    lsn_t max_lsn() const { return max_lsn_; }
+    // 日志中出现的最大事务 ID（analyze 扫描全日志后可用）。
+    // 用于恢复后推进事务 ID 计数器，避免跨进程重启复用旧 ID 导致误 undo。
     txn_id_t max_txn_id() const { return max_txn_id_; }
 
 private:
-    struct LogMeta {
-        std::int64_t offset = 0;
-        std::uint32_t length = 0;
-        LogType type = LogType::begin;
-        txn_id_t tid = INVALID_TXN_ID;
-    };
+    // 确保记录文件中 target_page_no 对应的页面存在，正确处理 pin/unpin
+    void ensure_page_exists(RmFileHandle* fh, int target_page_no);
 
-    struct CommittedWriteMeta {
-        std::uint64_t record_key = 0;
-    };
+    // 一次性把日志文件从 start_offset 起读入内存，避免 analyze/redo/undo
+    // 对每条日志各做一次 lseek+read 系统调用（千万级日志下是主要瓶颈）。
+    void load_log_into_memory(int start_offset);
+    // 返回文件偏移 offset 处的日志起始指针；越界返回 nullptr。
+    const char* log_at(int offset, int need_bytes) const;
 
-    std::int64_t read_checkpoint_offset();
-    std::shared_ptr<LogRecord> deserialize_log_record(const char *data, std::size_t length);
-    std::shared_ptr<LogRecord> read_log_record(const LogMeta &meta);
-    void remember_committed_write(const std::string &table_name, const Rid &rid);
-    void finalize_committed_writes();
-    bool has_committed_write(const std::string &table_name, const Rid &rid) const;
-    void rebuild_delete_touched_indexes();
-    void finish_recovery();
+    // 全量扫描整个 WAL（含 checkpoint 前），收集所有已提交事务的 INSERT 占用的 rid。
+    // log_entries_ 只覆盖 checkpoint 之后的日志，redo 阶段收集的 committed_insert_rids_
+    // 因此漏掉 checkpoint 前已提交、已落盘的行；而崩溃前的 STATIC_CHECKPOINT 会把
+    // 活跃事务的脏页一并刷盘，checkpoint 后未提交事务可能复用这些行的 slot（纯 key 表
+    // 字节相同，undo 的 memcmp 无法区分归属），导致 undo 误删已提交行。
+    void collect_committed_insert_rids();
 
-    std::string table_name_from_log(const char* table_name, size_t table_name_size) {
-        return std::string(table_name, table_name_size);
-    }
+    // 预扫描日志窗口（log_entries_），对每个 rid 记录"最后一条已提交 UPDATE"的偏移。
+    // undo UPDATE 依据"已提交的后来者优先"跳过恢复：若该 rid 在本日志之后存在已提交的
+    // UPDATE，当前物理值必属已提交事务，恢复 old_value 会误回滚已提交的写入。
+    void collect_committed_update_offsets();
 
-    RmFileHandle* get_table_file(const std::string& table_name) {
-        return sm_manager_->fhs_.at(table_name).get();
-    }
-
-private:
+    LogBuffer buffer_;
     DiskManager* disk_manager_;
     BufferPoolManager* buffer_pool_manager_;
     SmManager* sm_manager_;
 
-    std::vector<LogMeta> logs_;
+    // 内存中的日志镜像：log_image_ 对应文件区间 [image_base_, image_base_+size)
+    std::vector<char> log_image_;
+    int image_base_ = 0;
+    
+    // 恢复过程中的状态
+    std::set<txn_id_t> redo_list_;       // 已提交事务（需要redo）
+    std::set<txn_id_t> undo_list_;       // 未提交事务（需要undo）
+    std::vector<LogEntry> log_entries_;   // 所有操作日志条目
+    txn_id_t max_txn_id_ = 0;            // 日志中出现的最大事务 ID
 
-    std::set<txn_id_t> undo_list_;
-    std::set<txn_id_t> redo_list_;
-    std::set<std::pair<std::string, std::size_t>> delete_touched_indexes_;
-    std::unordered_map<std::string, std::uint16_t> recovery_table_ids_;
-    std::vector<CommittedWriteMeta> committed_writes_;
-    std::int64_t checkpoint_offset_ = 0;
-    lsn_t max_lsn_ = INVALID_LSN;
-    txn_id_t max_txn_id_ = INVALID_TXN_ID;
+    // redo 阶段为已提交 INSERT 占用的 rid（记录文件 fd + page + slot）。
+    // 解决纯 key 表（如 new_orders：仅 3 个 int 列）的 slot 复用问题：多个中止
+    // 事务与已提交事务可能向同一 slot 插入字节完全相同的记录，undo 的 memcmp
+    // 无法区分记录归属，会把已提交行误判为自己的行而物理删除。若该 rid 已被
+    // 已提交事务的 INSERT 占用，undo 必须跳过（当前记录必属已提交事务）。
+    std::set<std::tuple<int, int, int>> committed_insert_rids_;
 
+    // 预扫描结果：rid(fd,page,slot) → 日志窗口内最后一条已提交 UPDATE 的偏移。
+    // undo UPDATE 据此跳过"本日志之后已有已提交更新"的恢复（已提交后来者优先），
+    // 防止字节相同的已提交写入被已 abort 事务的撤销误回滚。
+    std::map<std::tuple<int, int, int>, int> committed_update_last_offset_;
 };

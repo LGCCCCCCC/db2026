@@ -9,222 +9,33 @@ MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 See the Mulan PSL v2 for more details. */
 
 #pragma once
-
-#include <unordered_map>
-
 #include "execution_defs.h"
 #include "execution_manager.h"
 #include "executor_abstract.h"
 #include "index/ix.h"
 #include "system/sm.h"
 
+/**
+ * NestedLoopJoinExecutor: 嵌套循环连接
+ * 
+ * 执行逻辑（左表为外表/驱动表，右表为内表/被驱动表）：
+ * for each tuple_r in left (外层):
+ *     for each tuple_s in right (内层):
+ *         if condition(r, s):
+ *             output(r || s)
+ */
 class NestedLoopJoinExecutor : public AbstractExecutor {
    private:
-    std::unique_ptr<AbstractExecutor> left_;    // 左儿子节点（需要join的表）
-    std::unique_ptr<AbstractExecutor> right_;   // 右儿子节点（需要join的表）
+    std::unique_ptr<AbstractExecutor> left_;    // 左儿子节点（外表/驱动表）
+    std::unique_ptr<AbstractExecutor> right_;   // 右儿子节点（内表/被驱动表）
     size_t len_;                                // join后获得的每条记录的长度
     std::vector<ColMeta> cols_;                 // join后获得的记录的字段
 
-    struct EqualityKey {
-        ColMeta left;
-        ColMeta right;
-    };
-
     std::vector<Condition> fed_conds_;          // join条件
-    std::vector<std::unique_ptr<RmRecord>> build_rows_;
-    std::unordered_map<std::string, std::vector<const RmRecord *>> hash_;
-    std::vector<EqualityKey> active_keys_;
-    AbstractExecutor *probe_ = nullptr;
-    std::unique_ptr<RmRecord> probe_record_;
-    const std::vector<const RmRecord *> *probe_matches_ = nullptr;
-    size_t match_cursor_ = 0;
-    std::unique_ptr<RmRecord> nested_left_;
-    std::unique_ptr<RmRecord> current_;
-    bool build_left_ = true;
-    bool nested_mode_ = false;
-    bool end_ = true;
-    static constexpr size_t kMaxHashRowsBytes = 24ULL * 1024 * 1024;
-    static constexpr size_t kMaxHashTotalBytes = 64ULL * 1024 * 1024;
-
-    static const ColMeta *find_executor_col(const std::vector<ColMeta> &cols, const TabCol &target) {
-        auto pos = std::find_if(cols.begin(), cols.end(), [&](const ColMeta &col) {
-            return col.tab_name == target.tab_name && col.name == target.col_name;
-        });
-        return pos == cols.end() ? nullptr : &(*pos);
-    }
-
-    std::vector<EqualityKey> equality_keys() const {
-        std::vector<EqualityKey> keys;
-        const auto &left_cols = left_->cols();
-        const auto &right_cols = right_->cols();
-        for (const auto &cond : fed_conds_) {
-            if (cond.is_rhs_val || cond.op != OP_EQ) {
-                continue;
-            }
-            const ColMeta *lhs_left = find_executor_col(left_cols, cond.lhs_col);
-            const ColMeta *rhs_right = find_executor_col(right_cols, cond.rhs_col);
-            if (lhs_left != nullptr && rhs_right != nullptr) {
-                keys.push_back({*lhs_left, *rhs_right});
-                continue;
-            }
-            const ColMeta *rhs_left = find_executor_col(left_cols, cond.rhs_col);
-            const ColMeta *lhs_right = find_executor_col(right_cols, cond.lhs_col);
-            if (rhs_left != nullptr && lhs_right != nullptr) {
-                keys.push_back({*rhs_left, *lhs_right});
-            }
-        }
-        return keys;
-    }
-
-    static void append_key(std::string *key, const RmRecord *record, const ColMeta &column) {
-        if (column.type == TYPE_FLOAT) {
-            float value = 0;
-            memcpy(&value, record->data + column.offset, sizeof(value));
-            if (value == 0.0F) {
-                value = 0.0F;
-            }
-            key->append(reinterpret_cast<const char *>(&value), sizeof(value));
-            return;
-        }
-        key->append(record->data + column.offset, column.len);
-    }
-
-    static std::string make_key(const RmRecord *record, const std::vector<EqualityKey> &keys, bool left_side) {
-        std::string key;
-        size_t key_size = 0;
-        for (const auto &item : keys) {
-            key_size += static_cast<size_t>(left_side ? item.left.len : item.right.len);
-        }
-        key.reserve(key_size);
-        for (const auto &item : keys) {
-            append_key(&key, record, left_side ? item.left : item.right);
-        }
-        return key;
-    }
-
-    std::unique_ptr<RmRecord> make_joined(const RmRecord *left_record, const RmRecord *right_record) {
-        auto joined = std::make_unique<RmRecord>(static_cast<int>(len_));
-        memcpy(joined->data, left_record->data, left_->tupleLen());
-        memcpy(joined->data + left_->tupleLen(), right_record->data, right_->tupleLen());
-        if (!eval_conds(cols_, fed_conds_, joined.get())) {
-            return nullptr;
-        }
-        return joined;
-    }
-
-    bool materialize_build_side(AbstractExecutor *child) {
-        build_rows_.clear();
-        const size_t row_bytes = child->tupleLen() + sizeof(RmRecord) + sizeof(std::unique_ptr<RmRecord>) + 16;
-        size_t bytes = 0;
-        for (child->beginTuple(); !child->is_end(); child->nextTuple()) {
-            auto record = child->Next();
-            if (record == nullptr || row_bytes > kMaxHashRowsBytes ||
-                bytes > kMaxHashRowsBytes - row_bytes) {
-                build_rows_.clear();
-                return false;
-            }
-            bytes += row_bytes;
-            build_rows_.push_back(std::move(record));
-        }
-        return true;
-    }
-
-    bool build_hash(bool build_left) {
-        hash_.clear();
-        build_left_ = build_left;
-        size_t estimated_bytes = build_rows_.size() *
-                                 ((build_left ? left_->tupleLen() : right_->tupleLen()) +
-                                  sizeof(RmRecord) + sizeof(std::unique_ptr<RmRecord>) + 16);
-        const size_t max_buckets = kMaxHashTotalBytes / sizeof(void *);
-        hash_.reserve(std::min(build_rows_.size() * 2, max_buckets));
-        estimated_bytes += hash_.bucket_count() * sizeof(void *);
-
-        for (const auto &record : build_rows_) {
-            std::string key = make_key(record.get(), active_keys_, build_left_);
-            const size_t old_bucket_count = hash_.bucket_count();
-            auto [bucket, inserted] = hash_.try_emplace(std::move(key));
-            if (inserted) {
-                estimated_bytes += sizeof(*bucket) + bucket->first.capacity() + 32;
-                if (hash_.bucket_count() > old_bucket_count) {
-                    estimated_bytes += (hash_.bucket_count() - old_bucket_count) * sizeof(void *);
-                }
-            }
-            const size_t old_capacity = bucket->second.capacity();
-            bucket->second.push_back(record.get());
-            estimated_bytes +=
-                (bucket->second.capacity() - old_capacity) * sizeof(const RmRecord *);
-            if (estimated_bytes > kMaxHashTotalBytes) {
-                hash_.clear();
-                build_rows_.clear();
-                return false;
-            }
-        }
-        return true;
-    }
-
-    bool prepare_hash_side(AbstractExecutor *child, bool build_left) {
-        return materialize_build_side(child) && build_hash(build_left);
-    }
-
-    void advance_hash() {
-        current_.reset();
-        while (true) {
-            while (probe_matches_ != nullptr && match_cursor_ < probe_matches_->size()) {
-                const RmRecord *build = (*probe_matches_)[match_cursor_++];
-                auto joined = make_joined(build_left_ ? build : probe_record_.get(),
-                                          build_left_ ? probe_record_.get() : build);
-                if (joined != nullptr) {
-                    current_ = std::move(joined);
-                    end_ = false;
-                    return;
-                }
-            }
-            probe_matches_ = nullptr;
-            probe_record_.reset();
-
-            if (probe_ == nullptr || probe_->is_end()) {
-                end_ = true;
-                return;
-            }
-            probe_record_ = probe_->Next();
-            probe_->nextTuple();
-            if (probe_record_ == nullptr) {
-                continue;
-            }
-            auto match = hash_.find(make_key(probe_record_.get(), active_keys_, !build_left_));
-            if (match == hash_.end()) {
-                continue;
-            }
-            probe_matches_ = &match->second;
-            match_cursor_ = 0;
-        }
-    }
-
-    void advance_nested() {
-        current_.reset();
-        while (true) {
-            if (nested_left_ == nullptr) {
-                if (left_->is_end()) {
-                    end_ = true;
-                    return;
-                }
-                nested_left_ = left_->Next();
-                left_->nextTuple();
-                right_->beginTuple();
-            }
-            while (!right_->is_end()) {
-                auto right_record = right_->Next();
-                right_->nextTuple();
-                auto joined = make_joined(nested_left_.get(), right_record.get());
-                if (joined != nullptr) {
-                    current_ = std::move(joined);
-                    end_ = false;
-                    return;
-                }
-            }
-            nested_left_.reset();
-        }
-    }
+    bool is_end_;
+    
+    std::unique_ptr<RmRecord> left_rec_;        // 当前左表记录
+    std::unique_ptr<RmRecord> right_rec_cache_; // 当前匹配的右表记录（缓存）
 
    public:
     NestedLoopJoinExecutor(std::unique_ptr<AbstractExecutor> left, std::unique_ptr<AbstractExecutor> right, 
@@ -237,76 +48,182 @@ class NestedLoopJoinExecutor : public AbstractExecutor {
         for (auto &col : right_cols) {
             col.offset += left_->tupleLen();
         }
-
         cols_.insert(cols_.end(), right_cols.begin(), right_cols.end());
+        is_end_ = false;
         fed_conds_ = std::move(conds);
-
     }
 
+    /**
+     * beginTuple: 初始化并找到第一条满足条件的记录
+     */
     void beginTuple() override {
-        build_rows_.clear();
-        hash_.clear();
-        active_keys_ = equality_keys();
-        probe_ = nullptr;
-        probe_record_.reset();
-        probe_matches_ = nullptr;
-        match_cursor_ = 0;
-        nested_left_.reset();
-        current_.reset();
-        nested_mode_ = active_keys_.empty();
-        end_ = false;
-
-        if (!nested_mode_) {
-            if (prepare_hash_side(left_.get(), true)) {
-                if (build_rows_.empty()) {
-                    end_ = true;
-                    return;
-                }
-                probe_ = right_.get();
-            } else if (prepare_hash_side(right_.get(), false)) {
-                if (build_rows_.empty()) {
-                    end_ = true;
-                    return;
-                }
-                probe_ = left_.get();
-            } else {
-                build_rows_.clear();
-                hash_.clear();
-                nested_mode_ = true;
-            }
+        is_end_ = false;
+        left_->beginTuple();
+        if (left_->is_end()) {
+            is_end_ = true;
+            return;
         }
-
-        if (nested_mode_) {
-            left_->beginTuple();
-            advance_nested();
-        } else {
-            probe_->beginTuple();
-            advance_hash();
+        left_rec_ = left_->Next();
+        if (!left_rec_) {
+            is_end_ = true;
+            return;
         }
+        right_->beginTuple();
+        
+        // 找到第一条满足条件的记录
+        find_next_match();
     }
 
     void nextTuple() override {
-        if (nested_mode_) {
-            advance_nested();
-        } else {
-            advance_hash();
-        }
+        if (is_end_) return;
+        
+        // 移动内表指针
+        right_->nextTuple();
+        
+        // 继续查找下一条匹配
+        find_next_match();
     }
 
     std::unique_ptr<RmRecord> Next() override {
-        if (is_end()) {
-            return nullptr;
-        }
-        return std::move(current_);
+        if (is_end_) return nullptr;
+        if (!left_rec_ || !right_rec_cache_) return nullptr;
+        
+        // 拼接左右记录（使用缓存的右表记录）
+        auto join_rec = std::make_unique<RmRecord>(len_);
+        memcpy(join_rec->data, left_rec_->data, left_->tupleLen());
+        memcpy(join_rec->data + left_->tupleLen(), right_rec_cache_->data, right_->tupleLen());
+        
+        return join_rec;
     }
-
-    bool is_end() const override { return end_; }
-
+    
+    bool is_end() const override { return is_end_; }
+    
     size_t tupleLen() const override { return len_; }
-
+    
     const std::vector<ColMeta> &cols() const override { return cols_; }
 
-    ColMeta get_col_offset(const TabCol &target) override { return *get_col(cols_, target); }
-
     Rid &rid() override { return _abstract_rid; }
+    
+    std::string getType() override { return "NestedLoopJoinExecutor"; }
+
+   private:
+    /**
+     * 在当前位置开始，找到下一条满足所有join条件的记录对
+     * 遍历顺序：外层 left，内层 right
+     */
+    void find_next_match() {
+        while (!is_end_) {
+            // 遍历右表
+            while (!right_->is_end()) {
+                auto right_rec = right_->Next();
+                if (right_rec && eval_join_conds(left_rec_.get(), right_rec.get())) {
+                    right_rec_cache_ = std::move(right_rec);  // 缓存匹配的右表记录
+                    return;  // 找到匹配
+                }
+                right_->nextTuple();
+            }
+            
+            // 右表遍历完，移动左表到下一行
+            left_->nextTuple();
+            if (left_->is_end()) {
+                is_end_ = true;
+                return;
+            }
+            left_rec_ = left_->Next();
+            if (!left_rec_) {
+                is_end_ = true;
+                return;
+            }
+            // 重置右表扫描
+            right_->beginTuple();
+        }
+    }
+    
+    /**
+     * 评估 join 条件
+     * left_rec 的列偏移从 0 开始
+     * right_rec 的列偏移也从 0 开始（但在 cols_ 中被加了 left_->tupleLen() 的偏移）
+     */
+    bool eval_join_conds(const RmRecord* left_rec, const RmRecord* right_rec) {
+        if (fed_conds_.empty()) return true;
+        
+        for (auto &cond : fed_conds_) {
+            // 从合并的 cols_ 中查找左右列
+            char *lhs_data = nullptr;
+            ColType lhs_type;
+            int lhs_len;
+            char *rhs_data = nullptr;
+            ColType rhs_type;
+            int rhs_len;
+            
+            // 查找 lhs 列
+            auto lhs_it = get_col(cols_, cond.lhs_col);
+            lhs_type = lhs_it->type;
+            lhs_len = lhs_it->len;
+            if (lhs_it->offset < (int)left_->tupleLen()) {
+                lhs_data = left_rec->data + lhs_it->offset;
+            } else {
+                lhs_data = const_cast<char*>(right_rec->data) + (lhs_it->offset - left_->tupleLen());
+            }
+            
+            if (cond.is_rhs_val) {
+                rhs_type = cond.rhs_val.type;
+                rhs_data = cond.rhs_val.raw->data;
+                rhs_len = cond.rhs_val.raw->size;
+            } else {
+                auto rhs_it = get_col(cols_, cond.rhs_col);
+                rhs_type = rhs_it->type;
+                rhs_len = rhs_it->len;
+                if (rhs_it->offset < (int)left_->tupleLen()) {
+                    rhs_data = left_rec->data + rhs_it->offset;
+                } else {
+                    rhs_data = const_cast<char*>(right_rec->data) + (rhs_it->offset - left_->tupleLen());
+                }
+            }
+            
+            int cmp = compare_values(lhs_data, lhs_type, lhs_len, rhs_data, rhs_type, rhs_len);
+            if (!eval_cond(cmp, cond.op)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    
+    int compare_values(const char *lhs_data, ColType lhs_type, int lhs_len,
+                      const char *rhs_data, ColType rhs_type, int rhs_len) {
+        if (lhs_type == rhs_type) {
+            return ix_compare(lhs_data, rhs_data, lhs_type, lhs_len);
+        }
+        
+        // INT 和 FLOAT 之间的比较
+        if ((lhs_type == TYPE_INT && rhs_type == TYPE_FLOAT) ||
+            (lhs_type == TYPE_FLOAT && rhs_type == TYPE_INT)) {
+            float lhs_val, rhs_val;
+            if (lhs_type == TYPE_INT) {
+                lhs_val = static_cast<float>(*(int*)lhs_data);
+            } else {
+                lhs_val = *(float*)lhs_data;
+            }
+            if (rhs_type == TYPE_INT) {
+                rhs_val = static_cast<float>(*(int*)rhs_data);
+            } else {
+                rhs_val = *(float*)rhs_data;
+            }
+            return (lhs_val < rhs_val) ? -1 : ((lhs_val > rhs_val) ? 1 : 0);
+        }
+        
+        throw IncompatibleTypeError(coltype2str(lhs_type), coltype2str(rhs_type));
+    }
+    
+    bool eval_cond(int cmp, CompOp op) {
+        switch (op) {
+            case OP_EQ: return cmp == 0;
+            case OP_NE: return cmp != 0;
+            case OP_LT: return cmp < 0;
+            case OP_GT: return cmp > 0;
+            case OP_LE: return cmp <= 0;
+            case OP_GE: return cmp >= 0;
+            default: throw InternalError("Unknown CompOp");
+        }
+    }
 };

@@ -24,12 +24,16 @@ bool LRUReplacer::victim(frame_id_t* frame_id) {
     // 它能够避免死锁发生，其构造函数能够自动进行上锁操作，析构函数会对互斥量进行解锁操作，保证线程安全。
     std::scoped_lock lock{latch_};  //  如果编译报错可以替换成其他lock
 
+    // Todo:
+    //  利用lru_replacer中的LRUlist_,LRUHash_实现LRU策略
+    //  选择合适的frame指定为淘汰页面,赋值给*frame_id
     if (LRUlist_.empty()) {
         return false;
     }
-    *frame_id = LRUlist_.front();
+    // LRU: 淘汰最久未使用的，即链表尾部的元素
+    *frame_id = LRUlist_.back();
     LRUhash_.erase(*frame_id);
-    LRUlist_.pop_front();
+    LRUlist_.pop_back();
     return true;
 }
 
@@ -39,12 +43,13 @@ bool LRUReplacer::victim(frame_id_t* frame_id) {
  */
 void LRUReplacer::pin(frame_id_t frame_id) {
     std::scoped_lock lock{latch_};
-    auto it = LRUhash_.find(frame_id);
-    if (it == LRUhash_.end()) {
-        return;
+    // Todo:
+    // 固定指定id的frame
+    // 在数据结构中移除该frame
+    if (LRUhash_.count(frame_id) != 0) {
+        LRUlist_.erase(LRUhash_[frame_id]);
+        LRUhash_.erase(frame_id);
     }
-    LRUlist_.erase(it->second);
-    LRUhash_.erase(it);
 }
 
 /**
@@ -52,14 +57,17 @@ void LRUReplacer::pin(frame_id_t frame_id) {
  * @param {frame_id_t} frame_id 取消固定的frame的id
  */
 void LRUReplacer::unpin(frame_id_t frame_id) {
+    // Todo:
+    //  支持并发锁
+    //  选择一个frame取消固定
     std::scoped_lock lock{latch_};
-    if (LRUhash_.count(frame_id) != 0 || LRUlist_.size() >= max_size_) {
+    // 如果已经在LRU列表中，不重复添加
+    if (LRUhash_.count(frame_id) != 0) {
         return;
     }
-    LRUlist_.push_back(frame_id);
-    auto it = LRUlist_.end();
-    --it;
-    LRUhash_[frame_id] = it;
+    // 将frame_id添加到链表头部（表示最近访问）
+    LRUlist_.push_front(frame_id);
+    LRUhash_[frame_id] = LRUlist_.begin();
 }
 
 /**

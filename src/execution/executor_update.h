@@ -14,9 +14,10 @@ See the Mulan PSL v2 for more details. */
 #include "executor_abstract.h"
 #include "index/ix.h"
 #include "system/sm.h"
-#include "recovery/log_manager.h"
-
-#include <algorithm>
+#include "transaction/mvcc_manager.h"
+#include "transaction/ssi_manager.h"
+#include "transaction/txn_defs.h"
+#include <iostream>
 
 class UpdateExecutor : public AbstractExecutor {
    private:
@@ -27,110 +28,6 @@ class UpdateExecutor : public AbstractExecutor {
     std::string tab_name_;
     std::vector<SetClause> set_clauses_;
     SmManager *sm_manager_;
-
-    bool index_key_changed(const IndexMeta &index, const RmRecord *old_rec, const RmRecord *new_rec) const {
-        auto old_key = make_index_key(index, old_rec);
-        auto new_key = make_index_key(index, new_rec);
-        return memcmp(old_key.data(), new_key.data(), index.col_tot_len) != 0;
-    }
-
-    bool is_index_column(const std::string &col_name) const {
-        for (const auto &index : tab_.indexes) {
-            for (const auto &col : index.cols) {
-                if (col.name == col_name) {
-                    return true;
-                }
-            }
-        }
-        return false;
-    }
-
-    bool touches_index_key() const {
-        for (const auto &set_clause : set_clauses_) {
-            if (is_index_column(set_clause.lhs.col_name)) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    std::unique_ptr<RmRecord> build_updated_record(const RmRecord *base_rec) {
-        auto new_rec = std::make_unique<RmRecord>(*base_rec);
-        for (auto &set_clause : set_clauses_) {
-            auto col = tab_.get_col(set_clause.lhs.col_name);
-            if (set_clause.rhs_is_col) {
-                auto src_col = tab_.get_col(set_clause.rhs_col.col_name);
-                memset(new_rec->data + col->offset, 0, col->len);
-                memcpy(new_rec->data + col->offset, base_rec->data + src_col->offset,
-                       std::min(col->len, src_col->len));
-                continue;
-            }
-            if (set_clause.rhs_is_arith) {
-                auto src_col = tab_.get_col(set_clause.rhs_col.col_name);
-                if (col->type == TYPE_INT) {
-                    int result = *reinterpret_cast<int *>(base_rec->data + src_col->offset);
-                    for (const auto &term : set_clause.rhs_terms) {
-                        result = term.op == '-' ? result - term.value.int_val : result + term.value.int_val;
-                    }
-                    memcpy(new_rec->data + col->offset, &result, sizeof(int));
-                } else if (col->type == TYPE_FLOAT) {
-                    float result = *reinterpret_cast<float *>(base_rec->data + src_col->offset);
-                    for (const auto &term : set_clause.rhs_terms) {
-                        result = term.op == '-' ? result - term.value.float_val : result + term.value.float_val;
-                    }
-                    memcpy(new_rec->data + col->offset, &result, sizeof(float));
-                } else {
-                    throw IncompatibleTypeError(coltype2str(col->type), coltype2str(src_col->type));
-                }
-                continue;
-            }
-
-            set_clause.rhs.init_raw(col->len);
-            memcpy(new_rec->data + col->offset, set_clause.rhs.raw->data, col->len);
-            set_clause.rhs.raw = nullptr;
-        }
-        return new_rec;
-    }
-
-    void write_update_log(const Rid &rid, const RmRecord &old_rec, const RmRecord &new_rec) {
-        if (context_ != nullptr && context_->txn_ != nullptr && context_->log_mgr_ != nullptr) {
-            UpdateLogRecord log(context_->txn_->get_transaction_id(), const_cast<RmRecord &>(old_rec),
-                                const_cast<RmRecord &>(new_rec), rid, tab_name_);
-            context_->log_mgr_->add_log_to_buffer(&log);
-        }
-    }
-
-    std::unique_ptr<RmRecord> run_single_non_index_update() {
-        const Rid &rid = rids_.front();
-        std::unique_ptr<RmRecord> old_rec;
-        if (context_ != nullptr && context_->txn_mgr_ != nullptr) {
-            old_rec = context_->txn_mgr_->visible_record(context_->txn_, tab_name_, fh_, rid);
-        } else {
-            old_rec = fh_->get_record(rid, context_);
-        }
-        if (old_rec == nullptr || !eval_conds(tab_.cols, conds_, old_rec.get())) {
-            return nullptr;
-        }
-
-        if (context_ != nullptr && context_->txn_mgr_ != nullptr) {
-            context_->txn_mgr_->check_write_conflict(context_->txn_, tab_name_, rid);
-            old_rec = context_->txn_mgr_->visible_record(context_->txn_, tab_name_, fh_, rid);
-            if (old_rec == nullptr || !eval_conds(tab_.cols, conds_, old_rec.get())) {
-                context_->txn_mgr_->release_write_owner(context_->txn_, tab_name_, rid);
-                throw TransactionAbortException(
-                    context_->txn_->get_transaction_id(), AbortReason::DEADLOCK_PREVENTION);
-            }
-        }
-
-        auto new_rec = build_updated_record(old_rec.get());
-        if (context_ != nullptr && context_->txn_ != nullptr && context_->txn_mgr_ != nullptr) {
-            context_->txn_mgr_->register_update(context_->txn_, tab_name_, rid, *old_rec, *new_rec);
-            context_->txn_->append_write_record(WType::UPDATE_TUPLE, tab_name_, rid, *old_rec, *new_rec);
-        }
-        write_update_log(rid, *old_rec, *new_rec);
-        fh_->update_record(rid, new_rec->data, context_);
-        return nullptr;
-    }
 
    public:
     UpdateExecutor(SmManager *sm_manager, const std::string &tab_name, std::vector<SetClause> set_clauses,
@@ -145,170 +42,335 @@ class UpdateExecutor : public AbstractExecutor {
         context_ = context;
     }
     std::unique_ptr<RmRecord> Next() override {
-    const bool index_key_touched = touches_index_key();
-    if (!index_key_touched && rids_.size() == 1) {
-        return run_single_non_index_update();
-    }
-
-    std::vector<std::pair<Rid, std::unique_ptr<RmRecord>>> old_records;
-    std::vector<std::pair<Rid, std::unique_ptr<RmRecord>>> new_records;
-
-    old_records.reserve(rids_.size());
-    new_records.reserve(rids_.size());
-
-    // 第一阶段：基于当前事务快照找出真正要更新的记录，并提前做写写冲突检测
-    for (const auto &rid : rids_) {
-        std::unique_ptr<RmRecord> old_rec;
-
-        if (context_ != nullptr && context_->txn_mgr_ != nullptr) {
-            old_rec = context_->txn_mgr_->visible_record(context_->txn_, tab_name_, fh_, rid);
-        } else {
-            old_rec = fh_->get_record(rid, context_);
-        }
-
-        if (old_rec == nullptr) {
-            continue;
-        }
-
-        if (!eval_conds(tab_.cols, conds_, old_rec.get())) {
-            continue;
-        }
-
-        if (context_ != nullptr && context_->txn_mgr_ != nullptr) {
-            context_->txn_mgr_->check_write_conflict(context_->txn_, tab_name_, rid);
-            old_rec = context_->txn_mgr_->visible_record(context_->txn_, tab_name_, fh_, rid);
-            if (old_rec == nullptr || !eval_conds(tab_.cols, conds_, old_rec.get())) {
-                context_->txn_mgr_->release_write_owner(context_->txn_, tab_name_, rid);
-                throw TransactionAbortException(
-                    context_->txn_->get_transaction_id(), AbortReason::DEADLOCK_PREVENTION);
+        for (auto &rid : rids_) {
+            // 写路径并发控制：MVCC 模式【不】取 LockManager 行锁（对齐参考实现
+            // rmdb-newwww 的 executor_update.h —— 它只调用 visible_record →
+            // check_write_conflict → register_update，全程无行锁、无退避、无排队）。
+            // mark_delete 的 O(1) 链尾写写冲突检测已保证同一 rid 并发写至多一个事务
+            // 成功（冲突即 abort，零阻塞），物理写由此串行化；abort 回滚有 WriteRecord
+            // post-image 的 first-committer-wins 保护，无需行锁兜底。
+            // 行锁的 nowait_retry（200ms 退避）+ 2PL 跨 batch 持有会让热点行
+            // （warehouse/district）每笔事务被串行化，是云端 Payment EXEC_BATCH 60s
+            // 超时的根因方向。非 MVCC 模式（2PL wait-die）沿用原行锁路径。
+            if (context_ != nullptr && context_->txn_ != nullptr && context_->lock_mgr_ != nullptr &&
+                !is_mvcc_level(context_->txn_->get_isolation_level())) {
+                int tab_fd = fh_->GetFd();
+                context_->lock_mgr_->lock_exclusive_on_record(context_->txn_, rid, tab_fd);
             }
-        }
 
-        auto new_rec = build_updated_record(old_rec.get());
-
-        old_records.emplace_back(rid, std::move(old_rec));
-        new_records.emplace_back(rid, std::move(new_rec));
-    }
-
-    // 第二阶段：唯一索引检查
-    std::vector<Rid> updating_rids;
-    updating_rids.reserve(old_records.size());
-    for (auto &entry : old_records) {
-        updating_rids.push_back(entry.first);
-    }
-
-    std::vector<std::unique_lock<std::mutex>> unique_key_guards;
-    if (index_key_touched) {
-        std::vector<TransactionManager::UniqueIndexKey> locked_index_keys;
-        locked_index_keys.reserve(tab_.indexes.size() * old_records.size() * 2);
-        for (size_t index_no = 0; index_no < tab_.indexes.size(); ++index_no) {
-            const auto &index = tab_.indexes[index_no];
-            for (size_t row_no = 0; row_no < old_records.size(); ++row_no) {
-                if (!index_key_changed(index, old_records[row_no].second.get(),
-                                       new_records[row_no].second.get())) {
-                    continue;
-                }
-                locked_index_keys.emplace_back(
-                    index_no, make_index_key(index, old_records[row_no].second.get()));
-                locked_index_keys.emplace_back(
-                    index_no, make_index_key(index, new_records[row_no].second.get()));
-            }
-        }
-        if (context_ != nullptr && context_->txn_ != nullptr && context_->txn_mgr_ != nullptr) {
-            unique_key_guards = context_->txn_mgr_->lock_unique_keys(tab_name_, locked_index_keys);
-        }
-
-        for (size_t index_no = 0; index_no < tab_.indexes.size(); ++index_no) {
-            auto &index = tab_.indexes[index_no];
-            auto ih = sm_manager_->ihs_.at(
-                sm_manager_->get_ix_manager()->get_index_name(tab_name_, index.cols)
-            ).get();
-
-            std::vector<std::vector<char>> keys;
-            keys.reserve(new_records.size());
-
-            for (size_t i = 0; i < new_records.size(); ++i) {
-                auto &entry = new_records[i];
-                keys.push_back(make_index_key(index, entry.second.get()));
-                if (!index_key_changed(index, old_records[i].second.get(), entry.second.get())) {
-                    continue;
-                }
-
-                if (context_ != nullptr && context_->txn_mgr_ != nullptr) {
-                    context_->txn_mgr_->check_unique_conflict(
-                        context_->txn_, tab_name_, fh_, ih, index, keys.back().data(), updating_rids
-                    );
+            // MVCC 可见性检查：先确认该记录对当前事务可见
+            // 对于 MVCC 级别，通过版本链获取可见的旧记录
+            std::unique_ptr<RmRecord> rec;
+            if (context_ != nullptr && context_->mvcc_mgr_ != nullptr && context_->txn_ != nullptr &&
+                is_mvcc_level(context_->txn_->get_isolation_level())) {
+                std::unique_ptr<RmRecord> ver_record;
+                int vis = context_->mvcc_mgr_->get_visible_version(
+                    tab_name_, rid,
+                    context_->txn_->get_transaction_id(),
+                    context_->txn_->get_start_ts(),
+                    context_->txn_->get_active_at_begin(),
+                    ver_record);
+                if (vis == 1 && ver_record != nullptr) {
+                    rec = std::move(ver_record);
+                } else if (vis == 0) {
+                    // 无版本链，读物理文件
+                    try { rec = fh_->get_record(rid, context_); } catch (...) { continue; }
                 } else {
-                    check_unique_key_available(
-                        ih, keys.back().data(), updating_rids,
-                        context_ == nullptr ? nullptr : context_->txn_
-                    );
+                    // 目标行对快照不可见（并发已提交事务改写/删除此 rid）。
+                    // 静默跳过 → 本语句漏更该行，下游依赖旧值引发订单号重复/停滞。
+                    // 对齐参考实现：显式 TARGET_NOT_VISIBLE abort，事务重试拿到新鲜快照。
+                    throw TransactionAbortException(context_->txn_->get_transaction_id(),
+                                                    AbortReason::TARGET_NOT_VISIBLE);
                 }
+            } else {
+                // 非 MVCC 模式，直接读物理文件
+                try { rec = fh_->get_record(rid, context_); } catch (...) { continue; }
             }
 
-            for (size_t i = 0; i < keys.size(); ++i) {
-                for (size_t j = i + 1; j < keys.size(); ++j) {
-                    if (memcmp(keys[i].data(), keys[j].data(), index.col_tot_len) == 0 &&
-                        !rid_equal(new_records[i].first, new_records[j].first)) {
-                        throw UniqueConstraintError();
+            // MVCC: 写写冲突检测 + 标记旧版本被当前事务修改（SI 和 SER 均需要）
+            if (context_ != nullptr && context_->mvcc_mgr_ != nullptr && context_->txn_ != nullptr &&
+                is_mvcc_level(context_->txn_->get_isolation_level())) {
+                bool ok = context_->mvcc_mgr_->mark_delete(
+                    tab_name_, rid,
+                    context_->txn_->get_transaction_id(),
+                    context_->txn_->get_start_ts(),
+                    context_->txn_->get_active_at_begin(),
+                    rec.get(),
+                    false);  // is_delete=false：UPDATE 不登记 deleted_rids_（物理行仍
+                             // 存在，索引流 + 键级补漏覆盖它）。deleted_rids_ 仅保留
+                             // 真删除行，消除每次点查对全部近期 UPDATE 行做
+                             // O(全表脏行) 的 absent 补漏扫描（云端超时直接成因）。
+                if (!ok) {
+                    throw TransactionAbortException(context_->txn_->get_transaction_id(),
+                                                    AbortReason::WRITE_WRITE_CONFLICT);
+                }
+            }
+            
+            RmRecord new_rec(fh_->get_file_hdr().record_size);
+            
+            // Copy old record
+            memcpy(new_rec.data, rec->data, fh_->get_file_hdr().record_size);
+            
+            // 预构建各索引的旧键：更新后的新键要等 set clauses 应用后才能确定，
+            // 键是否变化决定是否需要索引维护（见下方的比较与删除循环）。
+            std::vector<std::unique_ptr<char[]>> old_keys(tab_.indexes.size());
+            for (size_t ki = 0; ki < tab_.indexes.size(); ++ki) {
+                auto &index = tab_.indexes[ki];
+                old_keys[ki] = std::make_unique<char[]>(index.col_tot_len);
+                int offset = 0;
+                for (size_t i = 0; i < index.col_num; ++i) {
+                    memcpy(old_keys[ki].get() + offset, rec->data + index.cols[i].offset, index.cols[i].len);
+                    offset += index.cols[i].len;
+                }
+            }
+            
+            // Apply set clauses
+            for (auto &set_clause : set_clauses_) {
+                auto col = tab_.get_col(set_clause.lhs.col_name);
+                
+                if (set_clause.is_self_ref) {
+                    // 自引用表达式: lhs = ref_col [op val]...
+                    // 支持链式算术（如 c1 = c1 - 5 + 3），按从左到右顺序依次求值。
+                    auto ref_col_meta = tab_.get_col(set_clause.ref_col.col_name);
+
+                    // 构造算术项链：优先使用 arith_steps；为兼容旧路径，
+                    // 若为空但存在单个 arith_op，则退化为单项链。
+                    std::vector<ArithStep> steps = set_clause.arith_steps;
+                    if (steps.empty() && set_clause.arith_op != ARITH_NONE) {
+                        ArithStep s;
+                        s.op = set_clause.arith_op;
+                        s.val = set_clause.rhs;
+                        steps.push_back(s);
+                    }
+
+                    if (ref_col_meta->type == TYPE_INT) {
+                        int acc;
+                        memcpy(&acc, rec->data + ref_col_meta->offset, sizeof(int));
+                        for (const auto &s : steps) {
+                            int operand = (s.val.type == TYPE_FLOAT)
+                                              ? static_cast<int>(s.val.float_val)
+                                              : s.val.int_val;
+                            switch (s.op) {
+                                case ARITH_ADD: acc = acc + operand; break;
+                                case ARITH_SUB: acc = acc - operand; break;
+                                case ARITH_MUL: acc = acc * operand; break;
+                                default: break;   // ARITH_NONE：纯列拷贝，值不变
+                            }
+                        }
+                        if (col->type == TYPE_INT) {
+                            memcpy(new_rec.data + col->offset, &acc, sizeof(int));
+                        } else if (col->type == TYPE_FLOAT) {
+                            float fval = static_cast<float>(acc);
+                            memcpy(new_rec.data + col->offset, &fval, sizeof(float));
+                        }
+                    } else if (ref_col_meta->type == TYPE_FLOAT) {
+                        // FLOAT 语义：每一步相对加减都在 binary32 中执行并舍入一次
+                        float acc;
+                        memcpy(&acc, rec->data + ref_col_meta->offset, sizeof(float));
+                        for (const auto &s : steps) {
+                            float operand = (s.val.type == TYPE_INT)
+                                                ? static_cast<float>(s.val.int_val)
+                                                : s.val.float_val;
+                            switch (s.op) {
+                                case ARITH_ADD: acc = acc + operand; break;
+                                case ARITH_SUB: acc = acc - operand; break;
+                                case ARITH_MUL: acc = acc * operand; break;
+                                default: break;
+                            }
+                        }
+                        if (col->type == TYPE_FLOAT) {
+                            memcpy(new_rec.data + col->offset, &acc, sizeof(float));
+                        } else if (col->type == TYPE_INT) {
+                            int ival = static_cast<int>(acc);
+                            memcpy(new_rec.data + col->offset, &ival, sizeof(int));
+                        }
+                    }
+                } else {
+                    // 直接赋值
+                    // 检查类型兼容性：允许数值类型之间的转换（INT 和 FLOAT）
+                    bool types_compatible = false;
+                    if (col->type == set_clause.rhs.type) {
+                        types_compatible = true;
+                    } else if ((col->type == TYPE_INT || col->type == TYPE_FLOAT) && 
+                               (set_clause.rhs.type == TYPE_INT || set_clause.rhs.type == TYPE_FLOAT)) {
+                        types_compatible = true;
+                    }
+                    
+                    if (!types_compatible) {
+                        throw IncompatibleTypeError(coltype2str(col->type), coltype2str(set_clause.rhs.type));
+                    }
+                    
+                    if (set_clause.rhs.raw == nullptr) {
+                        set_clause.rhs.init_raw(col->len);
+                    }
+                    
+                    if (col->type == TYPE_FLOAT && set_clause.rhs.type == TYPE_INT) {
+                        float float_val = static_cast<float>(set_clause.rhs.int_val);
+                        memcpy(new_rec.data + col->offset, &float_val, sizeof(float));
+                    } else if (col->type == TYPE_INT && set_clause.rhs.type == TYPE_FLOAT) {
+                        int int_val = static_cast<int>(set_clause.rhs.float_val);
+                        memcpy(new_rec.data + col->offset, &int_val, sizeof(int));
+                    } else {
+                        memcpy(new_rec.data + col->offset, set_clause.rhs.raw->data, col->len);
                     }
                 }
             }
-        }
-    }
-
-    // 第三阶段：真正执行更新
-    for (size_t i = 0; i < new_records.size(); ++i) {
-        const Rid &rid = new_records[i].first;
-        auto &old_rec = old_records[i].second;
-        auto &new_rec = new_records[i].second;
-
-        // 先登记 MVCC / SSI。这里如果 abort，还没有改索引和物理记录。
-        if (context_ != nullptr && context_->txn_ != nullptr && context_->txn_mgr_ != nullptr) {
-            context_->txn_mgr_->register_update(context_->txn_, tab_name_, rid, *old_rec, *new_rec);
-            context_->txn_->append_write_record(WType::UPDATE_TUPLE, tab_name_, rid, *old_rec, *new_rec);
-        }
-
-        // WAL：日志必须在物理修改前写
-        write_update_log(rid, *old_rec, *new_rec);
-
-        struct ChangedIndex {
-            IxIndexHandle *handle;
-            std::vector<char> old_key;
-            std::vector<char> new_key;
-        };
-        std::vector<ChangedIndex> changed_indexes;
-
-        // 先增加新键。这样从旧值切换到新值时，索引中始终至少有一个
-        // 能定位到该 RID 的键；若后续步骤失败，WriteRecord 保存的新旧
-        // 记录可精确删除新键并恢复旧键。
-        if (index_key_touched) {
-            for (auto &index : tab_.indexes) {
-                auto ih = sm_manager_->ihs_.at(
-                    sm_manager_->get_ix_manager()->get_index_name(tab_name_, index.cols)
-                ).get();
-
-                auto old_key = make_index_key(index, old_rec.get());
-                auto new_key = make_index_key(index, new_rec.get());
-                if (memcmp(old_key.data(), new_key.data(), index.col_tot_len) == 0) {
-                    continue;
+            
+            // 计算各索引键是否变化：仅对键变化的索引做索引维护。
+            // 键未变的索引（TPC-C 的 district/stock 更新只改非索引列）完全不动索引，
+            // 避免“删除→插入”窗口（并发索引点查 / UPDATE rid 收集扫描漏行返回 0 行
+            // 的根因；云端 warmup 的 stock 点查要求恰好命中 1 行）。
+            std::vector<int> idx_changed(tab_.indexes.size(), 0);
+            for (size_t ki = 0; ki < tab_.indexes.size(); ++ki) {
+                auto &index = tab_.indexes[ki];
+                char *new_key = new char[index.col_tot_len];
+                int offset = 0;
+                for (size_t i = 0; i < index.col_num; ++i) {
+                    memcpy(new_key + offset, new_rec.data + index.cols[i].offset, index.cols[i].len);
+                    offset += index.cols[i].len;
                 }
+                idx_changed[ki] = (memcmp(old_keys[ki].get(), new_key, index.col_tot_len) != 0) ? 1 : 0;
+                delete[] new_key;
+            }
+            // 【主修复】键不变的 UPDATE 不登记 dirty_rids_（register_dirty=false）。
+            // 补充扫描（get_visible_updated_records）只为“键被并发 UPDATE 移动”的行服务：
+            // 键不变的行索引条目未动，索引流用原键仍可定位该 rid 并还原快照版本，
+            // 补充扫描对它们永不产出结果（build_extra_records 的 key_differs 比较已证实）。
+            // 而 TPC-C 全部 UPDATE（stock/district/customer/warehouse/order_line）键均不变，
+            // 无条件登记会让 dirty 集合 = warmup 累计 UPDATE 行数、单调膨胀且 sweep 清不掉
+            // （chain_all_settled_before 判据在持续并发下永不满足），使每次 IndexScan（含
+            // ORDER BY/COUNT 等非 all_eq 查询）都做 O(全表 dirty 集合) 的补充扫描 ——
+            // 云端 Payment EXEC_BATCH 60s 超时的根因。键变化的 UPDATE 仍登记，语义不变。
+            bool any_idx_changed = false;
+            for (size_t ki = 0; ki < tab_.indexes.size(); ++ki) {
+                if (idx_changed[ki]) { any_idx_changed = true; break; }
+            }
 
-                ih->insert_entry(new_key.data(), rid, context_ == nullptr ? nullptr : context_->txn_);
-                changed_indexes.push_back({ih, std::move(old_key), std::move(new_key)});
+            // MVCC: 先创建新版本（在物理更新与索引维护之前，避免并发读到脏数据）。
+            // 顺序约束：create_version 必须先于后续索引维护 —— 保证版本链尾键恒等于
+            // 索引中该 rid 的当前键（“链尾键比较 = 快照索引历史”的前提）。
+            if (context_ != nullptr && context_->mvcc_mgr_ != nullptr && context_->txn_ != nullptr &&
+                is_mvcc_level(context_->txn_->get_isolation_level())) {
+                // 按键级精确补漏的登记：对每个"实际发生变化的列"登记该 rid（对齐
+                // 参考库 register_update 的 table_changed_col_version_keys_）。与键是否
+                // 变化无关 —— 键不变但非索引列变化也登记，供按该列查询的索引扫描补漏。
+                // 必须在键变化 UPDATE 的 delete_entry(旧键) 之前调用，保证"索引缺条目"
+                // 窗口内键级登记已可见（本循环位于 insert_entry 之前，天然满足）。
+                for (const auto& col : tab_.cols) {
+                    if (memcmp(rec->data + col.offset, new_rec.data + col.offset, col.len) != 0) {
+                        context_->mvcc_mgr_->register_changed_column(tab_name_, col.name, rid);
+                    }
+                }
+                context_->mvcc_mgr_->create_version(tab_name_, rid, new_rec,
+                                                     context_->txn_->get_transaction_id(),
+                                                     any_idx_changed);
+            }
+
+            // 键变化索引维护采用“先插入新键 → 更新堆 → 删除旧键”（对齐参考实现）：
+            // 切换窗口内索引始终至少保留一个能定位该 rid 的键，并发索引点查不会漏行；
+            // 临时双键窗口由索引扫描的谓词复核过滤。先删后插会让索引条目短暂消失，
+            // 点查恰落入该窗口时返回 0 行 —— 这是本修复消除的竞速路径。
+            for (size_t ki = 0; ki < tab_.indexes.size(); ++ki) {
+                if (!idx_changed[ki]) continue;
+                auto &index = tab_.indexes[ki];
+                auto ih = sm_manager_->ihs_.at(sm_manager_->get_ix_manager()->get_index_name(tab_name_, index.cols)).get();
+                char* new_key = new char[index.col_tot_len];
+                int offset = 0;
+                for (size_t i = 0; i < (size_t)index.col_num; ++i) {
+                    memcpy(new_key + offset, new_rec.data + index.cols[i].offset, index.cols[i].len);
+                    offset += index.cols[i].len;
+                }
+                page_id_t insert_result = ih->insert_entry(new_key, rid, context_->txn_);
+                delete[] new_key;
+                if (insert_result == IX_NO_PAGE) {
+                    // 唯一性约束冲突：当前 ki 索引插入失败，旧键尚未删除（先插后删），
+                    // 仅需回滚已插入的新键（0..ki-1 中键变化的索引）。MVCC 版本链由
+                    // 事务 abort 的 abort_versions 清理，物理记录尚未修改无需恢复。
+                    for (size_t rki = 0; rki < ki; ++rki) {
+                        if (!idx_changed[rki]) continue;
+                        auto &rollback_index = tab_.indexes[rki];
+                        auto r_ih = sm_manager_->ihs_.at(
+                            sm_manager_->get_ix_manager()->get_index_name(tab_name_, rollback_index.cols)).get();
+                        char* rb_key = new char[rollback_index.col_tot_len];
+                        int rb_offset = 0;
+                        for (size_t m = 0; m < (size_t)rollback_index.col_num; ++m) {
+                            memcpy(rb_key + rb_offset, new_rec.data + rollback_index.cols[m].offset, rollback_index.cols[m].len);
+                            rb_offset += rollback_index.cols[m].len;
+                        }
+                        r_ih->delete_entry(rb_key, context_->txn_);
+                        delete[] rb_key;
+                    }
+                    throw InternalError("Duplicate key violates unique index constraint");
+                }
+            }
+
+            // 记录写操作到事务（用于回滚）：保存更新前的原始记录（pre-image）
+            // 与更新后的记录（post-image，供 abort 回滚做 first-committer-wins 判定）
+            if (context_->txn_ != nullptr) {
+                WriteRecord *wr = new WriteRecord(WType::UPDATE_TUPLE, tab_name_, rid, *rec, new_rec);
+                context_->txn_->append_write_record(wr);
+            }
+
+            // Update record（物理写；版本链已存在，并发读走版本链）
+            fh_->update_record(rid, new_rec.data, context_);
+
+            // ---- 调试日志：district 物理写前后 d_next_o_id（RMDB_MVCC_DEBUG=1 启用）----
+            if (mvcc_debug_on() && tab_name_ == "district") {
+                int dv0 = -1, dv1 = -1;
+                memcpy(&dv0, rec->data + 97, 4);
+                memcpy(&dv1, new_rec.data + 97, 4);
+                std::cerr << "[UPD-DIST] txn=" << context_->txn_->get_transaction_id()
+                          << " start=" << context_->txn_->get_start_ts()
+                          << " rid=(" << rid.page_no << "," << rid.slot_no << ")"
+                          << " d_next " << dv0 << " -> " << dv1 << std::endl;
+            }
+
+            // SSI: 检查更新是否与其他事务的读产生 rw 反依赖（仅 SER 级别）
+            // UPDATE 需要同时检查更新前的旧记录和更新后的新记录
+            if (context_ != nullptr && context_->ssi_mgr_ != nullptr && context_->txn_ != nullptr &&
+                is_ssi_level(context_->txn_->get_isolation_level())) {
+                context_->ssi_mgr_->add_write_record(
+                    context_->txn_->get_transaction_id(), tab_name_, rid);
+                const char* old_data = rec->data;
+                const char* new_data = new_rec.data;
+                auto& cols = tab_.cols;
+                // 检查旧记录或新记录是否满足其他事务的谓词读
+                bool danger = context_->ssi_mgr_->on_write(
+                    context_->txn_->get_transaction_id(), tab_name_, rid,
+                    [old_data, new_data, &cols](const std::vector<Condition>& conds) {
+                        return eval_conds_on_record(old_data, cols, conds) ||
+                               eval_conds_on_record(new_data, cols, conds);
+                    });
+                if (danger) {
+                    throw TransactionAbortException(context_->txn_->get_transaction_id(),
+                                                    AbortReason::SSI_DANGEROUS_STRUCTURE);
+                }
+            }
+            
+            // 更新堆后删除旧键（先插后删的收尾）：新键已入索引，此刻删除旧键
+            // 不会产生“索引无可定位条目”的窗口。SSI 检查已在此前完成，其后无异常点；
+            // 事务后续 abort 回滚时（删除旧键已发生）可安全地“删新键 + 重插旧键”。
+            for (size_t ki = 0; ki < tab_.indexes.size(); ++ki) {
+                if (!idx_changed[ki]) continue;
+                auto &index = tab_.indexes[ki];
+                auto ih = sm_manager_->ihs_.at(sm_manager_->get_ix_manager()->get_index_name(tab_name_, index.cols)).get();
+                ih->delete_entry(old_keys[ki].get(), context_->txn_);
+            }
+            
+            // WAL: 写UPDATE日志（commit时统一刷盘）
+            if (context_ != nullptr && context_->log_mgr_ != nullptr && context_->txn_ != nullptr) {
+                RmRecord old_rec_copy(*rec);
+                UpdateLogRecord log_rec(context_->txn_->get_transaction_id(), 
+                                       old_rec_copy, new_rec, rid, tab_name_);
+                log_rec.prev_lsn_ = context_->txn_->get_prev_lsn();
+                lsn_t lsn = context_->log_mgr_->add_log_to_buffer(&log_rec);
+                context_->txn_->set_prev_lsn(lsn);
+                // B2-2：记录页最近修改的 WAL LSN，驱逐该脏页时按页精确刷日志段
+                sm_manager_->get_bpm()->set_page_lsn(PageId{fh_->GetFd(), rid.page_no}, lsn);
             }
         }
-
-        // 新键已经存在后再发布堆记录，最后删除旧键。并发索引扫描即使
-        // 落在切换窗口，也会由谓词复核过滤另一侧的临时键。
-        fh_->update_record(rid, new_rec->data, context_);
-        for (auto &entry : changed_indexes) {
-            entry.handle->delete_entry(
-                entry.old_key.data(), rid, context_ == nullptr ? nullptr : context_->txn_);
-        }
+        return nullptr;
     }
 
-    return nullptr;
-}
     Rid &rid() override { return _abstract_rid; }
 };

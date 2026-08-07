@@ -11,7 +11,6 @@ See the Mulan PSL v2 for more details. */
 #pragma once
 
 #include <cassert>
-#include <cstring>
 #include <iostream>
 #include <iomanip>
 #include <string>
@@ -23,67 +22,71 @@ See the Mulan PSL v2 for more details. */
 
 class RecordPrinter {
     static constexpr size_t COL_WIDTH = 16;
-    static constexpr size_t CELL_WIDTH = COL_WIDTH + 3;
     size_t num_cols;
-
-    static bool append_bytes(Context *context, const char *data, size_t len) {
-        if (context->ellipsis_ == false && *context->offset_ + RECORD_COUNT_LENGTH + len < BUFFER_LENGTH) {
-            memcpy(context->data_send_ + *(context->offset_), data, len);
-            *(context->offset_) = *(context->offset_) + len;
-            return true;
-        }
-        context->ellipsis_ = true;
-        return false;
-    }
-
 public:
     RecordPrinter(size_t num_cols_) : num_cols(num_cols_) {
         assert(num_cols_ > 0);
     }
 
     void print_separator(Context *context) const {
-        char cell[CELL_WIDTH];
-        cell[0] = '+';
-        memset(cell + 1, '-', COL_WIDTH + 2);
+        if (!context->text_buffer_writable()) return;   // Wire Protocol 路径无文本缓冲
         for (size_t i = 0; i < num_cols; i++) {
-            append_bytes(context, cell, CELL_WIDTH);
+            // std::cout << '+' << std::string(COL_WIDTH + 2, '-');
+            std::string str = "+" + std::string(COL_WIDTH + 2, '-');
+            if(context->ellipsis_ == false && *context->offset_ + RECORD_COUNT_LENGTH + str.length() < BUFFER_LENGTH) {
+                memcpy(context->data_send_ + *(context->offset_), str.c_str(), str.length());
+                *(context->offset_) = *(context->offset_) + str.length();
+            }
+            else {
+                context->ellipsis_ = true;
+            }
         }
-        append_bytes(context, "+\n", 2);
+        std::string str = "+\n";
+        if(context->ellipsis_ == false && *context->offset_ + RECORD_COUNT_LENGTH + str.length() < BUFFER_LENGTH) {
+            memcpy(context->data_send_ + *(context->offset_), str.c_str(), str.length());
+            *(context->offset_) = *(context->offset_) + str.length();
+        }
+        else {
+            context->ellipsis_ = true;
+        }
     }
 
     void print_record(const std::vector<std::string> &rec_str, Context *context) const {
         assert(rec_str.size() == num_cols);
-        char cell[CELL_WIDTH];
-        for (const auto &col_src: rec_str) {
-            cell[0] = '|';
-            cell[1] = ' ';
-            cell[CELL_WIDTH - 1] = ' ';
-            char display[COL_WIDTH];
-            size_t display_len = col_src.size();
-            if (display_len > COL_WIDTH) {
-                display_len = COL_WIDTH;
-                memcpy(display, col_src.data(), COL_WIDTH - 3);
-                memcpy(display + COL_WIDTH - 3, "...", 3);
-            } else if (display_len > 0) {
-                memcpy(display, col_src.data(), display_len);
-            }
-            size_t pad = COL_WIDTH - display_len;
-            memset(cell + 2, ' ', pad);
-            if (display_len > 0) {
-                memcpy(cell + 2 + pad, display, display_len);
-            }
-            append_bytes(context, cell, CELL_WIDTH);
+        if (!context->text_buffer_writable()) return;   // Wire Protocol 路径无文本缓冲
+        if (context->ellipsis_) {
+            return;
         }
-        append_bytes(context, "|\n", 2);
+        // 关键：整行原子写入。先把整行拼好，再判断是否放得下。
+        // 若逐列判断，缓冲区在一行中途写满时会只发出该行的前若干列（例如 18 列只发 12 列），
+        // 客户端/测试器解析该行时会报 "行列数不匹配"。整行一次性判断可保证每行要么完整、要么不发。
+        std::stringstream row;
+        for (auto col: rec_str) {
+            if (col.size() > COL_WIDTH) {
+                col = col.substr(0, COL_WIDTH - 3) + "...";
+            }
+            row << "| " << std::setw(COL_WIDTH) << col << " ";
+        }
+        row << "|\n";
+        std::string str = row.str();
+        if (*context->offset_ + RECORD_COUNT_LENGTH + str.length() < BUFFER_LENGTH) {
+            memcpy(context->data_send_ + *(context->offset_), str.c_str(), str.length());
+            *(context->offset_) = *(context->offset_) + str.length();
+        } else {
+            context->ellipsis_ = true;
+        }
     }
 
     static void print_record_count(size_t num_rec, Context *context) {
         // std::cout << "Total record(s): " << num_rec << '\n';
+        if (!context->text_buffer_writable()) return;   // Wire Protocol 路径无文本缓冲
         std::string str = "";
         if(context->ellipsis_ == true) {
             str = "... ...\n";
         }
         str += "Total record(s): " + std::to_string(num_rec) + '\n';
+        // 仍需边界检查：本函数原先无任何上界保护
+        if (*context->offset_ + str.length() >= BUFFER_LENGTH) return;
         memcpy(context->data_send_ + *(context->offset_), str.c_str(), str.length());
         *(context->offset_) = *(context->offset_) + str.length();
     }

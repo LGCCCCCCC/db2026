@@ -13,6 +13,7 @@ See the Mulan PSL v2 for more details. */
 #include <atomic>
 #include <deque>
 #include <memory>
+#include <set>
 #include <string>
 #include <thread>
 #include <unordered_set>
@@ -56,7 +57,7 @@ struct UndoLog {
 
 class Transaction {
    public:
-    explicit Transaction(txn_id_t txn_id, IsolationLevel isolation_level = IsolationLevel::SNAPSHOT_ISOLATION)
+    explicit Transaction(txn_id_t txn_id, IsolationLevel isolation_level = IsolationLevel::REPEATABLE_READ)
         : state_(TransactionState::DEFAULT), isolation_level_(isolation_level), txn_id_(txn_id) {
         write_set_ = std::make_shared<std::deque<WriteRecord *>>();
         lock_set_ = std::make_shared<std::unordered_set<LockDataId>>();
@@ -78,8 +79,11 @@ class Transaction {
     inline void set_start_ts(timestamp_t start_ts) { start_ts_ = start_ts; }
     inline timestamp_t get_start_ts() { return start_ts_; }
 
+    inline void set_active_at_begin(const std::set<txn_id_t>& active) { active_at_begin_ = active; }
+    inline const std::set<txn_id_t>& get_active_at_begin() { return active_at_begin_; }
+
     inline IsolationLevel get_isolation_level() { return isolation_level_; }
-    inline void set_isolation_level(IsolationLevel isolation_level) { isolation_level_ = isolation_level; }
+    inline void set_isolation_level(IsolationLevel level) { isolation_level_ = level; }
 
     inline TransactionState get_state() { return state_; }
     inline void set_state(TransactionState state) { state_ = state; }
@@ -87,30 +91,8 @@ class Transaction {
     inline lsn_t get_prev_lsn() { return prev_lsn_; }
     inline void set_prev_lsn(lsn_t prev_lsn) { prev_lsn_ = prev_lsn; }
 
-    inline std::shared_ptr<std::deque<WriteRecord *>> get_write_set() { return write_set_; }
-    inline void append_write_record(WriteRecord* write_record) {
-        owned_write_records_.emplace_back(write_record);
-        write_set_->push_back(write_record);
-    }
-    inline void append_write_record(WType wtype, const std::string &tab_name, const Rid &rid) {
-        write_record_storage_.emplace_back(wtype, tab_name, rid);
-        write_set_->push_back(&write_record_storage_.back());
-    }
-    inline void append_write_record(WType wtype, const std::string &tab_name, const Rid &rid,
-                                    const RmRecord &record) {
-        write_record_storage_.emplace_back(wtype, tab_name, rid, record);
-        write_set_->push_back(&write_record_storage_.back());
-    }
-    inline void append_write_record(WType wtype, const std::string &tab_name, const Rid &rid,
-                                    const RmRecord &old_record, const RmRecord &new_record) {
-        write_record_storage_.emplace_back(wtype, tab_name, rid, old_record, new_record);
-        write_set_->push_back(&write_record_storage_.back());
-    }
-    inline void clear_write_records() {
-        write_set_->clear();
-        write_record_storage_.clear();
-        owned_write_records_.clear();
-    }
+    inline std::shared_ptr<std::deque<WriteRecord *>> get_write_set() { return write_set_; }  
+    inline void append_write_record(WriteRecord* write_record) { write_set_->push_back(write_record); }
 
     inline std::shared_ptr<std::deque<Page*>> get_index_deleted_page_set() { return index_deleted_page_set_; }
     inline void append_index_deleted_page(Page* page) { index_deleted_page_set_->push_back(page); }
@@ -122,7 +104,6 @@ class Transaction {
 
     inline timestamp_t get_read_ts() const { return read_ts_; }
     inline timestamp_t get_commit_ts() const { return commit_ts_; }
-    inline void set_commit_ts(timestamp_t commit_ts) { commit_ts_ = commit_ts; }
 
     /** 修改现有的撤销日志 */
     inline auto ModifyUndoLog(int log_idx, UndoLog new_log) {
@@ -156,10 +137,9 @@ class Transaction {
     lsn_t prev_lsn_;                  // 当前事务执行的最后一条操作对应的lsn，用于系统故障恢复
     txn_id_t txn_id_;                 // 事务的ID，唯一标识符
     timestamp_t start_ts_;            // 事务的开始时间戳
+    std::set<txn_id_t> active_at_begin_;  // 事务开始时的活跃事务快照 (用于MVCC可见性)
 
     std::shared_ptr<std::deque<WriteRecord *>> write_set_;  // 事务包含的所有写操作
-    std::deque<WriteRecord> write_record_storage_;
-    std::vector<std::unique_ptr<WriteRecord>> owned_write_records_;
     std::shared_ptr<std::unordered_set<LockDataId>> lock_set_;  // 事务申请的所有锁
     std::shared_ptr<std::deque<Page*>> index_latch_page_set_;          // 维护事务执行过程中加锁的索引页面
     std::shared_ptr<std::deque<Page*>> index_deleted_page_set_;    // 维护事务执行过程中删除的索引页面

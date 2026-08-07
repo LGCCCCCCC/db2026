@@ -10,26 +10,20 @@ See the Mulan PSL v2 for more details. */
 
 #pragma once
 
-#include <array>
 #include <atomic>
-#include <condition_variable>
-#include <cstdint>
-#include <deque>
-#include <set>
 #include <unordered_map>
-#include <unordered_set>
 #include <optional>
 #include <functional>
-#include <mutex>
 #include <shared_mutex>
 
 #include "transaction.h"
 #include "watermark.h"
+#include "mvcc_manager.h"
+#include "ssi_manager.h"
 #include "recovery/log_manager.h"
 #include "concurrency/lock_manager.h"
 #include "system/sm_manager.h"
 #include "common/exception.h"
-#include "execution/execution_defs.h"
 
 /* 系统采用的并发控制算法，当前题目中要求两阶段封锁并发控制算法 */
 enum class ConcurrencyMode { TWO_PHASE_LOCKING = 0, BASIC_TO, MVCC };
@@ -56,95 +50,73 @@ struct VersionUndoLink {
 
 class TransactionManager{
 public:
-    using UniqueIndexKey = std::pair<size_t, std::vector<char>>;
-
     explicit TransactionManager(LockManager *lock_manager, SmManager *sm_manager,
                              ConcurrencyMode concurrency_mode = ConcurrencyMode::TWO_PHASE_LOCKING) {
         sm_manager_ = sm_manager;
         lock_manager_ = lock_manager;
         concurrency_mode_ = concurrency_mode;
+        // B3-2：让 MvccManager 的 GC 水位查询走 Watermark（O(1) 无锁）。
+        // 无活跃事务时 GetWatermark() 返回 INVALID_TS，与旧遍历语义一致。
+        mvcc_manager_.set_min_active_ts_provider(
+            [this]() { return running_txns_.GetWatermark(); });
     }
-
+    
     ~TransactionManager() = default;
 
     Transaction* begin(Transaction* txn, LogManager* log_manager);
-    Transaction* begin(Transaction* txn, LogManager* log_manager, IsolationLevel isolation_level);
 
     void commit(Transaction* txn, LogManager* log_manager);
 
     void abort(Transaction* txn, LogManager* log_manager);
 
-    void destroy_transaction(Transaction *txn);
-
-    void begin_quiescent_checkpoint();
-    void end_quiescent_checkpoint();
-
-    void initialize_after_recovery(txn_id_t max_txn_id) {
-        next_txn_id_.store(max_txn_id == INVALID_TXN_ID ? 0 : max_txn_id + 1);
-    }
-
-    std::vector<std::unique_lock<std::mutex>> lock_unique_keys(
-        const std::string &tab_name, const std::vector<UniqueIndexKey> &index_keys);
-
-    void register_insert(Transaction *txn, const std::string &tab_name, const Rid &rid, const RmRecord &rec);
-    Rid insert_record_with_mvcc(Transaction *txn, const std::string &tab_name, RmFileHandle *fh,
-                                const RmRecord &rec, LogManager *log_manager = nullptr);
-    void register_update(Transaction *txn, const std::string &tab_name, const Rid &rid, const RmRecord &old_rec,
-                         const RmRecord &new_rec);
-    void register_update_latest(Transaction *txn, const std::string &tab_name, const Rid &rid,
-                                const RmRecord &old_rec, const RmRecord &new_rec);
-    void register_delete(Transaction *txn, const std::string &tab_name, const Rid &rid, const RmRecord &old_rec);
-    void check_write_conflict(Transaction *txn, const std::string &tab_name, const Rid &rid);
-    void check_write_conflict_latest(Transaction *txn, const std::string &tab_name, const Rid &rid);
-    void release_write_owner(Transaction *txn, const std::string &tab_name, const Rid &rid);
-    void reserve_read_owner(Transaction *txn, const std::string &tab_name, const Rid &rid);
-    void reserve_read_range(Transaction *txn, const std::string &tab_name,
-                            const std::vector<std::string> &index_col_names,
-                            const std::vector<Condition> &conds);
-    void wait_range_readers_for_insert(Transaction *txn, const std::string &tab_name, const RmRecord &rec);
-    bool insert_rid_has_active_conflict(Transaction *txn, const std::string &tab_name, const Rid &rid);
-    void check_unique_conflict(Transaction *txn, const std::string &tab_name, RmFileHandle *fh, IxIndexHandle *ih,
-                               const IndexMeta &index, const char *key,
-                               const std::vector<Rid> &allowed_rids);
-    std::unique_ptr<RmRecord> read_record_snapshot(Transaction *txn, const std::string &tab_name, const Rid &rid,
-                                                   int record_size);
-    std::unique_ptr<RmRecord> visible_record(Transaction *txn, const std::string &tab_name, RmFileHandle *fh,
-                                             const Rid &rid);
-    size_t begin_stream_select(Transaction *txn, const std::string &tab_name,
-                               const std::vector<Condition> &conds);
-    void record_stream_select_row(Transaction *txn, size_t predicate_index, const Rid &rid);
-    void finish_stream_select(Transaction *txn, const std::string &tab_name, size_t matched_count,
-                              const Rid &first_rid, const RmRecord *first_record);
-    std::vector<std::pair<Rid, std::unique_ptr<RmRecord>>> visible_index_records(Transaction *txn,
-        const std::string &tab_name, RmFileHandle *fh, const std::vector<ColMeta> &cols,
-        const std::vector<Condition> &conds, const std::vector<Rid> &candidate_rids,
-        const std::vector<std::string> &index_col_names, bool record_read = true);
-    void record_select(Transaction *txn, const std::string &tab_name, const std::vector<Condition> &conds,
-                       const std::vector<std::pair<Rid, std::unique_ptr<RmRecord>>> &rows);
-    void clear_table(const std::string &tab_name);
-
     ConcurrencyMode get_concurrency_mode() { return concurrency_mode_; }
 
     void set_concurrency_mode(ConcurrencyMode concurrency_mode) { concurrency_mode_ = concurrency_mode; }
 
+    // 设置下一个事务 ID 起点。恢复完成后由启动流程调用，把计数器推进到
+    // 日志中最大 ID 之后，避免跨进程重启复用旧 ID（复用会导致恢复误 undo
+    // 旧进程已提交的日志，如 LOAD 批次被整批撤销）。
+    void set_next_txn_id(txn_id_t v) { next_txn_id_.store(v); }
+
     LockManager* get_lock_manager() { return lock_manager_; }
+
+    // 语句级并发控制串行锁（仅 MVCC：SI/SER 使用）。
+    // 用于把一条语句内“MVCC 写写冲突检测 + 版本创建 + SSI rw 依赖/危险结构检测 + 提交/回滚”
+    // 这一整段并发控制临界区原子化，避免跨 MvccManager::version_latch_ 与 SsiManager::latch_
+    // 两把独立锁产生的交错。该锁严格为最外层锁（内部再获取 version_latch_/latch_），不会死锁。
+    // 串行评测下不改变任何行为。
+    std::mutex& get_stmt_cc_latch() { return stmt_cc_latch_; }
+
+    MvccManager* get_mvcc_manager() { return &mvcc_manager_; }
+
+    SsiManager* get_ssi_manager() { return &ssi_manager_; }
 
     /**
      * @description: 获取事务ID为txn_id的事务对象
      * @return {Transaction*} 事务对象的指针
      * @param {txn_id_t} txn_id 事务ID
-     */
+     */    
     Transaction* get_transaction(txn_id_t txn_id) {
         if(txn_id == INVALID_TXN_ID) return nullptr;
-
+        
         std::unique_lock<std::mutex> lock(latch_);
-        assert(TransactionManager::txn_map.find(txn_id) != TransactionManager::txn_map.end());
-        auto *res = TransactionManager::txn_map[txn_id];
+        auto it = TransactionManager::txn_map.find(txn_id);
+        if (it == TransactionManager::txn_map.end()) return nullptr;
+        auto *res = it->second;
         lock.unlock();
-        assert(res != nullptr);
-        assert(res->get_thread_id() == std::this_thread::get_id());
+        if (res == nullptr) return nullptr;
 
         return res;
+    }
+
+    // 清理并删除已完成的事务对象（commit/abort 之后调用）
+    void cleanup_txn(txn_id_t txn_id) {
+        std::unique_lock<std::mutex> lock(latch_);
+        auto it = txn_map.find(txn_id);
+        if (it != txn_map.end()) {
+            delete it->second;
+            txn_map.erase(it);
+        }
     }
 
     static std::unordered_map<txn_id_t, Transaction *> txn_map;     // 全局事务表，存放事务ID与事务对象的映射关系
@@ -206,91 +178,10 @@ private:
     std::mutex latch_;  // 用于txn_map的并发
     SmManager *sm_manager_;
     LockManager *lock_manager_;
+    MvccManager mvcc_manager_;              // MVCC 版本管理器
+    SsiManager ssi_manager_;                // SSI 依赖管理器
 
     std::atomic<timestamp_t> last_commit_ts_{0};    // 最后提交的时间戳,仅用于MVCC
     Watermark running_txns_{0};             // 存储所有正在运行事务的读取时间戳，以便于垃圾回收，仅用于MVCC
-
-    struct Version {
-        std::vector<char> data;
-        txn_id_t creator = INVALID_TXN_ID;
-        timestamp_t begin_ts = 0;
-        bool begin_committed = true;
-        txn_id_t deleter = INVALID_TXN_ID;
-        timestamp_t end_ts = INVALID_TS;
-        bool end_committed = false;
-    };
-    struct ReadPredicate {
-        std::string tab_name;
-        std::vector<Condition> conds;
-        std::unordered_set<std::uint64_t> rids;
-    };
-    struct TxnRuntime {
-        IsolationLevel isolation = IsolationLevel::SNAPSHOT_ISOLATION;
-        TransactionState state = TransactionState::DEFAULT;
-        timestamp_t start_ts = 0;
-        timestamp_t commit_ts = INVALID_TS;
-        std::vector<ReadPredicate> reads;
-        std::unordered_map<std::string, std::vector<char>> read_values;
-        std::set<txn_id_t> out_conflicts;
-        std::set<txn_id_t> in_conflicts;
-    };
-    std::unordered_map<std::string, std::vector<Version>> versions_;
-    std::unordered_map<std::string, std::set<std::string>> table_version_keys_;
-    std::unordered_map<std::string, std::unordered_map<std::string, std::set<std::string>>> table_changed_col_version_keys_;
-    std::unordered_map<std::string, std::set<std::string>> table_deleted_version_keys_;
-    std::unordered_map<txn_id_t, TxnRuntime> runtime_;
-    std::unordered_map<std::string, txn_id_t> write_owner_;
-    std::unordered_map<std::string, txn_id_t> read_owner_;
-    std::unordered_map<txn_id_t, std::string> read_owner_key_by_txn_;
-    std::unordered_map<std::string, txn_id_t> read_range_owner_;
-    std::unordered_map<std::string, bool> snapshot_read_owner_needed_cache_;
-    static constexpr size_t kUniqueKeyStripeCount = 4096;
-    std::array<std::mutex, kUniqueKeyStripeCount> unique_key_latches_;
-    struct VersionGcCandidate {
-        std::string tab_name;
-        Rid rid;
-        std::string key;
-    };
-    std::deque<VersionGcCandidate> version_gc_candidates_;
-    std::unordered_set<std::string> version_gc_pending_;
-    std::mutex mvcc_latch_;
-
-    std::mutex checkpoint_gate_latch_;
-    std::condition_variable checkpoint_gate_cv_;
-    bool checkpoint_requested_{false};
-    std::unordered_set<txn_id_t> checkpoint_active_txns_;
-
-    void leave_checkpoint_gate(txn_id_t tid);
-
-    std::string version_key(const std::string &tab_name, const Rid &rid) const;
-    std::string rid_key(const Rid &rid) const;
-    std::string range_read_key_from_record(const std::string &tab_name, const IndexMeta &index,
-                                           const RmRecord &rec, size_t prefix_len) const;
-    std::string range_read_key_from_conds(const std::string &tab_name,
-                                          const std::vector<std::string> &index_col_names,
-                                          const std::vector<Condition> &conds) const;
-    void release_write_owners_locked(txn_id_t tid);
-    void release_read_owners_locked(txn_id_t tid);
-    void erase_read_owner_locked(txn_id_t tid, const std::string &key);
-    void set_read_owner_locked(txn_id_t tid, const std::string &key);
-    bool snapshot_read_owner_needed_locked(const std::string &tab_name);
-    void release_read_range_owners_locked(txn_id_t tid);
-    bool owner_active_locked(txn_id_t owner) const;
-    bool has_active_range_reader_locked(txn_id_t tid, const std::string &tab_name, const RmRecord *rec);
-    void refresh_snapshot_locked(Transaction *txn);
-    void remove_version_key_indexes_locked(const std::string &tab_name, const std::string &key);
-    void prune_version_chain_locked(const std::string &tab_name, const Rid &rid, timestamp_t horizon);
-    void enqueue_version_gc_locked(const std::string &tab_name, const Rid &rid);
-    void process_version_gc_locked(timestamp_t horizon, size_t max_candidates);
-    void ensure_version_locked(const std::string &tab_name, const Rid &rid, const RmRecord &rec);
-    bool version_visible_locked(Transaction *txn, const Version &version) const;
-    std::unique_ptr<RmRecord> visible_record_locked(Transaction *txn, const std::string &tab_name, const Rid &rid,
-                                                    const RmRecord *physical, int record_size);
-    bool is_serializable(Transaction *txn) const;
-    bool matches(const std::vector<ColMeta> &cols, const std::vector<Condition> &conds, const RmRecord *rec) const;
-    bool add_rw_conflict_locked(txn_id_t reader, txn_id_t writer);
-    void check_dangerous_locked(txn_id_t current);
-    void check_serializable_write_locked(Transaction *txn, const std::string &tab_name, const Rid &rid,
-                                         const RmRecord *old_rec, const RmRecord *new_rec,
-                                         const std::vector<ColMeta> &cols);
+    std::mutex stmt_cc_latch_;              // 语句级并发控制串行锁（仅 SI/SER 使用，见 get_stmt_cc_latch）
 };

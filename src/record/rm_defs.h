@@ -46,65 +46,25 @@ struct RmPageHdr {
 
 /* 表中的记录 */
 struct RmRecord {
-    char* data = nullptr;  // 记录的数据
-    int size = 0;          // 记录的大小
+    char* data;  // 记录的数据
+    int size;    // 记录的大小
     bool allocated_ = false;    // 是否已经为数据分配空间
 
     RmRecord() = default;
 
     RmRecord(const RmRecord& other) {
         size = other.size;
-        if (size > 0 && other.data != nullptr) {
-            data = new char[size];
-            memcpy(data, other.data, size);
-            allocated_ = true;
-        } else {
-            data = nullptr;
-            allocated_ = false;
-        }
+        data = new char[size];
+        memcpy(data, other.data, size);
+        allocated_ = true;
     };
 
-    RmRecord(RmRecord&& other) noexcept {
-        data = other.data;
-        size = other.size;
-        allocated_ = other.allocated_;
-        other.data = nullptr;
-        other.size = 0;
-        other.allocated_ = false;
-    }
 
     RmRecord &operator=(const RmRecord& other) {
-        if (this == &other) {
-            return *this;
-        }
-        if (allocated_) {
-            delete[] data;
-        }
         size = other.size;
-        if (size > 0 && other.data != nullptr) {
-            data = new char[size];
-            memcpy(data, other.data, size);
-            allocated_ = true;
-        } else {
-            data = nullptr;
-            allocated_ = false;
-        }
-        return *this;
-    };
-
-    RmRecord &operator=(RmRecord&& other) noexcept {
-        if (this == &other) {
-            return *this;
-        }
-        if (allocated_) {
-            delete[] data;
-        }
-        data = other.data;
-        size = other.size;
-        allocated_ = other.allocated_;
-        other.data = nullptr;
-        other.size = 0;
-        other.allocated_ = false;
+        data = new char[size];
+        memcpy(data, other.data, size);
+        allocated_ = true;
         return *this;
     };
 
@@ -126,14 +86,11 @@ struct RmRecord {
     }
 
     void Deserialize(const char* data_) {
-        int deserialized_size = 0;
-        memcpy(&deserialized_size, data_, sizeof(deserialized_size));
+        size = *reinterpret_cast<const int*>(data_);
         if(allocated_) {
             delete[] data;
         }
-        size = deserialized_size;
         data = new char[size];
-        allocated_ = true;
         memcpy(data, data_ + sizeof(int), size);
     }
 

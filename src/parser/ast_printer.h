@@ -41,18 +41,6 @@ private:
         }
     }
 
-    static void print_table_ref_list(const std::vector<TableRef> &tabs, int offset) {
-        std::cout << offset2string(offset) << "LIST\n";
-        offset += 2;
-        for (auto &tab : tabs) {
-            std::string name = tab.tab_name;
-            if (!tab.alias.empty()) {
-                name += " " + tab.alias;
-            }
-            print_val(name, offset);
-        }
-    }
-
     static std::string type2str(SvType type) {
         static std::map<SvType, std::string> m{
                 {SV_TYPE_INT,    "INT"},
@@ -72,18 +60,6 @@ private:
                 {SV_OP_GE, ">="},
         };
         return m.at(op);
-    }
-
-    static std::string agg2str(AggType type) {
-        static std::map<AggType, std::string> m{
-                {AGG_NONE, "NONE"},
-                {AGG_COUNT, "COUNT"},
-                {AGG_MAX, "MAX"},
-                {AGG_MIN, "MIN"},
-                {AGG_SUM, "SUM"},
-                {AGG_AVG, "AVG"},
-        };
-        return m.at(type);
     }
 
     template<typename T>
@@ -146,33 +122,14 @@ private:
         } else if (auto x = std::dynamic_pointer_cast<StringLit>(node)) {
             std::cout << "STRING_LIT\n";
             print_val(x->val, offset);
-        } else if (auto x = std::dynamic_pointer_cast<ParamRef>(node)) {
-            std::cout << "PARAM_REF\n";
-            print_val(x->ordinal, offset);
-        } else if (auto x = std::dynamic_pointer_cast<AggExpr>(node)) {
-            std::cout << "AGG_EXPR\n";
-            print_val(agg2str(x->agg_type), offset);
-            print_val(x->is_distinct ? "DISTINCT" : "ALL", offset);
-            if (x->is_star) {
-                print_val("*", offset);
-            } else {
-                print_node(x->col, offset);
-            }
-        } else if (auto x = std::dynamic_pointer_cast<SelectItem>(node)) {
-            std::cout << "SELECT_ITEM\n";
-            print_node(x->expr, offset);
-            if (!x->alias.empty()) {
-                print_val(x->alias, offset);
-            }
         } else if (auto x = std::dynamic_pointer_cast<SetClause>(node)) {
             std::cout << "SET_CLAUSE\n";
             print_val(x->col_name, offset);
-            print_node(x->expr, offset);
-        } else if (auto x = std::dynamic_pointer_cast<ArithExpr>(node)) {
-            std::cout << "ARITH_EXPR\n";
-            print_node(x->lhs, offset);
-            print_val(std::string(1, x->op), offset);
-            print_node(x->rhs, offset);
+            if (x->val) {
+                print_node(x->val, offset);
+            } else if (x->ref_col) {
+                print_node(x->ref_col, offset);
+            }
         } else if (auto x = std::dynamic_pointer_cast<BinaryExpr>(node)) {
             std::cout << "BINARY_EXPR\n";
             print_node(x->lhs, offset);
@@ -193,16 +150,17 @@ private:
             print_node_list(x->conds, offset);
         } else if (auto x = std::dynamic_pointer_cast<SelectStmt>(node)) {
             std::cout << "SELECT\n";
-            if (!x->items.empty()) {
-                print_node_list(x->items, offset);
-            } else {
-                print_node_list(x->cols, offset);
-            }
-            print_table_ref_list(x->tabs, offset);
+            print_node_list(x->select_list, offset);
+            print_val_list(x->tabs, offset);
             print_node_list(x->conds, offset);
-        } else if (auto x = std::dynamic_pointer_cast<ExplainAnalyze>(node)) {
-            std::cout << "EXPLAIN_ANALYZE\n";
-            print_node(x->select, offset);
+            if (!x->group_bys.empty()) {
+                std::cout << std::string(offset, ' ') << "GROUP BY:\n";
+                print_node_list(x->group_bys, offset);
+            }
+            if (!x->havings.empty()) {
+                std::cout << std::string(offset, ' ') << "HAVING:\n";
+                print_node_list(x->havings, offset);
+            }
         } else if (auto x = std::dynamic_pointer_cast<TxnBegin>(node)) {
             std::cout << "BEGIN\n";
         } else if (auto x = std::dynamic_pointer_cast<TxnCommit>(node)) {
@@ -211,6 +169,10 @@ private:
             std::cout << "ABORT\n";
         } else if (auto x = std::dynamic_pointer_cast<TxnRollback>(node)) {
             std::cout << "ROLLBACK\n";
+        } else if (auto x = std::dynamic_pointer_cast<LoadStmt>(node)) {
+            std::cout << "LOAD\n";
+            print_val(x->file_name, offset + 2);
+            print_val(x->tab_name, offset + 2);
         } else {
             assert(0);
         }

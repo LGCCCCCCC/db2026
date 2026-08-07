@@ -10,382 +10,773 @@ See the Mulan PSL v2 for more details. */
 
 #pragma once
 
-#include <limits>
+#include <limits.h>
+#include <float.h>
 
 #include "execution_defs.h"
 #include "execution_manager.h"
 #include "executor_abstract.h"
 #include "index/ix.h"
-#include "optimizer/plan.h"
 #include "system/sm.h"
-#include "transaction/transaction_manager.h"
+#include "transaction/mvcc_manager.h"
+#include "transaction/ssi_manager.h"
+#include "transaction/txn_defs.h"
+
+static std::map<CompOp, CompOp> swap_op = {
+    {OP_EQ, OP_EQ}, {OP_NE, OP_NE}, {OP_LT, OP_GT},
+    {OP_GT, OP_LT}, {OP_LE, OP_GE}, {OP_GE, OP_LE},
+};
 
 class IndexScanExecutor : public AbstractExecutor {
    private:
+    SmManager *sm_manager_;
     std::string tab_name_;                      // 表名称
-    TabMeta tab_;                               // 表的元数据
     std::vector<Condition> conds_;              // 扫描条件
+    std::vector<std::string> index_col_names_;  // index scan涉及到的索引包含的字段
+    TabMeta& tab_;                              // 表的元数据
     RmFileHandle *fh_;                          // 表的数据文件句柄
     std::vector<ColMeta> cols_;                 // 需要读取的字段
     size_t len_;                                // 选取出来的一条记录的长度
-    std::vector<Condition> fed_conds_;          // 扫描条件，和conds_字段相同
-
-    std::vector<std::string> index_col_names_;  // index scan涉及到的索引包含的字段
-    IndexMeta index_meta_;                      // index scan涉及到的索引元数据
-
+    IndexMeta& index_meta_;                     // index scan涉及到的索引元数据
+    bool all_eq_{false};                        // Part 2（修复 A）：每个索引列恰好一个 OP_EQ 值条件
+    
     Rid rid_;
-    std::unique_ptr<RecScan> scan_;
-    std::vector<Rid> rids_;
-    std::vector<std::unique_ptr<RmRecord>> rows_;
-    size_t cursor_ = 0;
-    std::vector<OrderByPlan> order_bys_;
-    int limit_ = -1;
+    std::unique_ptr<IxScan> scan_;
+    std::unique_ptr<RmRecord> rm_record_;
+    
+    IxIndexHandle* ih_;
+    Iid lower_;
+    Iid upper_;
+    bool already_begin_{false};
+    bool is_end_{false};
 
-    SmManager *sm_manager_;
-
-    void fill_min_key_part(char *dest, const ColMeta &col) {
-        if (col.type == TYPE_INT) {
-            *reinterpret_cast<int *>(dest) = std::numeric_limits<int>::min();
-        } else if (col.type == TYPE_FLOAT) {
-            *reinterpret_cast<float *>(dest) = -std::numeric_limits<float>::max();
+    // MVCC 补充扫描：物理/索引上已不存在（被并发事务删除并从索引摘除）、
+    // 但对当前事务快照仍可见的记录。索引扫描只遍历 B+ 树，无法看到这些记录，
+    // 需要像顺序扫描一样从 MvccManager 补回，否则会违反快照隔离（漏读）。
+    // extra_recs_ 按索引键升序排好，与索引流做归并，保证输出仍是索引升序。
+    std::vector<std::pair<Rid, RmRecord>> extra_recs_;
+    size_t extra_idx_{0};
+    // 索引流的前瞻缓冲（当前未消费的索引命中记录），用于与 extra_recs_ 归并
+    std::unique_ptr<RmRecord> pend_idx_rec_;
+    Rid pend_idx_rid_;
+    bool pend_idx_valid_{false};
+    // Part 3（修复 2）：all_eq 点查的防御性回退状态。
+    // force_extra_scan_ = true 时强制 build_extra_records 走完整补充扫描（绕过快速出口）；
+    // extra_fallback_done_ 保证每次 beginTuple 只兜底一次（避免索引流 0 行时无限重扫）。
+    // fast_path_skipped_ 记录本次 beginTuple 中 build_extra_records 是否走了快速出口
+    // （登记集合为空 → 跳过补充扫描）。兜底仅在快速路径真实发生时才允许触发：
+    // 若初始即为完整补充扫描，其候选已全部发射，扫描耗尽时再兜底重建会把同一 rid
+    // 重复发射（"2行"症状：同一条记录被输出两次，破坏"点查恰好 1 行"断言）。
+    bool force_extra_scan_{false};
+    bool extra_fallback_done_{false};
+    bool fast_path_skipped_{false};
+    // Part 3（修复 2）：本扫描已发射的 rid（仅 all_eq 点查维护，非 all_eq 为空集）。
+    // 兜底重建可能把"索引流已发射过的行"（快照下同一 rid 的可见版本）再次补进
+    // extra_recs_，发射前查重避免同一条记录被输出两次（"2行"）。非 all_eq 扫描
+    // 无兜底路径，无需维护。
+    std::set<Rid, RidCompare> emitted_rids_;
+    
+    // Part 4（对齐修复）：all_eq 点查的直接键探测模式。绕过范围扫描机制，
+    // 用 ih_->get_value 一次下探到叶并精确匹配（lower_bound + 全键相等校验），
+    // 候选 rid 直接作为索引流（唯一索引通常恰好 1 个；非唯一索引返回全部同键行）。
+    // 消除点查对"两次下探 + 叶链范围扫描 + 空叶/墓碑跳过 + end 钳制"的依赖，
+    // 对齐参考库 get_unique_value/get_value —— 云端 5M 行规模下点查 0 行的主要风险源。
+    bool point_mode_{false};
+    std::vector<Rid> point_rids_;
+    size_t point_idx_{0};
+    
+    constexpr static int int_min_ = INT32_MIN;
+    constexpr static int int_max_ = INT32_MAX;
+    // 下界必须是最负的浮点值：FLT_MIN 是最小正规格化正数，会漏掉负值/0，需用 -FLT_MAX
+    constexpr static float float_min_ = -FLT_MAX;
+    constexpr static float float_max_ = FLT_MAX;
+    
+    // 根据不同的列值类型设置不同的最大值
+    void set_remaining_all_max(int last_idx, char*& key) {
+        for (size_t i = last_idx; i < index_meta_.cols.size(); ++i) {
+            auto& col = index_meta_.cols[i];
+            if (col.type == TYPE_INT) {
+                memcpy(key + col.offset, &int_max_, sizeof(int));
+            } else if (col.type == TYPE_FLOAT) {
+                memcpy(key + col.offset, &float_max_, sizeof(float));
+            } else if (col.type == TYPE_STRING) {
+                memset(key + col.offset, 0xff, col.len);
+            } else {
+                throw InternalError("Unexpected data type！");
+            }
+        }
+    }
+    
+    // 根据不同的列值类型设置不同的最小值
+    void set_remaining_all_min(int last_idx, char*& key) {
+        for (size_t i = last_idx; i < index_meta_.cols.size(); ++i) {
+            auto& col = index_meta_.cols[i];
+            if (col.type == TYPE_INT) {
+                memcpy(key + col.offset, &int_min_, sizeof(int));
+            } else if (col.type == TYPE_FLOAT) {
+                memcpy(key + col.offset, &float_min_, sizeof(float));
+            } else if (col.type == TYPE_STRING) {
+                memset(key + col.offset, 0, col.len);
+            } else {
+                throw InternalError("Unexpected data type！");
+            }
+        }
+    }
+    
+    // 判断是否满足单个谓词条件
+    bool cmp_cond(const RmRecord* rec, const Condition& cond) {
+        auto lhs_col = get_col(cols_, cond.lhs_col);
+        const char* lhs_data = rec->data + lhs_col->offset;
+        char* rhs_data;
+        ColType rhs_type;
+        
+        if (cond.is_rhs_val) {
+            rhs_type = cond.rhs_val.type;
+            rhs_data = cond.rhs_val.raw->data;
         } else {
-            memset(dest, 0, col.len);
+            // 列与列比较（暂不支持）
+            assert(0);
         }
-    }
-
-    void fill_max_key_part(char *dest, const ColMeta &col) {
-        if (col.type == TYPE_INT) {
-            *reinterpret_cast<int *>(dest) = std::numeric_limits<int>::max();
-        } else if (col.type == TYPE_FLOAT) {
-            *reinterpret_cast<float *>(dest) = std::numeric_limits<float>::max();
+        
+        // 类型兼容性检查（支持INT和FLOAT互转）
+        int cmp;
+        if (lhs_col->type != rhs_type) {
+            if ((lhs_col->type == TYPE_INT || lhs_col->type == TYPE_FLOAT) &&
+                (rhs_type == TYPE_INT || rhs_type == TYPE_FLOAT)) {
+                // INT/FLOAT 混合比较：统一按 float 数值比较，
+                // 不能用同一 ColType 去解释两边不同类型的原始字节。
+                float lv = (lhs_col->type == TYPE_INT)
+                               ? static_cast<float>(*reinterpret_cast<const int*>(lhs_data))
+                               : *reinterpret_cast<const float*>(lhs_data);
+                float rv = (rhs_type == TYPE_INT)
+                               ? static_cast<float>(*reinterpret_cast<const int*>(rhs_data))
+                               : *reinterpret_cast<const float*>(rhs_data);
+                cmp = (lv < rv) ? -1 : ((lv > rv) ? 1 : 0);
+            } else {
+                throw IncompatibleTypeError(coltype2str(lhs_col->type), coltype2str(rhs_type));
+            }
         } else {
-            memset(dest, 0xff, col.len);
+            cmp = ix_compare(lhs_data, rhs_data, lhs_col->type, lhs_col->len);
+        }
+        switch (cond.op) {
+            case OP_EQ: return cmp == 0;
+            case OP_NE: return cmp != 0;
+            case OP_LT: return cmp < 0;
+            case OP_GT: return cmp > 0;
+            case OP_LE: return cmp <= 0;
+            case OP_GE: return cmp >= 0;
+            default:
+                throw InternalError("Unexpected op type！");
         }
     }
-
-    const Condition *find_bound_cond(const std::string &col_name, CompOp op) const {
-        auto pos = std::find_if(fed_conds_.begin(), fed_conds_.end(), [&](const Condition &item) {
-            return item.is_rhs_val && item.op == op && item.lhs_col.tab_name == tab_name_ &&
-                   item.lhs_col.col_name == col_name;
-        });
-        return pos == fed_conds_.end() ? nullptr : &(*pos);
-    }
-
-    bool has_eq_cond(const std::string &col_name) const {
-        return find_bound_cond(col_name, OP_EQ) != nullptr;
-    }
-
-    bool can_use_index_order() const {
-        if (order_bys_.size() != 1) {
-            return false;
-        }
-        const auto &order_col = order_bys_.front().col;
-        if (order_col.tab_name != tab_name_) {
-            return false;
-        }
-        auto order_pos = std::find(index_col_names_.begin(), index_col_names_.end(), order_col.col_name);
-        if (order_pos == index_col_names_.end()) {
-            return false;
-        }
-        for (auto it = index_col_names_.begin(); it != order_pos; ++it) {
-            if (!has_eq_cond(*it)) {
+    
+    // 判断是否满足所有条件
+    bool cmp_conds(const RmRecord* rec, const std::vector<Condition>& conds) {
+        for (const auto& cond : conds) {
+            if (!cmp_cond(rec, cond)) {
                 return false;
             }
         }
         return true;
     }
 
-    void append_ordered_candidate(const Rid &candidate,
-                                  std::vector<std::pair<Rid, std::unique_ptr<RmRecord>>> *ordered_rows) {
-        std::unique_ptr<RmRecord> rec;
-        if (context_ != nullptr && context_->txn_mgr_ != nullptr) {
-            rec = context_->txn_mgr_->visible_record(context_->txn_, tab_name_, fh_, candidate);
-        } else {
-            rec = fh_->get_record(candidate, context_);
-        }
-        if (rec != nullptr && eval_conds(cols_, fed_conds_, rec.get())) {
-            ordered_rows->emplace_back(candidate, std::move(rec));
-        }
-    }
-
-    bool ordered_limit_reached(size_t row_count) const {
-        return limit_ >= 0 && row_count >= static_cast<size_t>(limit_);
-    }
-
    public:
     IndexScanExecutor(SmManager *sm_manager, std::string tab_name, std::vector<Condition> conds, std::vector<std::string> index_col_names,
-                      Context *context)
-        : IndexScanExecutor(sm_manager, std::move(tab_name), std::move(conds), std::move(index_col_names),
-                            std::vector<OrderByPlan>(), -1, context) {}
-
-    IndexScanExecutor(SmManager *sm_manager, std::string tab_name, std::vector<Condition> conds,
-                      std::vector<std::string> index_col_names, std::vector<OrderByPlan> order_bys, int limit,
-                      Context *context) {
-        sm_manager_ = sm_manager;
+                    Context *context) 
+        : sm_manager_(sm_manager),
+          tab_name_(std::move(tab_name)),
+          conds_(std::move(conds)),
+          index_col_names_(std::move(index_col_names)),
+          tab_(sm_manager_->db_.get_table(tab_name_)),
+          index_meta_(*tab_.get_index_meta(index_col_names_)) {
         context_ = context;
-        tab_name_ = std::move(tab_name);
-        tab_ = sm_manager_->db_.get_table(tab_name_);
-        conds_ = std::move(conds);
-        // index_no_ = index_no;
-        index_col_names_ = index_col_names;
-        index_meta_ = *(tab_.get_index_meta(index_col_names_));
         fh_ = sm_manager_->fhs_.at(tab_name_).get();
         cols_ = tab_.cols;
         len_ = cols_.back().offset + cols_.back().len;
-        std::map<CompOp, CompOp> swap_op = {
-            {OP_EQ, OP_EQ}, {OP_NE, OP_NE}, {OP_LT, OP_GT}, {OP_GT, OP_LT}, {OP_LE, OP_GE}, {OP_GE, OP_LE},
-        };
-
+        
+        // 交换条件的左右操作数，确保lhs在当前表上
         for (auto &cond : conds_) {
             if (cond.lhs_col.tab_name != tab_name_) {
-                // lhs is on other table, now rhs must be on this table
                 assert(!cond.is_rhs_val && cond.rhs_col.tab_name == tab_name_);
-                // swap lhs and rhs
                 std::swap(cond.lhs_col, cond.rhs_col);
                 cond.op = swap_op.at(cond.op);
             }
         }
-        fed_conds_ = conds_;
-        order_bys_ = std::move(order_bys);
-        limit_ = limit;
+        
+        // 获取索引句柄
+        const auto index_name = sm_manager_->get_ix_manager()->get_index_name(tab_name_, index_col_names_);
+        ih_ = sm_manager_->ihs_[index_name].get();
+
+        // Part 2（修复 A）：all_eq 判定。每个索引列都恰好被一个"本表列 == 常量"
+        // 的条件覆盖（列与列比较 / 非 EQ 条件不算覆盖）。满足时索引范围退化为单点
+        // （或同键多行），若本表又无未稳定登记集合，索引即对当前快照权威，
+        // build_extra_records 可安全跳过（避免每次点查 O(全表脏行) 的补充扫描）。
+        all_eq_ = true;
+        for (const auto& icol : index_meta_.cols) {
+            bool covered = false;
+            for (const auto& cond : conds_) {
+                if (cond.op != OP_EQ || !cond.is_rhs_val) continue;
+                if (cond.lhs_col.tab_name != tab_name_) continue;
+                if (cond.lhs_col.col_name == icol.name) { covered = true; break; }
+            }
+            if (!covered) { all_eq_ = false; break; }
+        }
     }
 
-    void beginTuple() override {
-        rids_.clear();
-        rows_.clear();
-        cursor_ = 0;
+    // ========== MVCC 和 SSI 辅助函数 ==========
 
-        std::vector<char> key(index_meta_.col_tot_len);
-        int offset = 0;
-        bool all_eq = true;
-        for (const auto &index_col_name : index_col_names_) {
-            auto cond = std::find_if(fed_conds_.begin(), fed_conds_.end(), [&](const Condition &item) {
-                return item.is_rhs_val && item.op == OP_EQ && item.lhs_col.tab_name == tab_name_ &&
-                       item.lhs_col.col_name == index_col_name;
-            });
-            if (cond == fed_conds_.end()) {
-                all_eq = false;
-                break;
-            }
-            auto col = tab_.get_col(index_col_name);
-            memcpy(key.data() + offset, cond->rhs_val.raw->data, col->len);
-            offset += col->len;
+    // 比较两条记录的索引键（按索引列顺序，升序）。<0: a<b, 0: 相等, >0: a>b
+    int cmp_index_key(const char* a, const char* b) {
+        for (const auto& icol : index_meta_.cols) {
+            const ColMeta* tc = nullptr;
+            for (const auto& c : cols_) { if (c.name == icol.name) { tc = &c; break; } }
+            if (tc == nullptr) continue;
+            int cmp = ix_compare(a + tc->offset, b + tc->offset, tc->type, tc->len);
+            if (cmp != 0) return cmp;
         }
+        return 0;
+    }
 
-        std::string ix_name = sm_manager_->get_ix_manager()->get_index_name(tab_name_, index_col_names_);
-        auto ih = sm_manager_->ihs_.at(ix_name).get();
-        std::vector<Rid> candidates;
-        if (all_eq) {
-            Rid rid;
-            if (index_col_names_.size() == index_meta_.cols.size() &&
-                ih->get_unique_value(key.data(), &rid, context_ == nullptr ? nullptr : context_->txn_)) {
-                candidates.push_back(rid);
-            } else if (index_col_names_.size() != index_meta_.cols.size()) {
-                ih->get_value(key.data(), &candidates, context_ == nullptr ? nullptr : context_->txn_);
-            }
-        } else {
-            if (context_ != nullptr && context_->txn_mgr_ != nullptr && context_->record_select_) {
-                context_->txn_mgr_->reserve_read_range(context_->txn_, tab_name_, index_col_names_, fed_conds_);
-            }
+    // 构建补充记录集合：物理上已不存在但对当前快照仍可见的记录（仅 MVCC 级别）。
+    // 修复"未提交删除把索引项摘除后，索引扫描漏读快照可见记录"的问题。
+    // 同时收集"物理存在但索引键被并发 UPDATE 修改"的记录（旧键被移除、新键插入，
+    // 导致按旧键范围扫描时无法命中），将 MVCC 旧版本补充到结果集中。
+    // 这里预先按谓词过滤并按索引键升序排序，便于与索引流归并。
+    void build_extra_records() {
+        extra_recs_.clear();
+        extra_idx_ = 0;
+        if (context_ == nullptr || context_->mvcc_mgr_ == nullptr || context_->txn_ == nullptr) return;
+        if (!is_mvcc_level(context_->txn_->get_isolation_level())) return;
 
-            // Keep leaf positions stable while deriving bounds and copying RIDs.
-            auto index_read_guard = ih->acquire_read_guard();
-            Iid lower = ih->leaf_begin();
-            Iid upper = ih->leaf_end();
-            CompOp lower_op = OP_GE;
-            CompOp upper_op = OP_LE;
-
-            std::vector<char> lower_key(index_meta_.col_tot_len);
-            std::vector<char> upper_key(index_meta_.col_tot_len);
-            int key_offset = 0;
-            for (const auto &index_col : index_meta_.cols) {
-                fill_min_key_part(lower_key.data() + key_offset, index_col);
-                fill_max_key_part(upper_key.data() + key_offset, index_col);
-                key_offset += index_col.len;
-            }
-
-            bool matched_prefix = false;
-            bool closed_prefix = false;
-            key_offset = 0;
-            for (size_t col_idx = 0; col_idx < index_meta_.cols.size(); ++col_idx) {
-                const auto &index_col = index_meta_.cols[col_idx];
-                const Condition *eq = find_bound_cond(index_col.name, OP_EQ);
-                if (eq != nullptr && !closed_prefix) {
-                    memcpy(lower_key.data() + key_offset, eq->rhs_val.raw->data, index_col.len);
-                    memcpy(upper_key.data() + key_offset, eq->rhs_val.raw->data, index_col.len);
-                    matched_prefix = true;
-                    key_offset += index_col.len;
-                    continue;
-                }
-
-                const Condition *gt = find_bound_cond(index_col.name, OP_GT);
-                const Condition *ge = find_bound_cond(index_col.name, OP_GE);
-                const Condition *lt = find_bound_cond(index_col.name, OP_LT);
-                const Condition *le = find_bound_cond(index_col.name, OP_LE);
-                const Condition *best_lower = nullptr;
-                if (gt != nullptr) {
-                    best_lower = gt;
-                }
-                if (ge != nullptr && (best_lower == nullptr ||
-                                      compare_raw_value(ge->rhs_val.raw->data, best_lower->rhs_val.raw->data,
-                                                        index_col.type, index_col.len) > 0)) {
-                    best_lower = ge;
-                }
-                const Condition *best_upper = nullptr;
-                if (lt != nullptr) {
-                    best_upper = lt;
-                }
-                if (le != nullptr && (best_upper == nullptr ||
-                                      compare_raw_value(le->rhs_val.raw->data, best_upper->rhs_val.raw->data,
-                                                        index_col.type, index_col.len) < 0)) {
-                    best_upper = le;
-                }
-
-                if (!closed_prefix && (best_lower != nullptr || best_upper != nullptr)) {
-                    if (best_lower != nullptr) {
-                        memcpy(lower_key.data() + key_offset, best_lower->rhs_val.raw->data, index_col.len);
-                        lower_op = best_lower->op;
-                        if (lower_op == OP_GT) {
-                            int suffix_offset = key_offset + index_col.len;
-                            for (size_t i = col_idx + 1; i < index_meta_.cols.size(); ++i) {
-                                fill_max_key_part(lower_key.data() + suffix_offset, index_meta_.cols[i]);
-                                suffix_offset += index_meta_.cols[i].len;
-                            }
-                        }
-                    }
-                    if (best_upper != nullptr) {
-                        memcpy(upper_key.data() + key_offset, best_upper->rhs_val.raw->data, index_col.len);
-                        upper_op = best_upper->op;
-                        if (upper_op == OP_LT) {
-                            int suffix_offset = key_offset + index_col.len;
-                            for (size_t i = col_idx + 1; i < index_meta_.cols.size(); ++i) {
-                                fill_min_key_part(upper_key.data() + suffix_offset, index_meta_.cols[i]);
-                                suffix_offset += index_meta_.cols[i].len;
-                            }
-                        }
-                    }
-                    matched_prefix = true;
-                    closed_prefix = true;
-                    break;
-                }
-
-                closed_prefix = true;
-                break;
-            }
-            if (!matched_prefix) {
-                return;
-            }
-            lower = (lower_op == OP_GT) ? ih->upper_bound(lower_key.data()) : ih->lower_bound(lower_key.data());
-            upper = (upper_op == OP_LT) ? ih->lower_bound(upper_key.data()) : ih->upper_bound(upper_key.data());
-            const bool empty_range =
-                ih->range_is_empty(lower_key.data(), upper_key.data(), lower, upper);
-            if (can_use_index_order()) {
-                if (limit_ == 0) {
-                    return;
-                }
-                if (!empty_range) {
-                    if (order_bys_.front().is_desc) {
-                        for (IxReverseScan scan(ih, lower, upper, sm_manager_->get_bpm()); !scan.is_end();
-                             scan.next()) {
-                            candidates.push_back(scan.rid());
-                        }
-                    } else {
-                        for (IxScan scan(ih, lower, upper, sm_manager_->get_bpm()); !scan.is_end(); scan.next()) {
-                            candidates.push_back(scan.rid());
-                        }
-                    }
-                }
-                // The guard is needed only while B+ tree cursors are live.
-                // Heap reads, MVCC reconstruction and predicate evaluation
-                // must not hold off structural index writers.
-                index_read_guard.unlock();
-                std::vector<std::pair<Rid, std::unique_ptr<RmRecord>>> ordered_rows;
-                for (const auto &candidate : candidates) {
-                    append_ordered_candidate(candidate, &ordered_rows);
-                    if (ordered_limit_reached(ordered_rows.size())) {
-                        break;
-                    }
-                }
-                if (context_ != nullptr && context_->txn_mgr_ != nullptr && context_->record_select_) {
-                    context_->txn_mgr_->record_select(context_->txn_, tab_name_, fed_conds_, ordered_rows);
-                }
-                for (auto &row : ordered_rows) {
-                    rids_.push_back(row.first);
-                    rows_.push_back(std::move(row.second));
-                }
-                if (!rids_.empty()) {
-                    rid_ = rids_[0];
-                }
-                return;
-            }
-            if (!empty_range) {
-                for (IxScan scan(ih, lower, upper, sm_manager_->get_bpm()); !scan.is_end(); scan.next()) {
-                    candidates.push_back(scan.rid());
-                }
-            }
-        }
-
-        if (context_ != nullptr && context_->txn_mgr_ != nullptr) {
-            if (all_eq && candidates.size() == 1 && context_->record_select_) {
-                context_->txn_mgr_->reserve_read_owner(context_->txn_, tab_name_, candidates.front());
-            }
-            auto visible = context_->txn_mgr_->visible_index_records(
-                context_->txn_, tab_name_, fh_, cols_, fed_conds_, candidates, index_col_names_,
-                context_->record_select_);
-            for (auto &row : visible) {
-                rids_.push_back(row.first);
-                rows_.push_back(std::move(row.second));
-            }
-            if (!rids_.empty()) {
-                rid_ = rids_[0];
-            }
+        // Part 2（修复 A）+ OrderStatus 修复：无未稳定集合 ⇒ 补充扫描必为空集。
+        // table_has_unsettled_entries 为 false 保证本表无"被并发删除/改键但对当前
+        // 快照仍可见"的行（dirty_rids_/deleted_rids_ 均为空）⇒ 索引对当前快照完全
+        // 权威，补充扫描必为空集，直接返回。对 all_eq 点查与范围扫描（OrderStatus 的
+        // ORDER BY 明细、COUNT 范围条件均在此列）都成立 —— 消除只读查询在 warmup
+        // 并发写大时每次 O(全表脏行集合) 的补充扫描（60s 超时的直接成因）。
+        // 语义等价性：beginTuple 时刻集合为空 ⇒ 此刻构建补充也必为空；与 beginTuple
+        // 同时发生的并发删/改，无论是否走本门控都存在相同竞速窗口，行为等价。
+        // 保守性：存在未稳定登记 / force_extra_scan_（Part 3 防御性回退）/ 非 MVCC
+        // 路径均走原补充扫描，行为不变。
+        // 门控从 all_eq 扩展到所有查询：无未稳定集合时，补充扫描必为空集，直接跳过。
+        // 对 all_eq 点查保留 Part 3 双检兜底（fast_path_skipped_ 标记走快速出口，
+        // 供索引流 0 命中时重查 table_has_unsettled_entries 触发防御性重扫）。
+        if (!force_extra_scan_ &&
+            !context_->mvcc_mgr_->table_has_unsettled_entries(tab_name_)) {
+            if (all_eq_) fast_path_skipped_ = true;  // 仅 all_eq 有 Part 3 双检兜底
             return;
         }
 
-        for (const auto &candidate : candidates) {
-            auto rec = fh_->get_record(candidate, context_);
-            if (eval_conds(cols_, fed_conds_, rec.get())) {
-                rids_.push_back(candidate);
-                rows_.push_back(std::move(rec));
+        // 谓词匹配器：只让满足本次扫描谓词的 MVCC 可见版本进入候选（在做 I/O 前过滤）。
+        // 补充扫描本就只需要“谓词命中且索引流漏掉”的行；对热点更新表的点查，
+        // 这避免了对整表近期更新行的无谓 get_physical I/O（规模化下的主要瓶颈）。
+        auto &cols_ref = cols_;
+        auto &conds_ref = conds_;
+        std::function<bool(const char*)> rec_matcher =
+            [&cols_ref, &conds_ref](const char* data) {
+                return eval_conds_on_record(data, cols_ref, conds_ref);
+            };
+
+        // 1. 物理不存在但快照可见的记录（被并发 DELETE 的）
+        auto absent_recs = context_->mvcc_mgr_->get_visible_absent_records(
+            tab_name_,
+            context_->txn_->get_transaction_id(),
+            context_->txn_->get_start_ts(),
+            context_->txn_->get_active_at_begin(),
+            [this](const Rid& r) { return fh_->is_record(r); },
+            rec_matcher);
+        for (auto& pr : absent_recs) {
+            if (conds_.empty() || cmp_conds(&pr.second, conds_)) {
+                extra_recs_.push_back(std::move(pr));
             }
         }
-        if (!rids_.empty()) {
-            rid_ = rids_[0];
+
+        // 2. 物理存在但索引键被并发 UPDATE 修改的记录（MVCC 旧版本与物理数据不同）。
+        //    快照索引历史：key_differs 直接比较"可见版本键 vs 版本链尾键"（无物理读），
+        //    键相同（如 stock/district 只改非索引列）的行仍可由索引定位，跳过无需补充。
+        //
+        //    按键级精确补漏（对齐参考库 visible_index_records 的 fallback）：补漏只
+        //    需检查"本次扫描谓词引用的索引列"发生变化的行 —— 行在索引中的位置只由
+        //    索引列决定，改非索引列的行索引流按原键仍可定位（永不漏读），改索引列的
+        //    行才可能从旧键位置消失（漏读）。与索引列求交后逐列取 changed_col_rids_，
+        //    消除 get_visible_updated_records 对 O(全表脏行) 的遍历。
+        std::vector<std::string> query_index_cols;
+        for (const auto& cond : conds_) {
+            if (cond.lhs_col.tab_name != tab_name_) continue;
+            if (std::find(index_col_names_.begin(), index_col_names_.end(),
+                          cond.lhs_col.col_name) != index_col_names_.end()) {
+                if (std::find(query_index_cols.begin(), query_index_cols.end(),
+                              cond.lhs_col.col_name) == query_index_cols.end()) {
+                    query_index_cols.push_back(cond.lhs_col.col_name);
+                }
+            }
+        }
+        auto key_differs_lambda = [this](const char* vis_data, const char* cur_data) -> bool {
+            // 索引键字节比较：任一索引列不同即视为键已移动（需补充）
+            for (const auto& icol : index_meta_.cols) {
+                const ColMeta* tc = nullptr;
+                for (const auto& c : cols_) { if (c.name == icol.name) { tc = &c; break; } }
+                if (tc == nullptr) continue;
+                int cmp = ix_compare(vis_data + tc->offset, cur_data + tc->offset, tc->type, tc->len);
+                if (cmp != 0) return true;
+            }
+            return false;
+        };
+        std::vector<std::pair<Rid, RmRecord>> updated_recs;
+        if (!query_index_cols.empty()) {
+            updated_recs = context_->mvcc_mgr_->get_visible_changed_key_records(
+                tab_name_,
+                context_->txn_->get_transaction_id(),
+                context_->txn_->get_start_ts(),
+                context_->txn_->get_active_at_begin(),
+                query_index_cols,
+                [this](const Rid& r) { return fh_->is_record(r); },
+                rec_matcher,
+                key_differs_lambda);
+        } else {
+            // 无谓词引用索引列（全表索引扫描等）：退化为整行粒度的键变化补漏（原有路径）
+            updated_recs = context_->mvcc_mgr_->get_visible_updated_records(
+                tab_name_,
+                context_->txn_->get_transaction_id(),
+                context_->txn_->get_start_ts(),
+                context_->txn_->get_active_at_begin(),
+                [this](const Rid& r) { return fh_->is_record(r); },
+                [this](const Rid& r) -> std::unique_ptr<RmRecord> {
+                    try { return fh_->get_record(r, nullptr); } catch (...) { return nullptr; }
+                },
+                rec_matcher,
+                key_differs_lambda);
+        }
+        for (auto& pr : updated_recs) {
+            if (conds_.empty() || cmp_conds(&pr.second, conds_)) {
+                // 去重：如果该 rid 已经在索引流中被 get_mvcc_record 正确还原，
+                // 则不需要重复添加（通过标记在 produce_merged 中去重）
+                extra_recs_.push_back(std::move(pr));
+            }
+        }
+
+        std::sort(extra_recs_.begin(), extra_recs_.end(),
+                  [this](const std::pair<Rid, RmRecord>& x, const std::pair<Rid, RmRecord>& y) {
+                      return cmp_index_key(x.second.data, y.second.data) < 0;
+                  });
+    }
+
+    // 把索引流推进到下一条满足谓词且可见的记录，缓存到 pend_idx_*。
+    // point_mode_（all_eq 点查直接键探测）时索引流来自 get_value 的候选 rid 列表；
+    // 否则来自 IxScan 范围扫描流。
+    void load_pending_index() {
+        pend_idx_valid_ = false;
+        if (point_mode_) {
+            while (point_idx_ < point_rids_.size()) {
+                Rid r = point_rids_[point_idx_++];
+                if (r.page_no < 1) continue;  // 跳过无效Rid
+                auto rec = get_mvcc_record(r);
+                if (rec == nullptr) continue;
+                if (!conds_.empty() && !cmp_conds(rec.get(), conds_)) continue;
+                pend_idx_rid_ = r;
+                pend_idx_rec_ = std::move(rec);
+                pend_idx_valid_ = true;
+                return;
+            }
+            return;
+        }
+        while (scan_ != nullptr && !scan_->is_end()) {
+            Rid r = scan_->rid();
+            scan_->next();
+            if (r.page_no < 1) continue;  // 跳过无效Rid
+            auto rec = get_mvcc_record(r);
+            if (rec == nullptr) continue;
+            if (!conds_.empty() && !cmp_conds(rec.get(), conds_)) continue;
+            pend_idx_rid_ = r;
+            pend_idx_rec_ = std::move(rec);
+            pend_idx_valid_ = true;
+            return;
         }
     }
+
+    // 归并发射：在“索引流前瞻”与“补充记录”两路升序流中取较小键的一条，
+    // 设置 rm_record_/rid_ 并记录 SSI 点读；两路都耗尽则置 is_end_。
+    void produce_merged() {
+        while (true) {
+            bool have_extra = (extra_idx_ < extra_recs_.size());
+            if (!pend_idx_valid_ && !have_extra) {
+                // Part 3（修复 2）：all_eq 点查的防御性回退（双检兜底）。
+                // 快速路径（build_extra_records 时登记集合为空 → 跳过补充扫描）成立的前提
+                // 是"索引流绝对权威"，但键变化 UPDATE 的索引维护窗口（mark_delete/create_version
+                // 登记先于 delete_entry 摘条目）可能破坏该前提：登记为空时跳过的补充扫描，
+                // 恰好落在"旧键已摘、索引流 0 行"的窗口。此时索引流已耗尽且 0 行命中，
+                // 重查登记集合，若已变非空则强制重跑一次完整补充扫描兜底。
+                // fast_path_skipped_ 门控：仅当本次扫描确实走了快速出口才允许兜底。
+                // 初始即为完整补充扫描时（登记集合本就非空），其候选已在首轮发射完毕，
+                // 耗尽时兜底重建会把同一 rid 重复发射（"2行"），故直接判结束。
+                if (all_eq_ && fast_path_skipped_ && !extra_fallback_done_ &&
+                    context_ != nullptr && context_->mvcc_mgr_ != nullptr && context_->txn_ != nullptr &&
+                    is_mvcc_level(context_->txn_->get_isolation_level()) &&
+                    context_->mvcc_mgr_->table_has_unsettled_entries(tab_name_)) {
+                    extra_fallback_done_ = true;
+                    force_extra_scan_ = true;
+                    build_extra_records();
+                    force_extra_scan_ = false;
+                    continue;  // 重新循环：此时 extra_recs_ 可能已含被移动键的可见旧版本
+                }
+                rm_record_ = nullptr;
+                is_end_ = true;
+                return;
+            }
+            bool take_extra;
+            if (!pend_idx_valid_) {
+                take_extra = true;
+            } else if (!have_extra) {
+                take_extra = false;
+            } else {
+                // 同一 rid 去重：如果索引流和补充记录指向同一 rid，跳过补充记录
+                if (pend_idx_rid_ == extra_recs_[extra_idx_].first) {
+                    if (mvcc_debug_on() && context_ != nullptr && context_->txn_ != nullptr) {
+                        std::cerr << "[IDXSCAN] DEDUP txn=" << context_->txn_->get_transaction_id()
+                                  << " skip extra rid=(" << extra_recs_[extra_idx_].first.page_no
+                                  << "," << extra_recs_[extra_idx_].first.slot_no << ")" << std::endl;
+                    }
+                    ++extra_idx_;
+                    continue;  // 重新循环，用索引流的版本
+                }
+                // 补充记录键 <= 索引键时，先发补充记录，保证整体升序
+                take_extra = (cmp_index_key(extra_recs_[extra_idx_].second.data,
+                                            pend_idx_rec_->data) <= 0);
+                if (mvcc_debug_on() && context_ != nullptr && context_->txn_ != nullptr) {
+                    int ek = -1, pk = -1;
+                    memcpy(&ek, extra_recs_[extra_idx_].second.data, 4);
+                    if (pend_idx_rec_) memcpy(&pk, pend_idx_rec_->data, 4);
+                    std::cerr << "[IDXSCAN] CMP txn=" << context_->txn_->get_transaction_id()
+                              << " pendRid=(" << pend_idx_rid_.page_no << "," << pend_idx_rid_.slot_no
+                              << ") key=" << pk << " extraRid=(" << extra_recs_[extra_idx_].first.page_no
+                              << "," << extra_recs_[extra_idx_].first.slot_no << ") key=" << ek
+                              << " take_extra=" << take_extra << std::endl;
+                }
+            }
+            if (take_extra) {
+                // 兜底重建后查重：该 rid 可能已在索引流或首轮补充流发射过（快照下
+                // 同一 rid 的可见版本唯一），跳过避免同一条记录被输出两次（"2行"）。
+                if (all_eq_ && emitted_rids_.count(extra_recs_[extra_idx_].first) > 0) {
+                    if (mvcc_debug_on() && context_ != nullptr && context_->txn_ != nullptr) {
+                        std::cerr << "[IDXSCAN] REDUP txn=" << context_->txn_->get_transaction_id()
+                                  << " skip re-emit rid=(" << extra_recs_[extra_idx_].first.page_no
+                                  << "," << extra_recs_[extra_idx_].first.slot_no << ")" << std::endl;
+                    }
+                    ++extra_idx_;
+                    continue;
+                }
+                if (mvcc_debug_on() && context_ != nullptr && context_->txn_ != nullptr) {
+                    std::cerr << "[IDXSCAN] EMIT_EXTRA txn=" << context_->txn_->get_transaction_id()
+                              << " rid=(" << extra_recs_[extra_idx_].first.page_no
+                              << "," << extra_recs_[extra_idx_].first.slot_no << ")"
+                              << " extra_idx=" << extra_idx_ << "/" << extra_recs_.size()
+                              << " all_eq=" << all_eq_ << std::endl;
+                }
+                rid_ = extra_recs_[extra_idx_].first;
+                rm_record_ = std::make_unique<RmRecord>(extra_recs_[extra_idx_].second);
+                ++extra_idx_;
+            } else {
+                rid_ = pend_idx_rid_;
+                rm_record_ = std::move(pend_idx_rec_);
+                pend_idx_valid_ = false;
+                load_pending_index();  // 补充索引流前瞻
+            }
+            if (all_eq_) emitted_rids_.insert(rid_);
+            ssi_do_point_read(rid_);
+            return;
+        }
+    }
+
+    /** Bug 8 修复：获取 rid 的 MVCC 可见版本，nullptr 表示不可见 */
+    std::unique_ptr<RmRecord> get_mvcc_record(const Rid& rid) {
+        if (context_ == nullptr || context_->mvcc_mgr_ == nullptr || context_->txn_ == nullptr) {
+            try { return fh_->get_record(rid, context_); } catch (...) { return nullptr; }
+        }
+        if (!is_mvcc_level(context_->txn_->get_isolation_level())) {
+            try { return fh_->get_record(rid, context_); } catch (...) { return nullptr; }
+        }
+        std::unique_ptr<RmRecord> ver_record;
+        int result = context_->mvcc_mgr_->get_visible_version(
+            tab_name_, rid,
+            context_->txn_->get_transaction_id(),
+            context_->txn_->get_start_ts(),
+            context_->txn_->get_active_at_begin(),
+            ver_record);
+        if (result == 0) {
+            try { return fh_->get_record(rid, context_); } catch (...) { return nullptr; }
+        } else if (result == 1 && ver_record != nullptr) {
+            return ver_record;
+        } else if (result == -1 && context_->ssi_no_read_track_) {
+            // 写操作的 rid 收集扫描（UPDATE/DELETE 的 WHERE）命中一条对快照不可见的行：
+            // 静默跳过会让该行悄悄退出写集 —— 如 district 的 d_next_o_id 更新被跳过，
+            // 本事务继续用旧值插入订单 → 订单号重复 → abort 风暴（延迟失败）。
+            // 对齐参考实现：显式 TARGET_NOT_VISIBLE abort，让事务重试拿到新鲜快照。
+            // 纯读扫描（ssi_no_read_track_=false）的 -1 仍按快照隔离语义跳过，不 abort。
+            throw TransactionAbortException(context_->txn_->get_transaction_id(),
+                                            AbortReason::TARGET_NOT_VISIBLE);
+        }
+        return nullptr;
+    }
+
+    /** SSI: 记录点读并检测读端依赖，形成危险结构时抛出异常 */
+    void ssi_do_point_read(const Rid& rid) {
+        if (context_ == nullptr || context_->ssi_mgr_ == nullptr || context_->txn_ == nullptr) return;
+        if (!is_ssi_level(context_->txn_->get_isolation_level())) return;
+        if (context_->ssi_no_read_track_) return;  // 写操作的 rid 收集扫描不记录读
+        txn_id_t txn_id = context_->txn_->get_transaction_id();
+        context_->ssi_mgr_->add_read_record(txn_id, tab_name_, rid);
+        // 检查快照不可见的写入者
+        auto invisible_writers = context_->mvcc_mgr_->get_invisible_writers(
+            tab_name_, rid, txn_id,
+            context_->txn_->get_start_ts(),
+            context_->txn_->get_active_at_begin());
+        if (!invisible_writers.empty()) {
+            bool danger = context_->ssi_mgr_->on_read(txn_id, tab_name_, invisible_writers);
+            if (danger) {
+                throw TransactionAbortException(txn_id, AbortReason::SSI_DANGEROUS_STRUCTURE);
+            }
+        }
+    }
+
+
+    void beginTuple() override {
+        // Part 3（修复 2）：每次重新扫描前重置防御性回退状态（begin 可能被复用）。
+        extra_fallback_done_ = false;
+        force_extra_scan_ = false;
+        fast_path_skipped_ = false;
+        emitted_rids_.clear();
+        is_end_ = false;
+        // Part 4：重置直接键探测状态（point mode 的候选列表随本次扫描重新探测）。
+        point_mode_ = false;
+        point_rids_.clear();
+        point_idx_ = 0;
+        // SSI: 记录谓词读并检测读端依赖
+        if (context_ != nullptr && context_->ssi_mgr_ != nullptr && context_->txn_ != nullptr &&
+            is_ssi_level(context_->txn_->get_isolation_level()) && !context_->ssi_no_read_track_) {
+            context_->ssi_mgr_->add_predicate_read(
+                context_->txn_->get_transaction_id(), tab_name_, conds_);
+            // 检查表级不可见写入者（精确谓词匹配：只有落在查询范围内的写入才建立依赖）
+            auto& cols_ref = cols_;
+            auto& conds_ref = conds_;
+            auto invisible_writers = context_->mvcc_mgr_->get_invisible_writers_for_table(
+                tab_name_, context_->txn_->get_transaction_id(),
+                context_->txn_->get_start_ts(), context_->txn_->get_active_at_begin(),
+                [&cols_ref, &conds_ref](const char* data) {
+                    return eval_conds_on_record(data, cols_ref, conds_ref);
+                });
+            if (!invisible_writers.empty()) {
+                bool danger = context_->ssi_mgr_->on_read(
+                    context_->txn_->get_transaction_id(), tab_name_, invisible_writers);
+                if (danger) {
+                    throw TransactionAbortException(context_->txn_->get_transaction_id(),
+                                                    AbortReason::SSI_DANGEROUS_STRUCTURE);
+                }
+            }
+        }
+
+        // Part 4（对齐修复）：all_eq 点查改直接键探测（对齐参考库 get_unique_value/
+        // get_value）。构建完整索引键（all_eq_ 保证每列恰好一个 OP_EQ 常量条件），
+        // 用 ih_->get_value 一次下探到叶并精确匹配，候选 rid 直接作为索引流，
+        // 不再走"两次下探 + 叶链范围扫描"。键被并发移动/删除时 get_value 返回空 →
+        // 索引流 0 行 → 走 produce_merged 的 Part 3 兜底（重查登记集合 + 补充扫描）。
+        // 每次 beginTuple 重新探测（不做 already_begin_ 缓存），保证快照与索引状态一致。
+        if (all_eq_) {
+            build_extra_records();
+            std::unique_ptr<char[]> exact_key(new char[index_meta_.col_tot_len]);
+            memset(exact_key.get(), 0, index_meta_.col_tot_len);
+            bool complete = true;
+            int key_len = 0;
+            for (size_t i = 0; i < index_meta_.col_num; ++i) {
+                const auto& icol = index_meta_.cols[i];
+                const Condition* eq_cond = nullptr;
+                for (const auto& cond : conds_) {
+                    if (cond.op != OP_EQ || !cond.is_rhs_val) continue;
+                    if (cond.lhs_col.tab_name != tab_name_) continue;
+                    if (cond.lhs_col.col_name == icol.name) { eq_cond = &cond; break; }
+                }
+                if (eq_cond == nullptr || eq_cond->rhs_val.raw == nullptr) { complete = false; break; }
+                memcpy(exact_key.get() + key_len, eq_cond->rhs_val.raw->data, icol.len);
+                key_len += icol.len;
+            }
+            if (complete) {
+                point_mode_ = true;
+                ih_->get_value(exact_key.get(), &point_rids_, context_ ? context_->txn_ : nullptr);
+                already_begin_ = true;
+                // 归并索引流（get_value 候选）与补充记录，发射第一条
+                load_pending_index();
+                produce_merged();
+                return;
+            }
+            // 防御：all_eq_ 已保证键完整；若不完整则退回下方范围扫描路径
+            point_mode_ = false;
+        }
+
+        if (already_begin_) {
+            is_end_ = false;
+            build_extra_records();
+            scan_ = std::make_unique<IxScan>(ih_, lower_, upper_, sm_manager_->get_bpm());
+            // 归并索引流与补充记录（升序），发射第一条
+            load_pending_index();
+            produce_merged();
+            return;
+        }
+        build_extra_records();
+        
+        // 用两个独立 buffer 分别保存下界键和上界键
+        char* lower_key = new char[index_meta_.col_tot_len];
+        char* upper_key = new char[index_meta_.col_tot_len];
+        memset(lower_key, 0, index_meta_.col_tot_len);
+        memset(upper_key, 0, index_meta_.col_tot_len);
+        
+        // 按索引列顺序，逐列分析条件并填充键值
+        // lower_key：用于计算下界；upper_key：用于计算上界
+        // lower_op / upper_op：最终确定边界是开区间还是闭区间
+        CompOp lower_op = OP_GE;   // 默认下界闭区间
+        CompOp upper_op = OP_LE;   // 默认上界闭区间
+        bool has_lower = false;
+        bool has_upper = false;
+        int lower_key_len = 0;     // lower_key 中已填充的字节数
+        int upper_key_len = 0;     // upper_key 中已填充的字节数
+        bool lower_stopped = false; // 是否遇到范围条件，停止继续匹配后续列
+        bool upper_stopped = false;
+        
+        for (size_t i = 0; i < index_meta_.col_num; ++i) {
+            const auto& index_col = index_meta_.cols[i];
+            
+            // 在条件列表中查找与当前索引列对应的等值/范围条件
+            const Condition* eq_cond  = nullptr;
+            const Condition* gt_cond  = nullptr;  // > 或 >=
+            const Condition* lt_cond  = nullptr;  // < 或 <=
+            
+            for (const auto& cond : conds_) {
+                if (cond.lhs_col.col_name != index_col.name || !cond.is_rhs_val) continue;
+                if (cond.op == OP_EQ)                              eq_cond = &cond;
+                else if (cond.op == OP_GT || cond.op == OP_GE)    gt_cond = &cond;
+                else if (cond.op == OP_LT || cond.op == OP_LE)    lt_cond = &cond;
+            }
+            
+            // --- 填充 lower_key ---
+            if (!lower_stopped) {
+                if (eq_cond) {
+                    memcpy(lower_key + lower_key_len, eq_cond->rhs_val.raw->data, index_col.len);
+                    lower_key_len += index_col.len;
+                } else if (gt_cond) {
+                    memcpy(lower_key + lower_key_len, gt_cond->rhs_val.raw->data, index_col.len);
+                    lower_key_len += index_col.len;
+                    lower_op = gt_cond->op;   // OP_GT 或 OP_GE
+                    has_lower = true;
+                    lower_stopped = true;     // 范围条件后不再匹配后续列
+                } else {
+                    // 此列无下界条件，后续列也不能用索引
+                    lower_stopped = true;
+                }
+            }
+            
+            // --- 填充 upper_key ---
+            if (!upper_stopped) {
+                if (eq_cond) {
+                    memcpy(upper_key + upper_key_len, eq_cond->rhs_val.raw->data, index_col.len);
+                    upper_key_len += index_col.len;
+                } else if (lt_cond) {
+                    memcpy(upper_key + upper_key_len, lt_cond->rhs_val.raw->data, index_col.len);
+                    upper_key_len += index_col.len;
+                    upper_op = lt_cond->op;   // OP_LT 或 OP_LE
+                    has_upper = true;
+                    upper_stopped = true;
+                } else {
+                    upper_stopped = true;
+                }
+            }
+            
+            // 若两侧均已停止匹配，提前退出
+            if (lower_stopped && upper_stopped) break;
+        }
+        
+        // 计算 lower_key 已匹配到第几列（用于填充剩余列的极小/极大值）
+        auto calc_matched_cols = [&](int filled_len) -> int {
+            int matched = 0;
+            int acc = 0;
+            for (size_t i = 0; i < index_meta_.cols.size(); ++i) {
+                acc += index_meta_.cols[i].len;
+                if (acc <= filled_len) matched++;
+                else break;
+            }
+            return matched;
+        };
+        
+        int lower_matched = calc_matched_cols(lower_key_len);
+        int upper_matched = calc_matched_cols(upper_key_len);
+        
+        // --- 计算 lower_ ---
+        if (lower_key_len == 0 && !has_lower) {
+            // 没有任何下界条件
+            lower_ = ih_->leaf_begin();
+        } else if (has_lower) {
+            // 有显式的 > 或 >= 条件
+            set_remaining_all_max(lower_matched, lower_key);
+            if (lower_op == OP_GT) {
+                lower_ = ih_->upper_bound(lower_key);   // 严格大于：从 upper_bound 开始
+            } else {
+                // OP_GE：填充后续列为最小值，从 lower_bound 开始
+                set_remaining_all_min(lower_matched, lower_key);
+                lower_ = ih_->lower_bound(lower_key);
+            }
+        } else {
+            // 全是等值列（lower_key 全填了具体值），填充后续列为最小值
+            set_remaining_all_min(lower_matched, lower_key);
+            lower_ = ih_->lower_bound(lower_key);
+        }
+        
+        // --- 计算 upper_ ---
+        if (upper_key_len == 0 && !has_upper) {
+            // 没有任何上界条件
+            upper_ = ih_->leaf_end();
+        } else if (has_upper) {
+            // 有显式的 < 或 <= 条件
+            if (upper_op == OP_LT) {
+                // 严格小于：填充后续列为最小值，从 lower_bound 开始（不含该值）
+                set_remaining_all_min(upper_matched, upper_key);
+                upper_ = ih_->lower_bound(upper_key);
+            } else {
+                // OP_LE：填充后续列为最大值，从 upper_bound 开始（含该值）
+                set_remaining_all_max(upper_matched, upper_key);
+                upper_ = ih_->upper_bound(upper_key);
+            }
+        } else {
+            // 全是等值列，填充后续列为最大值
+            set_remaining_all_max(upper_matched, upper_key);
+            upper_ = ih_->upper_bound(upper_key);
+        }
+        
+        delete[] lower_key;
+        delete[] upper_key;
+        
+        // 创建扫描器
+        scan_ = std::make_unique<IxScan>(ih_, lower_, upper_, sm_manager_->get_bpm());
+        already_begin_ = true;
+
+        // 归并索引流与补充记录（升序），发射第一条
+        load_pending_index();
+        produce_merged();
+    }
+
 
     void nextTuple() override {
-        if (cursor_ < rids_.size()) {
-            cursor_++;
-        }
-        if (!is_end()) {
-            rid_ = rids_[cursor_];
-        }
+        // 归并：继续从索引流前瞻与补充记录中取下一条
+        produce_merged();
     }
 
-    std::unique_ptr<RmRecord> Next() override {
-        if (is_end()) {
-            return nullptr;
-        }
-        return std::move(rows_[cursor_]);
+    std::unique_ptr<RmRecord> Next() override { 
+        return std::move(rm_record_); 
     }
-
-    bool try_fast_count(size_t *count) override {
-        if (context_ != nullptr && context_->txn_mgr_ != nullptr && context_->record_select_) {
-            return false;
-        }
-        beginTuple();
-        *count = rids_.size();
-        return true;
-    }
-
-    bool is_end() const override { return cursor_ >= rids_.size(); }
-
-    size_t tupleLen() const override { return len_; }
-
-    const std::vector<ColMeta> &cols() const override { return cols_; }
-
-    ColMeta get_col_offset(const TabCol &target) override { return *get_col(cols_, target); }
 
     Rid &rid() override { return rid_; }
+    
+    const std::vector<ColMeta> &cols() const override { return cols_; }
+    
+    size_t tupleLen() const override { return len_; }
+    
+    bool is_end() const override { return is_end_; }
+    
+    std::string getType() override { return "IndexScanExecutor"; }
 };
