@@ -661,3 +661,64 @@ TEST(RecordManagerTest, SimpleTest) {
     rm_manager->close_file(file_handle.get());
     rm_manager->destroy_file(filename);
 }
+
+TEST(RecordManagerTest, RestoredFullPageIsUnlinkedFromFreeList) {
+    auto test_disk_manager = std::make_unique<DiskManager>();
+    auto test_buffer_pool_manager =
+        std::make_unique<BufferPoolManager>(32, test_disk_manager.get());
+    auto rm_manager =
+        std::make_unique<RmManager>(test_disk_manager.get(), test_buffer_pool_manager.get());
+    const std::string filename = "rm_free_list_rollback.txt";
+
+    if (test_disk_manager->is_file(filename)) {
+        test_disk_manager->destroy_file(filename);
+    }
+    rm_manager->create_file(filename, 500);
+    auto file_handle = rm_manager->open_file(filename);
+
+    const int records_per_page = file_handle->file_hdr_.num_records_per_page;
+    ASSERT_GT(records_per_page, 0);
+    std::vector<char> record(500, 'x');
+    std::vector<Rid> rids;
+    rids.reserve(records_per_page * 2);
+    for (int i = 0; i < records_per_page * 2; ++i) {
+        rids.push_back(file_handle->insert_record(record.data(), nullptr));
+    }
+
+    const Rid page_a_rid = rids.front();
+    const Rid page_b_rid = rids[records_per_page];
+    ASSERT_NE(page_a_rid.page_no, page_b_rid.page_no);
+
+    file_handle->delete_record(page_a_rid, nullptr);
+    file_handle->delete_record(page_b_rid, nullptr);
+    ASSERT_EQ(file_handle->file_hdr_.first_free_page_no, page_b_rid.page_no);
+
+    // Simulate undo of the first delete while its page is behind page B in
+    // the free list. Restoring page A makes it full again.
+    file_handle->insert_record(page_a_rid, record.data());
+    ASSERT_EQ(file_handle->file_hdr_.first_free_page_no, page_b_rid.page_no);
+    {
+        auto page_b = file_handle->fetch_page_handle(page_b_rid.page_no);
+        EXPECT_EQ(page_b.page_hdr->next_free_page_no, RM_NO_PAGE);
+        test_buffer_pool_manager->unpin_page(page_b.page->get_page_id(), false);
+    }
+
+    const Rid reused_b = file_handle->insert_record(record.data(), nullptr);
+    EXPECT_EQ(reused_b, page_b_rid);
+
+    // Also verify that INSERT can repair a stale full page left at the head by
+    // an older process or an interrupted metadata update.
+    {
+        auto page_a = file_handle->fetch_page_handle(page_a_rid.page_no);
+        ASSERT_EQ(page_a.page_hdr->num_records, records_per_page);
+        page_a.page_hdr->next_free_page_no = RM_NO_PAGE;
+        test_buffer_pool_manager->unpin_page(page_a.page->get_page_id(), true);
+        file_handle->file_hdr_.first_free_page_no = page_a_rid.page_no;
+    }
+    const Rid fresh_page = file_handle->insert_record(record.data(), nullptr);
+    EXPECT_NE(fresh_page.page_no, page_a_rid.page_no);
+    EXPECT_NE(fresh_page.page_no, page_b_rid.page_no);
+
+    rm_manager->close_file(file_handle.get());
+    rm_manager->destroy_file(filename);
+}

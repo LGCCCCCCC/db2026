@@ -11,54 +11,21 @@ See the Mulan PSL v2 for more details. */
 #include "rm_file_handle.h"
 
 /**
- * @description: 全表扫描，对每个有效槽位调用 fn(slot_data, rid)。
- * 每页只 fetch/unpin 一次，槽位数据直接取自页缓冲，避免逐条 get_record 的
- * 重复 fetch_page、锁与堆分配开销。
- */
-void RmFileHandle::scan_records(const std::function<void(const char *, const Rid &)> &fn) const {
-    for (int page_no = RM_FIRST_RECORD_PAGE; page_no < file_hdr_.num_pages; ++page_no) {
-        RmPageHandle page_handle = fetch_page_handle(page_no);
-        for (int slot_no = 0; slot_no < file_hdr_.num_records_per_page; ++slot_no) {
-            if (Bitmap::is_set(page_handle.bitmap, slot_no)) {
-                fn(page_handle.get_slot(slot_no), Rid{page_no, slot_no});
-            }
-        }
-        buffer_pool_manager_->unpin_page(PageId{fd_, page_no}, false);
-    }
-}
-
-/**
  * @description: 获取当前表中记录号为rid的记录
  * @param {Rid&} rid 记录号，指定记录的位置
  * @param {Context*} context
  * @return {unique_ptr<RmRecord>} rid对应的记录对象指针
  */
 std::unique_ptr<RmRecord> RmFileHandle::get_record(const Rid& rid, Context* context) const {
-    // Todo:
-    // 1. 获取指定记录所在的page handle
-    // 2. 初始化一个指向RmRecord的指针（赋值其内部的data和size）
-    std::lock_guard<std::mutex> guard(latch_);
-    
-    // 版本链尚未建立的插入：对外视作不存在，避免并发扫描脏读未提交插入
-    if (is_pending_nolock(rid)) {
-        throw RecordNotFoundError(rid.page_no, rid.slot_no);
-    }
-
+    std::shared_lock<WriterPreferredSharedMutex> guard(latch_);
     RmPageHandle page_handle = fetch_page_handle(rid.page_no);
-    
-    // 检查记录是否存在
-    if (!Bitmap::is_set(page_handle.bitmap, rid.slot_no)) {
-        // 修复 pin 泄漏：抛异常前必须 unpin，否则大数据量下反复触发会耗尽缓冲池，
-        // 导致后续 fetch_page/new_page 返回 nullptr 并使整个 server 崩溃。
-        buffer_pool_manager_->unpin_page(PageId{fd_, rid.page_no}, false);
+    if (rid.slot_no < 0 || rid.slot_no >= file_hdr_.num_records_per_page ||
+        !Bitmap::is_set(page_handle.bitmap, rid.slot_no)) {
+        buffer_pool_manager_->unpin_page(page_handle.page->get_page_id(), false);
         throw RecordNotFoundError(rid.page_no, rid.slot_no);
     }
-    
-    // 创建RmRecord并返回
     auto record = std::make_unique<RmRecord>(file_hdr_.record_size, page_handle.get_slot(rid.slot_no));
-    
-    buffer_pool_manager_->unpin_page(PageId{fd_, rid.page_no}, false);
-    
+    buffer_pool_manager_->unpin_page(page_handle.page->get_page_id(), false);
     return record;
 }
 
@@ -68,96 +35,39 @@ std::unique_ptr<RmRecord> RmFileHandle::get_record(const Rid& rid, Context* cont
  * @param {Context*} context
  * @return {Rid} 插入的记录的记录号（位置）
  */
-void RmFileHandle::rebuild_file_hdr_from_disk() {
-    std::lock_guard<std::mutex> guard(latch_);
-    int64_t file_size = disk_manager_->get_file_size(disk_manager_->get_file_name(fd_));
-    int actual_num_pages =
-        file_size <= 0 ? 1 : static_cast<int>((file_size + PAGE_SIZE - 1) / PAGE_SIZE);
-    if (actual_num_pages < 1) {
-        actual_num_pages = 1;
-    }
-    file_hdr_.num_pages = actual_num_pages;
-    // 让后续无指定 rid 的插入从实际文件末尾之后分配新页（磁盘 free list 可能不可信）
-    disk_manager_->set_fd2pageno(fd_, actual_num_pages);
+Rid RmFileHandle::insert_record(char* buf, Context* context) {
+    return insert_record(buf, context, {});
 }
 
-Rid RmFileHandle::insert_record(char* buf, Context* context,
-                                const std::function<bool(const Rid&)>* can_reuse,
-                                bool defer_visibility) {
-    // 1. 沿空闲页链寻找一个"空闲且允许复用"的 slot
-    // 2. 将buf复制到该slot
-    // 3. 更新bitmap/num_records；页满时把该页从空闲链摘除
-    // 4. 都找不到可复用slot（或无空闲页）时新建页
-    //
-    // 【MVCC 延迟槽位回收】can_reuse 非空时，跳过那些"物理已空闲但版本链仍被活跃快照需要"
-    // 的 slot。这类阻塞是暂时的（水位推进后即可复用），因此只跳过、不把所在页从空闲链摘除，
-    // 保证这些空间稍后仍会被重新利用，不会永久泄漏。
-    std::lock_guard<std::mutex> guard(latch_);
-
-    // 将记录写入指定 slot，并在页满时把该页从空闲链摘除；返回 Rid
-    auto finalize = [&](RmPageHandle& page_handle, int page_no, int slot_no,
-                        int prev_free_page_no) -> Rid {
-        // 先登记「待发布」，再让该 slot 在 bitmap 上变为已占用：
-        // 二者同在 latch_ 临界区内，读侧（get_record/is_record）也持 latch_，
-        // 因此不会观察到"bitmap 已置位但尚未登记"的中间态。
-        if (defer_visibility) {
-            pending_inserts_.insert(pending_key(Rid{page_no, slot_no}));
-        }
-        memcpy(page_handle.get_slot(slot_no), buf, file_hdr_.record_size);
-        Bitmap::set(page_handle.bitmap, slot_no);
-        page_handle.page_hdr->num_records++;
-
-        // 页面已满（所有 slot 都被占用）→ 从空闲链中摘除该页
-        if (page_handle.page_hdr->num_records == file_hdr_.num_records_per_page) {
-            int next_free = page_handle.page_hdr->next_free_page_no;
-            if (prev_free_page_no == RM_NO_PAGE) {
-                file_hdr_.first_free_page_no = next_free;  // 该页是链头
-            } else {
-                // 该页在链中间：改写前驱的 next 指针
-                RmPageHandle prev_handle = fetch_page_handle(prev_free_page_no);
-                prev_handle.page_hdr->next_free_page_no = next_free;
-                buffer_pool_manager_->unpin_page(PageId{fd_, prev_free_page_no}, true);
-            }
-            page_handle.page_hdr->next_free_page_no = RM_NO_PAGE;
-        }
-
-        buffer_pool_manager_->unpin_page(PageId{fd_, page_no}, true);
-        return Rid{page_no, slot_no};
-    };
-
-    int prev_page_no = RM_NO_PAGE;
-    int page_no = file_hdr_.first_free_page_no;
-    while (page_no != RM_NO_PAGE) {
-        RmPageHandle page_handle = fetch_page_handle(page_no);
-
-        int slot_no = Bitmap::first_bit(false, page_handle.bitmap, file_hdr_.num_records_per_page);
-        if (can_reuse != nullptr) {
-            // 跳过版本链仍被活跃快照需要的空闲 slot
-            while (slot_no < file_hdr_.num_records_per_page &&
-                   !(*can_reuse)(Rid{page_no, slot_no})) {
-                slot_no = Bitmap::next_bit(false, page_handle.bitmap,
-                                           file_hdr_.num_records_per_page, slot_no);
-            }
-        }
-
-        if (slot_no < file_hdr_.num_records_per_page) {
-            return finalize(page_handle, page_no, slot_no, prev_page_no);
-        }
-
-        // 本页没有可复用的空闲 slot：保留在空闲链中（阻塞是暂时的），继续找下一页
-        int next_free = page_handle.page_hdr->next_free_page_no;
-        buffer_pool_manager_->unpin_page(PageId{fd_, page_no}, false);
-        if (next_free == page_no) break;  // 防御性：自环
-        prev_page_no = page_no;
-        page_no = next_free;
+Rid RmFileHandle::insert_record(
+    char *buf, Context *context,
+    const std::function<bool(const Rid &)> &before_physical_insert) {
+    std::unique_lock<WriterPreferredSharedMutex> guard(latch_);
+    RmPageHandle page_handle = create_page_handle();
+    int slot_no = Bitmap::first_bit(false, page_handle.bitmap, file_hdr_.num_records_per_page);
+    if (slot_no == file_hdr_.num_records_per_page) {
+        buffer_pool_manager_->unpin_page(page_handle.page->get_page_id(), false);
+        throw InternalError("RmFileHandle::insert_record no free slot");
     }
-
-    // 空闲链上没有任何可复用 slot → 新建页（会被挂到空闲链头部）
-    RmPageHandle new_handle = create_new_page_handle();
-    int new_page_no = new_handle.page->get_page_id().page_no;
-    int slot_no = Bitmap::first_bit(false, new_handle.bitmap, file_hdr_.num_records_per_page);
-    // 新页的所有 Rid 从未被使用过，必然没有版本链，无需 can_reuse 检查
-    return finalize(new_handle, new_page_no, slot_no, RM_NO_PAGE);
+    Rid rid{page_handle.page->get_page_id().page_no, slot_no};
+    try {
+        if (before_physical_insert && !before_physical_insert(rid)) {
+            buffer_pool_manager_->unpin_page(page_handle.page->get_page_id(), false);
+            return {INVALID_PAGE_ID, -1};
+        }
+    } catch (...) {
+        buffer_pool_manager_->unpin_page(page_handle.page->get_page_id(), false);
+        throw;
+    }
+    Bitmap::set(page_handle.bitmap, slot_no);
+    memcpy(page_handle.get_slot(slot_no), buf, file_hdr_.record_size);
+    page_handle.page_hdr->num_records++;
+    if (page_handle.page_hdr->num_records == file_hdr_.num_records_per_page) {
+        file_hdr_.first_free_page_no = page_handle.page_hdr->next_free_page_no;
+        page_handle.page_hdr->next_free_page_no = RM_NO_PAGE;
+    }
+    buffer_pool_manager_->unpin_page(page_handle.page->get_page_id(), true);
+    return rid;
 }
 
 /**
@@ -166,25 +76,23 @@ Rid RmFileHandle::insert_record(char* buf, Context* context,
  * @param {char*} buf 要插入记录的数据
  */
 void RmFileHandle::insert_record(const Rid& rid, char* buf) {
-    std::lock_guard<std::mutex> guard(latch_);
-    
+    std::unique_lock<WriterPreferredSharedMutex> guard(latch_);
     RmPageHandle page_handle = fetch_page_handle(rid.page_no);
-    
-    // 检查该位置是否已有记录
-    if (Bitmap::is_set(page_handle.bitmap, rid.slot_no)) {
-        buffer_pool_manager_->unpin_page(PageId{fd_, rid.page_no}, false);
-        return;
+    if (rid.slot_no < 0 || rid.slot_no >= file_hdr_.num_records_per_page) {
+        buffer_pool_manager_->unpin_page(page_handle.page->get_page_id(), false);
+        throw RecordNotFoundError(rid.page_no, rid.slot_no);
     }
-    
-    // 将buf复制到指定slot位置
+    const bool inserted_new_slot = !Bitmap::is_set(page_handle.bitmap, rid.slot_no);
+    if (inserted_new_slot) {
+        Bitmap::set(page_handle.bitmap, rid.slot_no);
+        page_handle.page_hdr->num_records++;
+    }
     memcpy(page_handle.get_slot(rid.slot_no), buf, file_hdr_.record_size);
-    
-    // 更新bitmap和记录数
-    Bitmap::set(page_handle.bitmap, rid.slot_no);
-    page_handle.page_hdr->num_records++;
-    
-    // 标记为脏页并unpin
-    buffer_pool_manager_->unpin_page(PageId{fd_, rid.page_no}, true);
+    if (inserted_new_slot &&
+        page_handle.page_hdr->num_records == file_hdr_.num_records_per_page) {
+        unlink_free_page(page_handle);
+    }
+    buffer_pool_manager_->unpin_page(page_handle.page->get_page_id(), true);
 }
 
 /**
@@ -193,37 +101,21 @@ void RmFileHandle::insert_record(const Rid& rid, char* buf) {
  * @param {Context*} context
  */
 void RmFileHandle::delete_record(const Rid& rid, Context* context) {
-    // Todo:
-    // 1. 获取指定记录所在的page handle
-    // 2. 更新page_handle.page_hdr中的数据结构
-    // 注意考虑删除一条记录后页面未满的情况，需要调用release_page_handle()
-    std::lock_guard<std::mutex> guard(latch_);
-
-    // 未发布的插入被回滚（唯一键冲突/写写冲突）时会走到这里：一并清除待发布登记
-    pending_inserts_.erase(pending_key(rid));
-
+    std::unique_lock<WriterPreferredSharedMutex> guard(latch_);
     RmPageHandle page_handle = fetch_page_handle(rid.page_no);
-    
-    // 检查记录是否存在
-    if (!Bitmap::is_set(page_handle.bitmap, rid.slot_no)) {
-        buffer_pool_manager_->unpin_page(PageId{fd_, rid.page_no}, false);
+    if (rid.slot_no < 0 || rid.slot_no >= file_hdr_.num_records_per_page ||
+        !Bitmap::is_set(page_handle.bitmap, rid.slot_no)) {
+        buffer_pool_manager_->unpin_page(page_handle.page->get_page_id(), false);
         throw RecordNotFoundError(rid.page_no, rid.slot_no);
     }
-    
-    // 记录删除前是否已满
-    bool was_full = (page_handle.page_hdr->num_records == file_hdr_.num_records_per_page);
-    
-    // 更新bitmap和记录数
+    bool was_full = page_handle.page_hdr->num_records == file_hdr_.num_records_per_page;
     Bitmap::reset(page_handle.bitmap, rid.slot_no);
     page_handle.page_hdr->num_records--;
-    
-    // 如果删除前页面是满的，现在变未满，需要调用release_page_handle
+    memset(page_handle.get_slot(rid.slot_no), 0, file_hdr_.record_size);
     if (was_full) {
         release_page_handle(page_handle);
     }
-    
-    // 标记为脏页并unpin
-    buffer_pool_manager_->unpin_page(PageId{fd_, rid.page_no}, true);
+    buffer_pool_manager_->unpin_page(page_handle.page->get_page_id(), true);
 }
 
 
@@ -234,24 +126,15 @@ void RmFileHandle::delete_record(const Rid& rid, Context* context) {
  * @param {Context*} context
  */
 void RmFileHandle::update_record(const Rid& rid, char* buf, Context* context) {
-    // Todo:
-    // 1. 获取指定记录所在的page handle
-    // 2. 更新记录
-    std::lock_guard<std::mutex> guard(latch_);
-    
+    std::unique_lock<WriterPreferredSharedMutex> guard(latch_);
     RmPageHandle page_handle = fetch_page_handle(rid.page_no);
-    
-    // 检查记录是否存在
-    if (!Bitmap::is_set(page_handle.bitmap, rid.slot_no)) {
-        buffer_pool_manager_->unpin_page(PageId{fd_, rid.page_no}, false);
+    if (rid.slot_no < 0 || rid.slot_no >= file_hdr_.num_records_per_page ||
+        !Bitmap::is_set(page_handle.bitmap, rid.slot_no)) {
+        buffer_pool_manager_->unpin_page(page_handle.page->get_page_id(), false);
         throw RecordNotFoundError(rid.page_no, rid.slot_no);
     }
-    
-    // 更新记录
     memcpy(page_handle.get_slot(rid.slot_no), buf, file_hdr_.record_size);
-    
-    // 标记为脏页并unpin
-    buffer_pool_manager_->unpin_page(PageId{fd_, rid.page_no}, true);
+    buffer_pool_manager_->unpin_page(page_handle.page->get_page_id(), true);
 }
 
 /**
@@ -262,21 +145,24 @@ void RmFileHandle::update_record(const Rid& rid, char* buf, Context* context) {
  * @param {int} page_no 页面号
  * @return {RmPageHandle} 指定页面的句柄
  */
+void RmFileHandle::flush_file_hdr() {
+    std::unique_lock<WriterPreferredSharedMutex> guard(latch_);
+    disk_manager_->write_page(
+        fd_,
+        RM_FILE_HDR_PAGE,
+        reinterpret_cast<const char *>(&file_hdr_),
+        sizeof(file_hdr_)
+    );
+}
+
 RmPageHandle RmFileHandle::fetch_page_handle(int page_no) const {
-    // Todo:
-    // 使用缓冲池获取指定页面，并生成page_handle返回给上层
-    // if page_no is invalid, throw PageNotExistError exception
-    if (page_no < RM_FIRST_RECORD_PAGE || page_no >= file_hdr_.num_pages) {
-        throw PageNotExistError("table", page_no);
+    if (page_no <= RM_FILE_HDR_PAGE || page_no >= file_hdr_.num_pages) {
+        throw PageNotExistError(disk_manager_->get_file_name(fd_), page_no);
     }
-    
-    Page* page = buffer_pool_manager_->fetch_page(PageId{fd_, page_no});
+    Page *page = buffer_pool_manager_->fetch_page(PageId{fd_, page_no});
     if (page == nullptr) {
-        // 缓冲池耗尽（所有帧被 pin 住无法淘汰）。抛异常而不是返回带 nullptr 的句柄，
-        // 避免上层解引用空指针导致整个 server 进程崩溃（"server stops running"）。
-        throw InternalError("BufferPoolManager::fetch_page returned nullptr (buffer pool exhausted)");
+        throw InternalError("RmFileHandle::fetch_page_handle failed");
     }
-    
     return RmPageHandle(&file_hdr_, page);
 }
 
@@ -285,30 +171,33 @@ RmPageHandle RmFileHandle::fetch_page_handle(int page_no) const {
  * @return {RmPageHandle} 新的PageHandle
  */
 RmPageHandle RmFileHandle::create_new_page_handle() {
-    // Todo:
-    // 1.使用缓冲池来创建一个新page
-    // 2.更新page handle中的相关信息
-    // 3.更新file_hdr_
-    PageId page_id = {.fd = fd_, .page_no = INVALID_PAGE_ID};
-    Page* page = buffer_pool_manager_->new_page(&page_id);
+    PageId page_id{fd_, INVALID_PAGE_ID};
+    Page *page = buffer_pool_manager_->new_page(&page_id);
     if (page == nullptr) {
-        // 缓冲池耗尽，无法分配新页。抛异常而非继续解引用空指针，避免 server 崩溃。
-        throw InternalError("BufferPoolManager::new_page returned nullptr (buffer pool exhausted)");
+        throw InternalError("RmFileHandle::create_new_page_handle failed");
     }
-    
-    // 更新page handle中的相关信息
     RmPageHandle page_handle(&file_hdr_, page);
-    // 挂到空闲链头部而非置 RM_NO_PAGE：MVCC 延迟槽位回收下，本函数可能在空闲链非空时
-    // 被调用（链上所有页的空闲 slot 都被版本链暂时阻塞），若截断链会永久丢失那些页的空间。
-    page_handle.page_hdr->next_free_page_no = file_hdr_.first_free_page_no;
     page_handle.page_hdr->num_records = 0;
+    page_handle.page_hdr->next_free_page_no = file_hdr_.first_free_page_no;
     Bitmap::init(page_handle.bitmap, file_hdr_.bitmap_size);
-    
-    // 更新file_hdr_
+    int slot_bytes = file_hdr_.num_records_per_page * file_hdr_.record_size;
+    int available_bytes = PAGE_SIZE - Page::OFFSET_PAGE_HDR - static_cast<int>(sizeof(RmPageHdr)) - file_hdr_.bitmap_size;
+    memset(page_handle.slots, 0, slot_bytes < available_bytes ? slot_bytes : available_bytes);
     file_hdr_.num_pages++;
     file_hdr_.first_free_page_no = page_id.page_no;
-    
     return page_handle;
+}
+
+void RmFileHandle::ensure_page_exists(int page_no) {
+    std::unique_lock<WriterPreferredSharedMutex> guard(latch_);
+    if (page_no <= RM_FILE_HDR_PAGE) {
+        return;
+    }
+
+    while (file_hdr_.num_pages <= page_no) {
+        RmPageHandle page_handle = create_new_page_handle();
+        buffer_pool_manager_->unpin_page(page_handle.page->get_page_id(), true);
+    }
 }
 
 /**
@@ -318,28 +207,100 @@ RmPageHandle RmFileHandle::create_new_page_handle() {
  * @note pin the page, remember to unpin it outside!
  */
 RmPageHandle RmFileHandle::create_page_handle() {
-    // Todo:
-    // 1. 判断file_hdr_中是否还有空闲页
-    //     1.1 没有空闲页：使用缓冲池来创建一个新page；可直接调用create_new_page_handle()
-    //     1.2 有空闲页：直接获取第一个空闲页
-    // 2. 生成page handle并返回给上层
-    if (file_hdr_.first_free_page_no == RM_NO_PAGE) {
-        // 没有空闲页，创建新页
-        return create_new_page_handle();
+    int checked_pages = 0;
+    while (file_hdr_.first_free_page_no != RM_NO_PAGE &&
+           checked_pages++ < file_hdr_.num_pages) {
+        const int page_no = file_hdr_.first_free_page_no;
+        if (page_no <= RM_FILE_HDR_PAGE || page_no >= file_hdr_.num_pages) {
+            file_hdr_.first_free_page_no = RM_NO_PAGE;
+            break;
+        }
+
+        RmPageHandle page_handle = fetch_page_handle(page_no);
+        const int free_slot =
+            Bitmap::first_bit(false, page_handle.bitmap, file_hdr_.num_records_per_page);
+        if (page_handle.page_hdr->num_records < file_hdr_.num_records_per_page &&
+            free_slot < file_hdr_.num_records_per_page) {
+            return page_handle;
+        }
+
+        int next_page_no = page_handle.page_hdr->next_free_page_no;
+        if (next_page_no == page_no || next_page_no <= RM_FILE_HDR_PAGE ||
+            next_page_no >= file_hdr_.num_pages) {
+            next_page_no = RM_NO_PAGE;
+        }
+        file_hdr_.first_free_page_no = next_page_no;
+        page_handle.page_hdr->next_free_page_no = RM_NO_PAGE;
+        buffer_pool_manager_->unpin_page(page_handle.page->get_page_id(), true);
     }
-    
-    // 有空闲页，获取第一个空闲页
-    return fetch_page_handle(file_hdr_.first_free_page_no);
+
+    // A cycle in stale free-list metadata must not make INSERT spin forever.
+    if (file_hdr_.first_free_page_no != RM_NO_PAGE) {
+        file_hdr_.first_free_page_no = RM_NO_PAGE;
+    }
+    return create_new_page_handle();
+}
+
+/**
+ * @description: Remove a page that became full from any position in the free-page list.
+ * The caller holds latch_ and keeps page_handle pinned.
+ */
+void RmFileHandle::unlink_free_page(RmPageHandle &page_handle) {
+    const int target_page_no = page_handle.page->get_page_id().page_no;
+    int target_next_page_no = page_handle.page_hdr->next_free_page_no;
+    if (target_next_page_no == target_page_no ||
+        target_next_page_no <= RM_FILE_HDR_PAGE ||
+        target_next_page_no >= file_hdr_.num_pages) {
+        target_next_page_no = RM_NO_PAGE;
+    }
+
+    if (file_hdr_.first_free_page_no == target_page_no) {
+        file_hdr_.first_free_page_no = target_next_page_no;
+        page_handle.page_hdr->next_free_page_no = RM_NO_PAGE;
+        return;
+    }
+
+    int current_page_no = file_hdr_.first_free_page_no;
+    int checked_pages = 0;
+    while (current_page_no != RM_NO_PAGE &&
+           checked_pages++ < file_hdr_.num_pages) {
+        if (current_page_no <= RM_FILE_HDR_PAGE ||
+            current_page_no >= file_hdr_.num_pages) {
+            file_hdr_.first_free_page_no = RM_NO_PAGE;
+            break;
+        }
+
+        RmPageHandle current_page = fetch_page_handle(current_page_no);
+        int next_page_no = current_page.page_hdr->next_free_page_no;
+        if (next_page_no == target_page_no) {
+            current_page.page_hdr->next_free_page_no = target_next_page_no;
+            buffer_pool_manager_->unpin_page(current_page.page->get_page_id(), true);
+            page_handle.page_hdr->next_free_page_no = RM_NO_PAGE;
+            return;
+        }
+
+        if (next_page_no == current_page_no ||
+            (next_page_no != RM_NO_PAGE &&
+             (next_page_no <= RM_FILE_HDR_PAGE ||
+              next_page_no >= file_hdr_.num_pages))) {
+            current_page.page_hdr->next_free_page_no = RM_NO_PAGE;
+            buffer_pool_manager_->unpin_page(current_page.page->get_page_id(), true);
+            break;
+        }
+
+        buffer_pool_manager_->unpin_page(current_page.page->get_page_id(), false);
+        current_page_no = next_page_no;
+    }
+
+    // Full pages must never carry a free-list successor, even when they were
+    // already detached or the persisted list was malformed.
+    page_handle.page_hdr->next_free_page_no = RM_NO_PAGE;
 }
 
 /**
  * @description: 当一个页面从没有空闲空间的状态变为有空闲空间状态时，更新文件头和页头中空闲页面相关的元数据
  */
 void RmFileHandle::release_page_handle(RmPageHandle&page_handle) {
-    // Todo:
-    // 当page从已满变成未满，考虑如何更新：
-    // 1. page_handle.page_hdr->next_free_page_no
-    // 2. file_hdr_.first_free_page_no
     page_handle.page_hdr->next_free_page_no = file_hdr_.first_free_page_no;
     file_hdr_.first_free_page_no = page_handle.page->get_page_id().page_no;
 }

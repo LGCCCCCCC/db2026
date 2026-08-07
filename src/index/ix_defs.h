@@ -16,9 +16,6 @@ See the Mulan PSL v2 for more details. */
 #include "storage/buffer_pool_manager.h"
 
 constexpr int IX_NO_PAGE = -1;
-constexpr int IX_PAGE_TOMBSTONE = -2;  // 墓碑叶：已从父节点摘除/等待回收的空叶，扫描需跳过
-constexpr int IX_PAGE_DRAINING = -3;   // 排空中的叶：正在被回收（本阶段仅防御性使用）
-constexpr int IX_PAGE_FREE = -4;       // 空闲页标记（写入 parent 字段），free list 使用
 constexpr int IX_FILE_HDR_PAGE = 0;
 constexpr int IX_LEAF_HEADER_PAGE = 1;
 constexpr int IX_INIT_ROOT_PAGE = 2;

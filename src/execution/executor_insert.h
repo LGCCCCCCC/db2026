@@ -14,8 +14,7 @@ See the Mulan PSL v2 for more details. */
 #include "executor_abstract.h"
 #include "index/ix.h"
 #include "system/sm.h"
-#include "transaction/mvcc_manager.h"
-#include "transaction/txn_defs.h"
+#include "recovery/log_manager.h"
 
 class InsertExecutor : public AbstractExecutor {
    private:
@@ -40,163 +39,87 @@ class InsertExecutor : public AbstractExecutor {
     };
 
     std::unique_ptr<RmRecord> Next() override {
-        // 2PL: 对表加意向排他锁（非 MVCC 模式下的并发控制）
-        if (context_ != nullptr && context_->txn_ != nullptr && context_->lock_mgr_ != nullptr &&
-            !is_mvcc_level(context_->txn_->get_isolation_level())) {
-            int tab_fd = fh_->GetFd();
-            context_->lock_mgr_->lock_IX_on_table(context_->txn_, tab_fd);
+    // Make record buffer
+    RmRecord rec(fh_->get_file_hdr().record_size);
+
+    for (size_t i = 0; i < values_.size(); i++) {
+        auto &col = tab_.cols[i];
+        auto &val = values_[i];
+
+        if (col.type == TYPE_FLOAT && val.type == TYPE_INT) {
+            val.set_float(static_cast<float>(val.int_val));
         }
 
-        // Make record buffer
-        RmRecord rec(fh_->get_file_hdr().record_size);
-        for (size_t i = 0; i < values_.size(); i++) {
-            auto &col = tab_.cols[i];
-            auto &val = values_[i];
-            // 支持 INT 到 FLOAT 的隐式转换
-            if (col.type == TYPE_FLOAT && val.type == TYPE_INT) {
-                val.set_float(static_cast<float>(val.int_val));
-            } else if (col.type != val.type) {
-                throw IncompatibleTypeError(coltype2str(col.type), coltype2str(val.type));
-            }
-            val.init_raw(col.len);
-            memcpy(rec.data + col.offset, val.raw->data, col.len);
+        if (col.type != val.type) {
+            throw IncompatibleTypeError(coltype2str(col.type), coltype2str(val.type));
         }
-        // Insert into record file
-        // MVCC 下传入槽位复用谓词：禁止复用"物理已删除但版本链仍被活跃快照需要"的槽位。
-        // 否则 Rid 身份漂移会让旧快照事务的 DELETE 既读不到该记录、也不触发 mark_delete，
-        // 漏判跨事务写写冲突（TPC-C 表现为 Delivery 重复领取同一笔已配送订单）。
-        std::function<bool(const Rid &)> reuse_check;
-        const std::function<bool(const Rid &)> *reuse_check_ptr = nullptr;
-        bool mvcc_mode = (context_ != nullptr && context_->mvcc_mgr_ != nullptr &&
-                          context_->txn_ != nullptr &&
-                          is_mvcc_level(context_->txn_->get_isolation_level()));
-        if (mvcc_mode) {
-            MvccManager *mgr = context_->mvcc_mgr_;
-            const std::string *tab = &tab_name_;
-            reuse_check = [mgr, tab](const Rid &r) { return mgr->is_rid_reusable(*tab, r); };
-            reuse_check_ptr = &reuse_check;
-        }
-        // MVCC 下延迟可见：物理行先写入但对外不可见，待版本链建立后再发布。
-        // 否则 ①物理插入 ②建索引 ③create_version 之间存在窗口，并发扫描会因
-        // get_visible_version 返回 0（无版本链）而回退读物理文件，脏读到未提交插入。
-        rid_ = fh_->insert_record(rec.data, context_, reuse_check_ptr, mvcc_mode);
 
-        // RAII：无论正常返回还是任意路径抛异常，都会发布（对已回滚的 rid 是无害的空操作），
-        // 保证不会有 rid 永久滞留在「待发布」集合里而变成不可见的僵尸行。
-        struct PublishGuard {
-            RmFileHandle *fh;
-            const Rid *rid;
-            bool armed;
-            ~PublishGuard() { if (armed) fh->publish_insert(*rid); }
-        } publish_guard{fh_, &rid_, mvcc_mode};
-        
-        // Insert into index
-        for(size_t i = 0; i < tab_.indexes.size(); ++i) {
-            auto& index = tab_.indexes[i];
-            auto ih = sm_manager_->ihs_.at(sm_manager_->get_ix_manager()->get_index_name(tab_name_, index.cols)).get();
-            char* key = new char[index.col_tot_len];
-            int offset = 0;
-            for(size_t j = 0; j < (size_t)index.col_num; ++j) {
-                memcpy(key + offset, rec.data + index.cols[j].offset, index.cols[j].len);
-                offset += index.cols[j].len;
-            }
-            page_id_t insert_result = ih->insert_entry(key, rid_, context_->txn_);
-            delete[] key;
-            if (insert_result == IX_NO_PAGE) {
-                // 唯一性约束冲突，回滚已插入的记录
-                fh_->delete_record(rid_, context_);
-                // 回滚已成功插入的前面几个索引
-                for (size_t k = 0; k < i; ++k) {
-                    auto& rollback_index = tab_.indexes[k];
-                    auto rollback_ih = sm_manager_->ihs_.at(
-                        sm_manager_->get_ix_manager()->get_index_name(tab_name_, rollback_index.cols)).get();
-                    char* rollback_key = new char[rollback_index.col_tot_len];
-                    int rollback_offset = 0;
-                    for (size_t m = 0; m < (size_t)rollback_index.col_num; ++m) {
-                        memcpy(rollback_key + rollback_offset, rec.data + rollback_index.cols[m].offset, rollback_index.cols[m].len);
-                        rollback_offset += rollback_index.cols[m].len;
-                    }
-                    rollback_ih->delete_entry(rollback_key, context_->txn_);
-                    delete[] rollback_key;
-                }
-                throw InternalError("Duplicate key violates unique index constraint");
-            }
-        }
-        
-        // MVCC: 写写冲突检测 — 检查分配到的 rid 是否与其他活跃事务的 DELETE/INSERT 冲突
-        if (context_->mvcc_mgr_ != nullptr && context_->txn_ != nullptr &&
-            is_mvcc_level(context_->txn_->get_isolation_level())) {
-            bool ok = context_->mvcc_mgr_->check_insert_conflict(
-                tab_name_, rid_,
-                context_->txn_->get_transaction_id(),
-                context_->txn_->get_start_ts(),
-                context_->txn_->get_active_at_begin());
-            if (!ok) {
-                // 冲突：回滚物理插入和索引
-                for (auto &index : tab_.indexes) {
-                    auto ih = sm_manager_->ihs_.at(sm_manager_->get_ix_manager()->get_index_name(tab_name_, index.cols)).get();
-                    char* key = new char[index.col_tot_len];
-                    int offset = 0;
-                    for (size_t j = 0; j < (size_t)index.col_num; ++j) {
-                        memcpy(key + offset, rec.data + index.cols[j].offset, index.cols[j].len);
-                        offset += index.cols[j].len;
-                    }
-                    ih->delete_entry(key, context_->txn_);
-                    delete[] key;
-                }
-                fh_->delete_record(rid_, context_);
-                throw TransactionAbortException(context_->txn_->get_transaction_id(),
-                                                AbortReason::WRITE_WRITE_CONFLICT);
-            }
-        }
-        
-        // MVCC: 创建新版本（在记录写操作之前，保证 abort 时版本链也会被清理）。
-        // register_dirty=false：INSERT 行索引条目已存在、可见版本即物理记录，索引流
-        // 完全覆盖，补充扫描永不产出结果 —— 不登记 dirty_rids，避免脏集被 order_line
-        // 等大量 INSERT 灌满（warmup 并发写大时 OrderStatus 等只读范围查询的
-        // O(全表脏集) 补充扫描被无限放大）。
-        if (context_->mvcc_mgr_ != nullptr && context_->txn_ != nullptr &&
-            is_mvcc_level(context_->txn_->get_isolation_level())) {
-            context_->mvcc_mgr_->create_version(tab_name_, rid_, rec,
-                                                 context_->txn_->get_transaction_id(), false);
-        }
-        
-        // 记录写操作到事务（用于回滚）— 必须在 SSI 检测之前，确保 abort 时能回滚物理插入
-        if (context_->txn_ != nullptr) {
-            WriteRecord *wr = new WriteRecord(WType::INSERT_TUPLE, tab_name_, rid_);
-            context_->txn_->append_write_record(wr);
-        }
-        
-        // SSI: 检查写操作是否与其他事务的读产生 rw 反依赖（仅 SER 级别）
-        if (context_->ssi_mgr_ != nullptr && context_->txn_ != nullptr &&
-            is_ssi_level(context_->txn_->get_isolation_level())) {
-            context_->ssi_mgr_->add_write_record(
-                context_->txn_->get_transaction_id(), tab_name_, rid_);
-            // INSERT 检查新插入的记录是否满足其他事务的谓词读
-            const char* rec_data = rec.data;
-            auto& cols = tab_.cols;
-            bool danger = context_->ssi_mgr_->on_write(
-                context_->txn_->get_transaction_id(), tab_name_, rid_,
-                [rec_data, &cols](const std::vector<Condition>& conds) {
-                    return eval_conds_on_record(rec_data, cols, conds);
-                });
-            if (danger) {
-                throw TransactionAbortException(context_->txn_->get_transaction_id(),
-                                                AbortReason::SSI_DANGEROUS_STRUCTURE);
-            }
-        }
-        
-        // WAL: 写INSERT日志（commit时统一刷盘）
-        if (context_->log_mgr_ != nullptr && context_->txn_ != nullptr) {
-            InsertLogRecord log_rec(context_->txn_->get_transaction_id(), rec, rid_, tab_name_);
-            log_rec.prev_lsn_ = context_->txn_->get_prev_lsn();
-            lsn_t lsn = context_->log_mgr_->add_log_to_buffer(&log_rec);
-            context_->txn_->set_prev_lsn(lsn);
-            // B2-2：记录页最近修改的 WAL LSN，驱逐该脏页时按页精确刷日志段
-            sm_manager_->get_bpm()->set_page_lsn(PageId{fh_->GetFd(), rid_.page_no}, lsn);
-        }
-        
-        return nullptr;
+        val.init_raw(col.len);
+        memcpy(rec.data + col.offset, val.raw->data, col.len);
     }
+
+    if (context_ != nullptr && context_->txn_ != nullptr && context_->txn_mgr_ != nullptr) {
+        context_->txn_mgr_->wait_range_readers_for_insert(context_->txn_, tab_name_, rec);
+    }
+
+    std::vector<IxIndexHandle *> index_handles;
+    std::vector<std::vector<char>> index_keys;
+    std::vector<TransactionManager::UniqueIndexKey> locked_index_keys;
+    index_handles.reserve(tab_.indexes.size());
+    index_keys.reserve(tab_.indexes.size());
+    locked_index_keys.reserve(tab_.indexes.size());
+    for (size_t index_no = 0; index_no < tab_.indexes.size(); ++index_no) {
+        const auto &index = tab_.indexes[index_no];
+        index_handles.push_back(sm_manager_->ihs_.at(
+            sm_manager_->get_ix_manager()->get_index_name(tab_name_, index.cols)).get());
+        index_keys.push_back(make_index_key(index, &rec));
+        locked_index_keys.emplace_back(index_no, index_keys.back());
+    }
+
+    std::vector<std::unique_lock<std::mutex>> unique_key_guards;
+    if (context_ != nullptr && context_->txn_ != nullptr && context_->txn_mgr_ != nullptr) {
+        unique_key_guards = context_->txn_mgr_->lock_unique_keys(tab_name_, locked_index_keys);
+    }
+
+    for (size_t i = 0; i < index_handles.size(); ++i) {
+        if (context_ != nullptr && context_->txn_mgr_ != nullptr) {
+            context_->txn_mgr_->check_unique_conflict(
+                context_->txn_, tab_name_, fh_, index_handles[i], tab_.indexes[i],
+                index_keys[i].data(), {});
+        } else {
+            check_unique_key_available(
+                index_handles[i], index_keys[i].data(), {}, context_ == nullptr ? nullptr : context_->txn_);
+        }
+    }
+
+    if (context_ != nullptr && context_->txn_ != nullptr && context_->txn_mgr_ != nullptr) {
+        rid_ = context_->txn_mgr_->insert_record_with_mvcc(
+            context_->txn_, tab_name_, fh_, rec, context_->log_mgr_);
+    } else {
+        rid_ = fh_->insert_record(rec.data, context_);
+        if (context_ != nullptr && context_->txn_ != nullptr) {
+            context_->txn_->append_write_record(WType::INSERT_TUPLE, tab_name_, rid_, rec);
+        }
+        if (context_ != nullptr && context_->txn_ != nullptr && context_->log_mgr_ != nullptr) {
+            InsertLogRecord log(context_->txn_->get_transaction_id(), rec, rid_, tab_name_);
+            context_->log_mgr_->add_log_to_buffer(&log);
+        }
+    }
+
+    for (size_t i = 0; i < index_handles.size(); ++i) {
+        try {
+            index_handles[i]->insert_entry(
+                index_keys[i].data(), rid_, context_ == nullptr ? nullptr : context_->txn_);
+        } catch (UniqueConstraintError &) {
+            if (context_ != nullptr && context_->txn_ != nullptr && context_->txn_mgr_ != nullptr) {
+                throw TransactionAbortException(
+                    context_->txn_->get_transaction_id(), AbortReason::DEADLOCK_PREVENTION);
+            }
+            throw;
+        }
+    }
+
+    return nullptr;
+}
     Rid &rid() override { return rid_; }
 };

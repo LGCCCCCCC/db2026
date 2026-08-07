@@ -35,8 +35,8 @@
    especially those whose name start with YY_ or yy_.  They are
    private implementation details that can be changed or removed.  */
 
-#ifndef YY_YY_WORKSPACE_SRC_PARSER_YACC_TAB_H_INCLUDED
-# define YY_YY_WORKSPACE_SRC_PARSER_YACC_TAB_H_INCLUDED
+#ifndef YY_YY_HOME_WORKSPACE_RMDB_FIX_AGGREGATE_TEST2_SRC_PARSER_YACC_TAB_H_INCLUDED
+# define YY_YY_HOME_WORKSPACE_RMDB_FIX_AGGREGATE_TEST2_SRC_PARSER_YACC_TAB_H_INCLUDED
 /* Debug traces.  */
 #ifndef YYDEBUG
 # define YYDEBUG 0
@@ -69,62 +69,54 @@ extern int yydebug;
     ORDER = 270,                   /* ORDER  */
     BY = 271,                      /* BY  */
     WHERE = 272,                   /* WHERE  */
-    UPDATE = 273,                  /* UPDATE  */
-    SET = 274,                     /* SET  */
-    SELECT = 275,                  /* SELECT  */
-    INT = 276,                     /* INT  */
-    CHAR = 277,                    /* CHAR  */
-    FLOAT = 278,                   /* FLOAT  */
-    DATETIME = 279,                /* DATETIME  */
-    INDEX = 280,                   /* INDEX  */
-    AND = 281,                     /* AND  */
-    JOIN = 282,                    /* JOIN  */
-    ON = 283,                      /* ON  */
-    EXIT = 284,                    /* EXIT  */
-    HELP = 285,                    /* HELP  */
-    TXN_BEGIN = 286,               /* TXN_BEGIN  */
-    TXN_COMMIT = 287,              /* TXN_COMMIT  */
-    TXN_ABORT = 288,               /* TXN_ABORT  */
-    TXN_ROLLBACK = 289,            /* TXN_ROLLBACK  */
-    ORDER_BY = 290,                /* ORDER_BY  */
-    ENABLE_NESTLOOP = 291,         /* ENABLE_NESTLOOP  */
-    ENABLE_SORTMERGE = 292,        /* ENABLE_SORTMERGE  */
-    EXPLAIN = 293,                 /* EXPLAIN  */
-    ANALYZE = 294,                 /* ANALYZE  */
-    COUNT = 295,                   /* COUNT  */
-    MAX = 296,                     /* MAX  */
-    MIN = 297,                     /* MIN  */
-    SUM = 298,                     /* SUM  */
-    AVG = 299,                     /* AVG  */
-    AS = 300,                      /* AS  */
-    GROUP = 301,                   /* GROUP  */
-    HAVING = 302,                  /* HAVING  */
-    UNION = 303,                   /* UNION  */
-    LIMIT = 304,                   /* LIMIT  */
-    DISTINCT = 305,                /* DISTINCT  */
-    TRANSACTION = 306,             /* TRANSACTION  */
-    ISOLATION = 307,               /* ISOLATION  */
-    LEVEL = 308,                   /* LEVEL  */
-    SNAPSHOT = 309,                /* SNAPSHOT  */
-    SERIALIZABLE = 310,            /* SERIALIZABLE  */
-    STATIC_CHECKPOINT = 311,       /* STATIC_CHECKPOINT  */
-    READ = 312,                    /* READ  */
-    UNCOMMITTED = 313,             /* UNCOMMITTED  */
-    COMMITTED = 314,               /* COMMITTED  */
-    REPEATABLE = 315,              /* REPEATABLE  */
-    LOAD = 316,                    /* LOAD  */
-    OUTPUT_FILE = 317,             /* OUTPUT_FILE  */
-    OFF = 318,                     /* OFF  */
-    LEQ = 319,                     /* LEQ  */
-    NEQ = 320,                     /* NEQ  */
-    GEQ = 321,                     /* GEQ  */
-    T_EOF = 322,                   /* T_EOF  */
-    IDENTIFIER = 323,              /* IDENTIFIER  */
-    VALUE_STRING = 324,            /* VALUE_STRING  */
-    FILE_PATH = 325,               /* FILE_PATH  */
-    VALUE_INT = 326,               /* VALUE_INT  */
-    VALUE_FLOAT = 327,             /* VALUE_FLOAT  */
-    VALUE_BOOL = 328               /* VALUE_BOOL  */
+    GROUP = 273,                   /* GROUP  */
+    HAVING = 274,                  /* HAVING  */
+    UPDATE = 275,                  /* UPDATE  */
+    SET = 276,                     /* SET  */
+    SELECT = 277,                  /* SELECT  */
+    INT = 278,                     /* INT  */
+    CHAR = 279,                    /* CHAR  */
+    FLOAT = 280,                   /* FLOAT  */
+    INDEX = 281,                   /* INDEX  */
+    AND = 282,                     /* AND  */
+    JOIN = 283,                    /* JOIN  */
+    ON = 284,                      /* ON  */
+    EXPLAIN = 285,                 /* EXPLAIN  */
+    ANALYZE = 286,                 /* ANALYZE  */
+    AS = 287,                      /* AS  */
+    EXIT = 288,                    /* EXIT  */
+    HELP = 289,                    /* HELP  */
+    TXN_BEGIN = 290,               /* TXN_BEGIN  */
+    TXN_COMMIT = 291,              /* TXN_COMMIT  */
+    TXN_ABORT = 292,               /* TXN_ABORT  */
+    TXN_ROLLBACK = 293,            /* TXN_ROLLBACK  */
+    ORDER_BY = 294,                /* ORDER_BY  */
+    ENABLE_NESTLOOP = 295,         /* ENABLE_NESTLOOP  */
+    ENABLE_SORTMERGE = 296,        /* ENABLE_SORTMERGE  */
+    TRANSACTION = 297,             /* TRANSACTION  */
+    ISOLATION = 298,               /* ISOLATION  */
+    LEVEL = 299,                   /* LEVEL  */
+    SNAPSHOT = 300,                /* SNAPSHOT  */
+    SERIALIZABLE = 301,            /* SERIALIZABLE  */
+    UNION = 302,                   /* UNION  */
+    COUNT = 303,                   /* COUNT  */
+    MAX = 304,                     /* MAX  */
+    MIN = 305,                     /* MIN  */
+    SUM = 306,                     /* SUM  */
+    AVG = 307,                     /* AVG  */
+    DISTINCT = 308,                /* DISTINCT  */
+    LIMIT = 309,                   /* LIMIT  */
+    STATIC_CHECKPOINT = 310,       /* STATIC_CHECKPOINT  */
+    LEQ = 311,                     /* LEQ  */
+    NEQ = 312,                     /* NEQ  */
+    GEQ = 313,                     /* GEQ  */
+    T_EOF = 314,                   /* T_EOF  */
+    IDENTIFIER = 315,              /* IDENTIFIER  */
+    VALUE_STRING = 316,            /* VALUE_STRING  */
+    VALUE_INT = 317,               /* VALUE_INT  */
+    VALUE_FLOAT = 318,             /* VALUE_FLOAT  */
+    VALUE_BOOL = 319,              /* VALUE_BOOL  */
+    PARAM = 320                    /* PARAM  */
   };
   typedef enum yytokentype yytoken_kind_t;
 #endif
@@ -151,4 +143,4 @@ struct YYLTYPE
 int yyparse (void);
 
 
-#endif /* !YY_YY_WORKSPACE_SRC_PARSER_YACC_TAB_H_INCLUDED  */
+#endif /* !YY_YY_HOME_WORKSPACE_RMDB_FIX_AGGREGATE_TEST2_SRC_PARSER_YACC_TAB_H_INCLUDED  */

@@ -1,175 +1,117 @@
 /* Copyright (c) 2023 Renmin University of China
-RMDB is licensed under Mulan PSL v2.
-You can use this software according to the terms and conditions of the Mulan PSL v2.
-You may obtain a copy of Mulan PSL v2 at:
-        http://license.coscl.org.cn/MulanPSL2
-THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
-EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
-MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
-See the Mulan PSL v2 for more details. */
+RMDB is licensed under Mulan PSL v2. */
 
 #pragma once
 
-#include "execution_defs.h"
-#include "execution_manager.h"
-#include "executor_abstract.h"
-#include "index/ix.h"
-#include "system/sm.h"
-#include <vector>
-#include <set>
-#include <string>
+#include <algorithm>
 #include <cstring>
+#include <memory>
+#include <string>
+#include <unordered_set>
+#include <vector>
 
-/**
- * UnionExecutor: 合并多个子执行器的结果并去重
- * 
- * 实现策略：
- * 1. 在 beginTuple() 中从所有子执行器收集元组
- * 2. 进行类型转换（INT->FLOAT, CHAR(n)->CHAR(max(n,m))）
- * 3. 基于排序去重
- * 4. 通过迭代器模式输出去重后的结果
- */
+#include "execution_defs.h"
+#include "executor_abstract.h"
+#include "optimizer/plan.h"
+
 class UnionExecutor : public AbstractExecutor {
    private:
-    std::vector<std::unique_ptr<AbstractExecutor>> children_;  // 子执行器列表
-    std::vector<ColMeta> output_cols_;                         // 输出列元信息（统一类型后）
-    size_t output_len_;                                        // 输出记录长度
-    
-    std::vector<std::unique_ptr<RmRecord>> results_;           // 去重后的结果集
-    size_t current_idx_;                                       // 当前遍历位置
-    bool is_end_;                                              // 是否结束
+    std::vector<std::unique_ptr<AbstractExecutor>> children_;
+    std::vector<ColMeta> cols_;
+    std::vector<OrderByPlan> order_bys_;
+    size_t len_ = 0;
+    std::vector<std::unique_ptr<RmRecord>> tuples_;
+    size_t cursor_ = 0;
 
-   public:
-    UnionExecutor(std::vector<std::unique_ptr<AbstractExecutor>> children,
-                  std::vector<ColMeta> output_cols,
-                  size_t output_len)
-        : children_(std::move(children)),
-          output_cols_(std::move(output_cols)),
-          output_len_(output_len),
-          current_idx_(0),
-          is_end_(true) {}
-
-    void beginTuple() override {
-        results_.clear();
-        current_idx_ = 0;
-        
-        // 从所有子执行器收集元组，进行类型转换
-        for (size_t child_idx = 0; child_idx < children_.size(); child_idx++) {
-            auto& child = children_[child_idx];
-            const auto& child_cols = child->cols();
-            
-            child->beginTuple();
-            while (!child->is_end()) {
-                auto rec = child->Next();
-                if (rec == nullptr) break;
-                
-                // 将记录转换为统一的输出格式
-                auto unified_rec = std::make_unique<RmRecord>(output_len_);
-                memset(unified_rec->data, 0, output_len_);
-                
-                for (size_t col_idx = 0; col_idx < output_cols_.size(); col_idx++) {
-                    const auto& out_col = output_cols_[col_idx];
-                    const auto& src_col = child_cols[col_idx];
-                    
-                    // 进行类型转换
-                    if (src_col.type == out_col.type) {
-                        // 类型相同，直接拷贝
-                        int copy_len = std::min(src_col.len, out_col.len);
-                        memcpy(unified_rec->data + out_col.offset,
-                               rec->data + src_col.offset, copy_len);
-                    } else if (src_col.type == TYPE_INT && out_col.type == TYPE_FLOAT) {
-                        // INT -> FLOAT 转换
-                        int int_val = *(int*)(rec->data + src_col.offset);
-                        float float_val = static_cast<float>(int_val);
-                        memcpy(unified_rec->data + out_col.offset, &float_val, sizeof(float));
-                    } else if (src_col.type == TYPE_FLOAT && out_col.type == TYPE_INT) {
-                        // FLOAT -> INT (不应该出现，因为提升方向是 INT->FLOAT)
-                        float float_val = *(float*)(rec->data + src_col.offset);
-                        int int_val = static_cast<int>(float_val);
-                        memcpy(unified_rec->data + out_col.offset, &int_val, sizeof(int));
-                    }
-                }
-                
-                results_.push_back(std::move(unified_rec));
-                child->nextTuple();
+    std::unique_ptr<RmRecord> convert_record(const RmRecord *src, const std::vector<ColMeta> &src_cols) const {
+        auto out = std::make_unique<RmRecord>(len_);
+        memset(out->data, 0, len_);
+        for (size_t i = 0; i < cols_.size(); ++i) {
+            const auto &dst_col = cols_[i];
+            const auto &src_col = src_cols[i];
+            const char *src_data = src->data + src_col.offset;
+            char *dst_data = out->data + dst_col.offset;
+            if (dst_col.type == src_col.type) {
+                memcpy(dst_data, src_data, std::min(dst_col.len, src_col.len));
+            } else if (dst_col.type == TYPE_FLOAT && src_col.type == TYPE_INT) {
+                float val = static_cast<float>(*reinterpret_cast<const int *>(src_data));
+                memcpy(dst_data, &val, sizeof(float));
+            } else {
+                throw IncompatibleTypeError(coltype2str(src_col.type), coltype2str(dst_col.type));
             }
         }
-        
-        // 去重：基于排序去重
-        if (results_.empty()) {
-            is_end_ = true;
-            return;
+        return out;
+    }
+
+    ColMeta order_col(const TabCol &target) const {
+        for (const auto &col : cols_) {
+            if ((target.tab_name.empty() || target.tab_name == col.tab_name) && target.col_name == col.name) {
+                return col;
+            }
         }
-        
-        // 对结果排序（用于去重）
-        std::sort(results_.begin(), results_.end(),
-            [&](const std::unique_ptr<RmRecord>& a, const std::unique_ptr<RmRecord>& b) {
-                return compare_records(a.get(), b.get()) < 0;
-            });
-        
-        // 去除重复记录
-        auto new_end = std::unique(results_.begin(), results_.end(),
-            [&](const std::unique_ptr<RmRecord>& a, const std::unique_ptr<RmRecord>& b) {
-                return compare_records(a.get(), b.get()) == 0;
-            });
-        results_.erase(new_end, results_.end());
-        
-        current_idx_ = 0;
-        is_end_ = results_.empty();
+        throw ColumnNotFoundError(target.col_name);
+    }
+
+   public:
+    UnionExecutor(std::vector<std::unique_ptr<AbstractExecutor>> children, std::vector<ColMeta> cols,
+                  std::vector<OrderByPlan> order_bys)
+        : children_(std::move(children)), cols_(std::move(cols)), order_bys_(std::move(order_bys)) {
+        if (!cols_.empty()) {
+            len_ = cols_.back().offset + cols_.back().len;
+        }
+    }
+
+    void beginTuple() override {
+        tuples_.clear();
+        cursor_ = 0;
+        std::unordered_set<std::string> seen;
+        for (auto &child : children_) {
+            const auto &child_cols = child->cols();
+            if (child_cols.size() != cols_.size()) {
+                throw RMDBError("UNION column count mismatch");
+            }
+            for (child->beginTuple(); !child->is_end(); child->nextTuple()) {
+                auto src = child->Next();
+                auto rec = convert_record(src.get(), child_cols);
+                std::string key(rec->data, rec->data + len_);
+                if (seen.insert(key).second) {
+                    tuples_.push_back(std::move(rec));
+                }
+            }
+        }
+
+        std::stable_sort(tuples_.begin(), tuples_.end(), [&](const auto &lhs, const auto &rhs) {
+            for (const auto &order_by : order_bys_) {
+                auto col = order_col(order_by.col);
+                int cmp = compare_raw_value(lhs->data + col.offset, rhs->data + col.offset, col.type, col.len);
+                if (cmp != 0) {
+                    return order_by.is_desc ? cmp > 0 : cmp < 0;
+                }
+            }
+            return false;
+        });
     }
 
     void nextTuple() override {
-        current_idx_++;
-        if (current_idx_ >= results_.size()) {
-            is_end_ = true;
+        if (cursor_ < tuples_.size()) {
+            cursor_++;
         }
     }
 
     std::unique_ptr<RmRecord> Next() override {
-        if (is_end_ || current_idx_ >= results_.size()) {
+        if (is_end()) {
             return nullptr;
         }
-        return std::make_unique<RmRecord>(*results_[current_idx_]);
+        return std::move(tuples_[cursor_]);
     }
 
-    Rid& rid() override { return _abstract_rid; }
+    bool is_end() const override { return cursor_ >= tuples_.size(); }
 
-    bool is_end() const override { return is_end_; }
+    size_t tupleLen() const override { return len_; }
 
-    const std::vector<ColMeta>& cols() const override { return output_cols_; }
+    const std::vector<ColMeta> &cols() const override { return cols_; }
 
-    size_t tupleLen() const override { return output_len_; }
+    ColMeta get_col_offset(const TabCol &target) override { return order_col(target); }
 
-    std::string getType() { return "UnionExecutor"; }
-
-   private:
-    /**
-     * 比较两条记录（按所有列逐列比较）
-     * 返回值 < 0: a < b, == 0: a == b, > 0: a > b
-     */
-    int compare_records(const RmRecord* a, const RmRecord* b) {
-        for (const auto& col : output_cols_) {
-            int cmp = 0;
-            switch (col.type) {
-                case TYPE_INT: {
-                    int va = *(int*)(a->data + col.offset);
-                    int vb = *(int*)(b->data + col.offset);
-                    cmp = (va < vb) ? -1 : ((va > vb) ? 1 : 0);
-                    break;
-                }
-                case TYPE_FLOAT: {
-                    float va = *(float*)(a->data + col.offset);
-                    float vb = *(float*)(b->data + col.offset);
-                    cmp = (va < vb) ? -1 : ((va > vb) ? 1 : 0);
-                    break;
-                }
-                case TYPE_STRING: {
-                    cmp = memcmp(a->data + col.offset, b->data + col.offset, col.len);
-                    break;
-                }
-            }
-            if (cmp != 0) return cmp;
-        }
-        return 0;
-    }
+    Rid &rid() override { return _abstract_rid; }
 };

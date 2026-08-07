@@ -11,7 +11,6 @@ See the Mulan PSL v2 for more details. */
 #pragma once
 
 #include <atomic>
-#include <memory>
 
 #include "common/config.h"
 #include "defs.h"
@@ -21,16 +20,13 @@ See the Mulan PSL v2 for more details. */
 enum class TransactionState { DEFAULT, GROWING, SHRINKING, COMMITTED, ABORTED };
 
 /* 系统的隔离级别，当前赛题中为可串行化隔离级别 */
-enum class IsolationLevel { READ_UNCOMMITTED, REPEATABLE_READ, READ_COMMITTED, SNAPSHOT_ISOLATION, SERIALIZABLE };
-
-/* 辅助函数：判断是否为 MVCC 快照隔离级别（SI 或 SER） */
-inline bool is_mvcc_level(IsolationLevel level) {
-    return level == IsolationLevel::SNAPSHOT_ISOLATION || level == IsolationLevel::SERIALIZABLE;
-}
-/* 辅助函数：判断是否为 SSI（Serializable Snapshot Isolation）级别 */
-inline bool is_ssi_level(IsolationLevel level) {
-    return level == IsolationLevel::SERIALIZABLE;
-}
+enum class IsolationLevel {
+    READ_UNCOMMITTED,
+    REPEATABLE_READ,
+    READ_COMMITTED,
+    SNAPSHOT_ISOLATION,
+    SERIALIZABLE
+};
 
 /* 事务写操作类型，包括插入、删除、更新三种操作 */
 enum class WType { INSERT_TUPLE = 0, DELETE_TUPLE, UPDATE_TUPLE};
@@ -58,21 +54,27 @@ class WriteRecord {
     WriteRecord(WType wtype, const std::string &tab_name, const Rid &rid, const RmRecord &record)
         : wtype_(wtype), tab_name_(tab_name), rid_(rid), record_(record) {}
 
-    // constructor for update with post-image：额外保存更新后的记录。
-    // 供 abort 回滚时做 first-committer-wins 判定：仅当当前物理值仍为本事务写入的
-    // post-image 时才回滚，否则说明其他事务已提交覆盖，回滚会覆盖已提交值（Lost Update）。
-    WriteRecord(WType wtype, const std::string &tab_name, const Rid &rid,
-                const RmRecord &record, const RmRecord &post_record)
-        : wtype_(wtype), tab_name_(tab_name), rid_(rid), record_(record),
-          post_record_(std::make_unique<RmRecord>(post_record)) {}
+    // constructor for update operation
+    WriteRecord(WType wtype, const std::string &tab_name, const Rid &rid, const RmRecord &old_record,
+                const RmRecord &new_record)
+        : wtype_(wtype),
+          tab_name_(tab_name),
+          rid_(rid),
+          record_(old_record),
+          new_record_(new_record),
+          has_new_record_(true) {}
 
     ~WriteRecord() = default;
 
     inline RmRecord &GetRecord() { return record_; }
 
-    // 更新后记录（post-image）。仅 UPDATE_TUPLE 经 5 参构造填充；其他写类型为 null。
-    inline RmRecord &GetPostRecord() { return *post_record_; }
-    inline bool HasPostRecord() const { return post_record_ != nullptr; }
+    inline const RmRecord &GetRecord() const { return record_; }
+
+    inline RmRecord &GetNewRecord() { return new_record_; }
+
+    inline const RmRecord &GetNewRecord() const { return new_record_; }
+
+    inline bool HasNewRecord() const { return has_new_record_; }
 
     inline Rid &GetRid() { return rid_; }
 
@@ -85,9 +87,8 @@ class WriteRecord {
     std::string tab_name_;
     Rid rid_;
     RmRecord record_;
-    // UPDATE_TUPLE 专用：更新后的记录。unique_ptr 使 WriteRecord 不可拷贝，
-    // 但本类只以指针形式存于事务写集（deque<WriteRecord*>），无拷贝需求。
-    std::unique_ptr<RmRecord> post_record_;
+    RmRecord new_record_;
+    bool has_new_record_{false};
 };
 
 /* 多粒度锁，加锁对象的类型，包括记录和表 */
@@ -142,14 +143,7 @@ struct std::hash<LockDataId> {
 };
 
 /* 事务回滚原因 */
-enum class AbortReason {
-    LOCK_ON_SHIRINKING = 0,
-    UPGRADE_CONFLICT,
-    DEADLOCK_PREVENTION,
-    WRITE_WRITE_CONFLICT,      // MVCC 同一记录上的写写冲突（SI/SER 通用）
-    TARGET_NOT_VISIBLE,        // 写操作目标行对事务快照不可见（对齐参考实现：不静默跳过）
-    SSI_DANGEROUS_STRUCTURE    // SER 下新增 rw 反依赖形成 SSI 危险结构
-};
+enum class AbortReason { LOCK_ON_SHIRINKING = 0, UPGRADE_CONFLICT, DEADLOCK_PREVENTION };
 
 /* 事务回滚异常，在rmdb.cpp中进行处理 */
 class TransactionAbortException : public std::exception {
@@ -176,21 +170,6 @@ class TransactionAbortException : public std::exception {
 
             case AbortReason::DEADLOCK_PREVENTION: {
                 return "Transaction " + std::to_string(txn_id_) + " aborted for deadlock prevention\n";
-            } break;
-
-            case AbortReason::WRITE_WRITE_CONFLICT: {
-                return "Transaction " + std::to_string(txn_id_) +
-                       " aborted due to write-write conflict\n";
-            } break;
-
-            case AbortReason::TARGET_NOT_VISIBLE: {
-                return "Transaction " + std::to_string(txn_id_) +
-                       " aborted because the target record is not visible to its snapshot\n";
-            } break;
-
-            case AbortReason::SSI_DANGEROUS_STRUCTURE: {
-                return "Transaction " + std::to_string(txn_id_) +
-                       " aborted due to SSI dangerous structure\n";
             } break;
 
             default: {

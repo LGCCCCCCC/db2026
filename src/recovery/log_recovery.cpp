@@ -9,788 +9,725 @@ MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 See the Mulan PSL v2 for more details. */
 
 #include "log_recovery.h"
+
 #include <algorithm>
-#include <chrono>
-#include <fstream>
+#include <cstdio>
 #include <cstring>
+#include <fstream>
+#include <limits>
+#include <malloc.h>
+#include <set>
+#include <utility>
 #include <vector>
-#include "index/ix.h"
 
-// 检查点元数据文件名统一由 config.h 定义（落入 db.log.* WAL 命名契约）
-static const std::string &CHECKPOINT_FILE = CHECKPOINT_META_NAME;
+#include "execution/execution_defs.h"
+#include "record/rm_scan.h"
 
-// ============================================================
-// 辅助函数：检查 rid 对应的 slot 是否有记录（正确处理 unpin）
-// is_record() 原版不 unpin，批量调用会耗尽 buffer pool pin slot
-// ============================================================
-static bool is_record_safe(BufferPoolManager* bpm, RmFileHandle* fh, const Rid& rid) {
-    if (rid.page_no < RM_FIRST_RECORD_PAGE || rid.page_no >= fh->get_file_hdr().num_pages) {
+namespace {
+
+constexpr std::uint32_t kMaxWalRecordBytes = 64 * 1024;
+constexpr std::size_t kMaxWalTableNameBytes = 1024;
+using RecoveryIndexSet = std::set<std::pair<std::string, std::size_t>>;
+
+template <typename T>
+bool read_field(const char *data, std::size_t length, std::size_t *offset, T *value) {
+    if (data == nullptr || offset == nullptr || value == nullptr ||
+        *offset > length || sizeof(T) > length - *offset) {
         return false;
     }
-    int fd = fh->GetFd();
-    Page* page = bpm->fetch_page(PageId{fd, rid.page_no});
-    if (page == nullptr) return false;
-
-    // bitmap 起始位置与 RmPageHandle 中相同
-    char* bitmap = page->get_data() + sizeof(RmPageHdr) + Page::OFFSET_PAGE_HDR;
-    bool has_record = Bitmap::is_set(bitmap, rid.slot_no);
-    bpm->unpin_page(PageId{fd, rid.page_no}, false);
-    return has_record;
+    memcpy(value, data + *offset, sizeof(T));
+    *offset += sizeof(T);
+    return true;
 }
 
-// ============================================================
-// 辅助函数：向索引插入 key（恢复期间无事务，幂等安全）
-//
-// 恢复期间在 redo/undo 中同步维护索引，避免恢复后再做 O(表行数 × 索引数) 的
-// 全量重建——决赛数据规模（千万级行）下全量重建无法在 90 秒重启预算内完成。
-// insert_entry 在 key 重复时返回失败，天然幂等，可安全重放。
-// ============================================================
-static void insert_into_indexes(SmManager* sm_manager,
-                                const std::string& tab_name,
-                                const Rid& rid,
-                                const char* rec_data) {
-    if (!sm_manager->db_.is_table(tab_name)) return;
-    TabMeta& tab = sm_manager->db_.get_table(tab_name);
-    for (auto& index : tab.indexes) {
-        std::string ix_name = sm_manager->get_ix_manager()->get_index_name(tab_name, index.cols);
-        auto it = sm_manager->ihs_.find(ix_name);
-        if (it == sm_manager->ihs_.end()) continue;
-        auto* ih = it->second.get();
-        std::vector<char> key(index.col_tot_len);
-        int offset = 0;
-        for (int i = 0; i < index.col_num; ++i) {
-            memcpy(key.data() + offset, rec_data + index.cols[i].offset, index.cols[i].len);
-            offset += index.cols[i].len;
-        }
-        try {
-            ih->insert_entry(key.data(), rid, nullptr);
-        } catch (...) {
-            // 重复 key 或其它插入失败：幂等跳过
-        }
+bool skip_record(const char *data, std::size_t length, std::size_t *offset, int *record_size) {
+    int size = 0;
+    if (!read_field(data, length, offset, &size) ||
+        size <= 0 || size > RM_MAX_RECORD_SIZE ||
+        *offset > length || static_cast<std::size_t>(size) > length - *offset) {
+        return false;
+    }
+    *offset += static_cast<std::size_t>(size);
+    if (record_size != nullptr) {
+        *record_size = size;
+    }
+    return true;
+}
+
+IxIndexHandle *get_index_handle(SmManager *sm_manager, const std::string &tab_name,
+                                const IndexMeta &index) {
+    auto ix_name = sm_manager->get_ix_manager()->get_index_name(tab_name, index.cols);
+    auto ih = sm_manager->ihs_.find(ix_name);
+    return ih == sm_manager->ihs_.end() ? nullptr : ih->second.get();
+}
+
+std::unique_ptr<RmRecord> physical_record(RmFileHandle *fh, const Rid &rid) {
+    if (fh == nullptr) {
+        return nullptr;
+    }
+    try {
+        return fh->get_record(rid, nullptr);
+    } catch (RecordNotFoundError &) {
+        return nullptr;
+    } catch (PageNotExistError &) {
+        return nullptr;
     }
 }
 
-// ============================================================
-// 辅助函数：仅当索引项指向 target_rid 时才删除该 key 的索引项
-//
-// IxIndexHandle::delete_entry 只按 key 删除、不校验 rid。而同一索引 key 可能
-// 同时属于"本（中止）事务插入的行"和"另一个已提交事务插入的行"（排名期两个
-// 事务并发读到同一 d_next_o_id，插入相同 o_id，一个中止一个提交）。按 key
-// 无条件删除会误删已提交行的索引项，导致恢复后 MAX/COUNT 走索引查不到。
-// 因此删除前先 get_value 查该 key 当前指向的 rid，只有指向 target_rid 才删。
-// ============================================================
-static void delete_index_points_to(SmManager* sm_manager,
-                                   const std::string& tab_name,
-                                   const char* rec_data,
-                                   const Rid& target_rid) {
-    if (!sm_manager->db_.is_table(tab_name)) return;
-    TabMeta& tab = sm_manager->db_.get_table(tab_name);
-    for (auto& index : tab.indexes) {
-        std::string ix_name = sm_manager->get_ix_manager()->get_index_name(tab_name, index.cols);
-        auto it = sm_manager->ihs_.find(ix_name);
-        if (it == sm_manager->ihs_.end()) continue;
-        auto* ih = it->second.get();
-        std::vector<char> key(index.col_tot_len);
-        int offset = 0;
-        for (int i = 0; i < index.col_num; ++i) {
-            memcpy(key.data() + offset, rec_data + index.cols[i].offset, index.cols[i].len);
-            offset += index.cols[i].len;
-        }
-        std::vector<Rid> rids;
-        try {
-            ih->get_value(key.data(), &rids, nullptr);
-        } catch (...) {
+bool same_record(const RmRecord *lhs, const RmRecord *rhs) {
+    return lhs != nullptr && rhs != nullptr && lhs->size == rhs->size &&
+           memcmp(lhs->data, rhs->data, lhs->size) == 0;
+}
+
+std::uint64_t pack_recovery_record_key(std::uint16_t table_id, const Rid &rid) {
+    if (rid.page_no < 0 || rid.slot_no < 0 ||
+        rid.slot_no > std::numeric_limits<std::uint16_t>::max()) {
+        throw InternalError("invalid RID while tracking committed recovery writes");
+    }
+    return (static_cast<std::uint64_t>(table_id) << 48U) |
+           (static_cast<std::uint64_t>(static_cast<std::uint32_t>(rid.page_no)) << 16U) |
+           static_cast<std::uint16_t>(rid.slot_no);
+}
+
+bool skip_rebuilt_index(const RecoveryIndexSet &rebuild_indexes,
+                        const std::string &table_name, std::size_t index_no) {
+    return rebuild_indexes.count({table_name, index_no}) != 0;
+}
+
+bool same_index_key(const IndexMeta &index, const RmRecord *lhs, const RmRecord *rhs) {
+    if (lhs == nullptr || rhs == nullptr) {
+        return false;
+    }
+    auto lhs_key = make_index_key(index, lhs);
+    auto rhs_key = make_index_key(index, rhs);
+    return memcmp(lhs_key.data(), rhs_key.data(), index.col_tot_len) == 0;
+}
+
+void delete_index_entries(SmManager *sm_manager, const TabMeta &tab, const Rid &rid,
+                          const RmRecord *rec, const RmRecord *different_from,
+                          const RecoveryIndexSet &rebuild_indexes) {
+    if (rec == nullptr) {
+        return;
+    }
+    for (std::size_t index_no = 0; index_no < tab.indexes.size(); ++index_no) {
+        const auto &index = tab.indexes[index_no];
+        if (skip_rebuilt_index(rebuild_indexes, tab.name, index_no) ||
+            same_index_key(index, rec, different_from)) {
             continue;
         }
-        bool points_to_target = false;
-        for (auto& r : rids) {
-            if (r.page_no == target_rid.page_no && r.slot_no == target_rid.slot_no) {
-                points_to_target = true;
-                break;
-            }
+        auto *ih = get_index_handle(sm_manager, tab.name, index);
+        if (ih == nullptr) {
+            continue;
         }
-        if (points_to_target) {
-            try {
-                ih->delete_entry(key.data(), nullptr);
-            } catch (...) {
-                // key 不存在：幂等跳过
-            }
-        }
+        auto key = make_index_key(index, rec);
+        ih->delete_entry(key.data(), rid, nullptr);
     }
 }
 
-// ============================================================
-// 辅助函数：确保索引项指向 rid（redo INSERT 专用）
-//
-// 已提交事务的 INSERT 必须保证索引最终指向自己的行。崩溃前磁盘上可能残留
-// 已中止事务遗留的同 key 悬挂条目（指向旧 slot），此时直接 insert_entry 会
-// 因 key 重复而失败（被 insert_into_indexes 静默吞掉），已提交行将无索引项。
-// 这里先清理所有"不指向本行"的旧条目，再插入本行条目，保证幂等收敛。
-// ============================================================
-static void ensure_index_points_to(SmManager* sm_manager,
-                                   const std::string& tab_name,
-                                   const char* rec_data,
-                                   const Rid& rid) {
-    if (!sm_manager->db_.is_table(tab_name)) return;
-    TabMeta& tab = sm_manager->db_.get_table(tab_name);
-    for (auto& index : tab.indexes) {
-        std::string ix_name = sm_manager->get_ix_manager()->get_index_name(tab_name, index.cols);
-        auto it = sm_manager->ihs_.find(ix_name);
-        if (it == sm_manager->ihs_.end()) continue;
-        auto* ih = it->second.get();
-        std::vector<char> key(index.col_tot_len);
-        int offset = 0;
-        for (int i = 0; i < index.col_num; ++i) {
-            memcpy(key.data() + offset, rec_data + index.cols[i].offset, index.cols[i].len);
-            offset += index.cols[i].len;
-        }
-        bool has_mine = false;
-        // 快速路径：直接插入。key 不存在时一次完成（绝大多数已提交日志走这里），
-        // 避免每条 INSERT 都做一次 get_value 树查找 + vector 分配的开销——
-        // 千万级日志量下这是 redo 阶段索引维护的关键加速。
-        page_id_t inserted = IX_NO_PAGE;
-        try {
-            inserted = ih->insert_entry(key.data(), rid, nullptr);
-        } catch (...) {
-            // 插入异常：交给下方慢路径兜底
-        }
-        if (inserted != IX_NO_PAGE) continue;
-
-        // 慢路径：key 已存在（被同 key 悬挂条目占用），循环清理后重插。
-        // 循环清理旧条目：get_value 每次只返回一个 rid，需反复查询直至
-        // 条目全部指向本行（或清空）。正常情况至多清理一个悬挂条目。
-        for (int guard = 0; guard < 8; ++guard) {
-            std::vector<Rid> rids;
-            try {
-                ih->get_value(key.data(), &rids, nullptr);
-            } catch (...) {
-                break;
-            }
-            if (rids.empty()) break;
-            has_mine = false;
-            for (auto& r : rids) {
-                if (r.page_no == rid.page_no && r.slot_no == rid.slot_no) {
-                    has_mine = true;
-                    break;
-                }
-            }
-            if (has_mine) break;
-            try {
-                ih->delete_entry(key.data(), nullptr);
-            } catch (...) {
-                break;
-            }
-        }
-        if (!has_mine) {
-            try {
-                ih->insert_entry(key.data(), rid, nullptr);
-            } catch (...) {
-                // 仍未插入成功（极端情况）：保持现状，避免恢复中断
-            }
-        }
-    }
-}
-
-// ============================================================
-// 辅助函数：从索引删除 key（幂等安全，key 不存在时忽略）
-// ============================================================
-static void delete_from_indexes(SmManager* sm_manager,
-                                const std::string& tab_name,
-                                const char* rec_data) {
-    if (!sm_manager->db_.is_table(tab_name)) return;
-    TabMeta& tab = sm_manager->db_.get_table(tab_name);
-    for (auto& index : tab.indexes) {
-        std::string ix_name = sm_manager->get_ix_manager()->get_index_name(tab_name, index.cols);
-        auto it = sm_manager->ihs_.find(ix_name);
-        if (it == sm_manager->ihs_.end()) continue;
-        auto* ih = it->second.get();
-        std::vector<char> key(index.col_tot_len);
-        int offset = 0;
-        for (int i = 0; i < index.col_num; ++i) {
-            memcpy(key.data() + offset, rec_data + index.cols[i].offset, index.cols[i].len);
-            offset += index.cols[i].len;
-        }
-        try {
-            ih->delete_entry(key.data(), nullptr);
-        } catch (...) {
-            // key 不存在：幂等跳过
-        }
-    }
-}
-
-// ============================================================
-// RecoveryManager::ensure_page_exists
-// 确保 target_page_no 对应的页面已存在，正确处理 pin/unpin
-// ============================================================
-void RecoveryManager::ensure_page_exists(RmFileHandle* fh, int target_page_no) {
-    bool created = false;
-    while (target_page_no >= fh->get_file_hdr().num_pages) {
-        // create_new_page_handle 内部调用 new_page，pin_count=1，
-        // 必须手动 unpin，否则 buffer pool 耗尽后 new_page 返回 nullptr 崩溃
-        RmPageHandle ph = fh->create_new_page_handle();
-        int new_page_no = ph.page->get_page_id().page_no;
-        int fd = fh->GetFd();
-        buffer_pool_manager_->unpin_page(PageId{fd, new_page_no}, true);
-        created = true;
-    }
-    // 仅当实际新建了页时才刷文件头。原先每条 INSERT 日志都无条件 flush_file_hdr()，
-    // 无检查点全量重放 60 万条日志时会产生 60 万次小写入（每次 lseek+write），
-    // 在慢盘/virtiofs 上会拖垮 90 秒重启预算。未建页时文件头未变化，无需刷写。
-    if (created) {
-        fh->flush_file_hdr();
-    }
-}
-
-// ============================================================
-// 日志整体读入内存
-// 一次大块读取代替"每条日志一次 lseek+read"，是 90 秒重启预算下的关键优化。
-// ============================================================
-void RecoveryManager::load_log_into_memory(int start_offset) {
-    log_image_.clear();
-    image_base_ = start_offset;
-
-    int file_size = disk_manager_->get_log_file_size();
-    if (file_size <= start_offset) {
+void ensure_index_entries(SmManager *sm_manager, RmFileHandle *fh, const TabMeta &tab,
+                          const Rid &rid, const RmRecord *rec,
+                          const RmRecord *different_from,
+                          const RecoveryIndexSet &rebuild_indexes) {
+    if (rec == nullptr) {
         return;
     }
-    int total = file_size - start_offset;
-    log_image_.resize(static_cast<size_t>(total));
+    for (std::size_t index_no = 0; index_no < tab.indexes.size(); ++index_no) {
+        const auto &index = tab.indexes[index_no];
+        if (skip_rebuilt_index(rebuild_indexes, tab.name, index_no) ||
+            same_index_key(index, rec, different_from)) {
+            continue;
+        }
+        auto *ih = get_index_handle(sm_manager, tab.name, index);
+        if (ih == nullptr) {
+            continue;
+        }
 
-    // 分块读取，单块 4 MiB，避免一次性巨额 read 失败
-    constexpr int CHUNK = 4 * 1024 * 1024;
-    int done = 0;
-    while (done < total) {
-        int want = std::min(CHUNK, total - done);
-        int got = disk_manager_->read_log(log_image_.data() + done, want, start_offset + done);
-        if (got <= 0) break;
-        done += got;
-    }
-    if (done < total) {
-        log_image_.resize(static_cast<size_t>(done));
+        auto key = make_index_key(index, rec);
+        Rid existing;
+        if (ih->get_unique_value(key.data(), &existing, nullptr)) {
+            if (rid_equal(existing, rid)) {
+                continue;
+            }
+
+            // An interrupted index update can leave a key pointing to a slot
+            // that has since been reused. Remove only a proven stale pair.
+            auto existing_record = physical_record(fh, existing);
+            bool existing_owns_key = false;
+            if (existing_record != nullptr) {
+                auto existing_key = make_index_key(index, existing_record.get());
+                existing_owns_key =
+                    memcmp(existing_key.data(), key.data(), index.col_tot_len) == 0;
+            }
+            if (existing_owns_key) {
+                throw InternalError("recovery found a duplicate live index key");
+            }
+            ih->delete_entry(key.data(), existing, nullptr);
+        }
+        ih->insert_entry(key.data(), rid, nullptr);
     }
 }
 
-const char* RecoveryManager::log_at(int offset, int need_bytes) const {
-    if (offset < image_base_) return nullptr;
-    size_t rel = static_cast<size_t>(offset - image_base_);
-    if (rel + static_cast<size_t>(need_bytes) > log_image_.size()) return nullptr;
-    return log_image_.data() + rel;
+void restore_record(RmFileHandle *fh, const Rid &rid, const RmRecord &rec) {
+    fh->ensure_page_exists(rid.page_no);
+    if (physical_record(fh, rid) != nullptr) {
+        fh->update_record(rid, rec.data, nullptr);
+    } else {
+        fh->insert_record(rid, rec.data);
+    }
 }
 
-// ============================================================
-// analyze 阶段
-// ============================================================
+}  // namespace
+
+std::int64_t RecoveryManager::read_checkpoint_offset() {
+    std::ifstream restart_file(RESTART_FILE_NAME);
+    std::int64_t offset = 0;
+    if (!restart_file.is_open() || !(restart_file >> offset)) {
+        return -1;
+    }
+
+    const std::int64_t log_size = disk_manager_->get_file_size(LOG_FILE_NAME);
+    if (offset < 0 || log_size < 0 || offset > log_size) {
+        return -1;
+    }
+    return offset;
+}
+
+std::shared_ptr<LogRecord> RecoveryManager::deserialize_log_record(const char *data,
+                                                                   std::size_t length) {
+    if (data == nullptr || length < static_cast<std::size_t>(LOG_HEADER_SIZE) ||
+        length > kMaxWalRecordBytes) {
+        return nullptr;
+    }
+
+    LogType type;
+    std::uint32_t declared_length = 0;
+    memcpy(&type, data + OFFSET_LOG_TYPE, sizeof(type));
+    memcpy(&declared_length, data + OFFSET_LOG_TOT_LEN, sizeof(declared_length));
+    if (declared_length != length ||
+        type < LogType::UPDATE || type > LogType::CHECKPOINT) {
+        return nullptr;
+    }
+
+    if (type == LogType::begin || type == LogType::commit ||
+        type == LogType::ABORT || type == LogType::CHECKPOINT) {
+        if (length != static_cast<std::size_t>(LOG_HEADER_SIZE)) {
+            return nullptr;
+        }
+    } else {
+        std::size_t offset = OFFSET_LOG_DATA;
+        int old_record_size = 0;
+        int new_record_size = 0;
+        if (!skip_record(data, length, &offset, &old_record_size)) {
+            return nullptr;
+        }
+        if (type == LogType::UPDATE &&
+            !skip_record(data, length, &offset, &new_record_size)) {
+            return nullptr;
+        }
+
+        Rid rid;
+        std::size_t table_name_size = 0;
+        if (!read_field(data, length, &offset, &rid) ||
+            !read_field(data, length, &offset, &table_name_size) ||
+            table_name_size == 0 || table_name_size > kMaxWalTableNameBytes ||
+            offset > length || table_name_size != length - offset) {
+            return nullptr;
+        }
+
+        std::string table_name(data + offset, table_name_size);
+        if (!sm_manager_->db_.is_table(table_name)) {
+            return nullptr;
+        }
+        auto *fh = sm_manager_->fhs_.at(table_name).get();
+        const auto file_hdr = fh->get_file_hdr();
+        if (old_record_size != file_hdr.record_size ||
+            (type == LogType::UPDATE && new_record_size != file_hdr.record_size) ||
+            rid.page_no <= RM_FILE_HDR_PAGE ||
+            rid.slot_no < 0 || rid.slot_no >= file_hdr.num_records_per_page) {
+            return nullptr;
+        }
+
+        // A durable WAL record may legitimately refer to a newly allocated page
+        // that had not reached the heap file before SIGKILL. REDO extends the
+        // file with ensure_page_exists(), so the current physical EOF is not a
+        // validity boundary for a logged RID.
+    }
+
+    std::shared_ptr<LogRecord> rec;
+    switch (type) {
+        case LogType::begin:
+            rec = std::make_shared<BeginLogRecord>();
+            break;
+        case LogType::commit:
+            rec = std::make_shared<CommitLogRecord>();
+            break;
+        case LogType::ABORT:
+            rec = std::make_shared<AbortLogRecord>();
+            break;
+        case LogType::INSERT:
+            rec = std::make_shared<InsertLogRecord>();
+            break;
+        case LogType::DELETE:
+            rec = std::make_shared<DeleteLogRecord>();
+            break;
+        case LogType::UPDATE:
+            rec = std::make_shared<UpdateLogRecord>();
+            break;
+        case LogType::CHECKPOINT:
+            rec = std::make_shared<CheckpointLogRecord>();
+            break;
+        default:
+            return nullptr;
+    }
+
+    try {
+        rec->deserialize(data);
+    } catch (...) {
+        return nullptr;
+    }
+    return rec;
+}
+
+std::shared_ptr<LogRecord> RecoveryManager::read_log_record(const LogMeta &meta) {
+    if (meta.length < static_cast<std::uint32_t>(LOG_HEADER_SIZE) ||
+        meta.length > kMaxWalRecordBytes) {
+        throw InternalError("invalid WAL metadata during recovery");
+    }
+    std::vector<char> buffer(meta.length);
+    if (disk_manager_->read_log(buffer.data(), static_cast<int>(buffer.size()), meta.offset) !=
+        static_cast<int>(buffer.size())) {
+        throw InternalError("WAL changed while recovery was running");
+    }
+    auto record = deserialize_log_record(buffer.data(), buffer.size());
+    if (record == nullptr || record->log_type_ != meta.type || record->log_tid_ != meta.tid) {
+        throw InternalError("invalid WAL record during recovery");
+    }
+    return record;
+}
+
+void RecoveryManager::remember_committed_write(const std::string &table_name, const Rid &rid) {
+    auto table = recovery_table_ids_.find(table_name);
+    if (table == recovery_table_ids_.end()) {
+        if (recovery_table_ids_.size() >=
+            static_cast<std::size_t>(std::numeric_limits<std::uint16_t>::max())) {
+            throw InternalError("too many tables while tracking recovery writes");
+        }
+        const auto table_id = static_cast<std::uint16_t>(recovery_table_ids_.size() + 1);
+        table = recovery_table_ids_.emplace(table_name, table_id).first;
+    }
+    committed_writes_.push_back({pack_recovery_record_key(table->second, rid)});
+}
+
+void RecoveryManager::finalize_committed_writes() {
+    std::sort(committed_writes_.begin(), committed_writes_.end(),
+              [](const CommittedWriteMeta &lhs, const CommittedWriteMeta &rhs) {
+                  return lhs.record_key < rhs.record_key;
+              });
+    committed_writes_.erase(
+        std::unique(committed_writes_.begin(), committed_writes_.end(),
+                    [](const CommittedWriteMeta &lhs, const CommittedWriteMeta &rhs) {
+                        return lhs.record_key == rhs.record_key;
+                    }),
+        committed_writes_.end());
+}
+
+bool RecoveryManager::has_committed_write(const std::string &table_name, const Rid &rid) const {
+    auto table = recovery_table_ids_.find(table_name);
+    if (table == recovery_table_ids_.end()) {
+        return false;
+    }
+    const std::uint64_t key = pack_recovery_record_key(table->second, rid);
+    auto entry = std::lower_bound(
+        committed_writes_.begin(), committed_writes_.end(), key,
+        [](const CommittedWriteMeta &candidate, std::uint64_t value) {
+            return candidate.record_key < value;
+        });
+    return entry != committed_writes_.end() && entry->record_key == key;
+}
 
 void RecoveryManager::analyze() {
-    redo_list_.clear();
+    logs_.clear();
     undo_list_.clear();
-    log_entries_.clear();
-    const auto t0 = std::chrono::steady_clock::now();
+    redo_list_.clear();
+    delete_touched_indexes_.clear();
+    recovery_table_ids_.clear();
+    committed_writes_.clear();
+    max_lsn_ = INVALID_LSN;
+    max_txn_id_ = INVALID_TXN_ID;
 
-    if (disk_manager_->GetLogFd() == -1) {
+    checkpoint_offset_ = read_checkpoint_offset();
+    const std::int64_t file_size = disk_manager_->get_file_size(LOG_FILE_NAME);
+    if (file_size <= 0) {
         return;
     }
 
-    int start_offset = 0;
-    {
-        std::ifstream ckpt_in(CHECKPOINT_FILE);
-        if (ckpt_in.is_open()) {
-            ckpt_in >> start_offset;
-            ckpt_in.close();
-            std::cerr << "[Recovery] analyze: checkpoint start_offset=" << start_offset << std::endl;
-        } else {
-            std::cerr << "[Recovery] analyze: no checkpoint, scan from 0" << std::endl;
-        }
-    }
-
-    // 把日志一次性读入内存，后续 analyze/redo/undo 都直接在内存上定位
-    load_log_into_memory(start_offset);
-
-    // 检查 offset 处是否是一条结构合法的日志记录头：
-    // log_type 取值合法 + 记录总长合理 + 整条记录完整落在日志镜像内。
-    auto is_valid_header_at = [&](int offset) -> bool {
-        const char* header_buf = log_at(offset, LOG_HEADER_SIZE);
-        if (header_buf == nullptr) return false;
-        LogRecord header;
-        header.deserialize(header_buf);
-        if (header.log_tot_len_ < LOG_HEADER_SIZE ||
-            header.log_tot_len_ > LOG_BUFFER_SIZE) return false;
-        if (header.log_type_ < LogType::UPDATE ||
-            header.log_type_ > LogType::CHECKPOINT) return false;
-        if (log_at(offset, header.log_tot_len_) == nullptr) return false;
-        return true;
-    };
-
-    int offset = start_offset;
-
-    // 起点校验/重同步：db.log.ckpt 若因旧版静态检查点竞态而指向某条日志记录
-    // 中间，起点处的头部会非法。此时向前逐字节扫描，对齐到下一条结构合法的
-    // 日志记录边界，避免"起点错一位 → 整段日志被丢弃"的灾难性恢复失败。
-    // 合法头部的组合校验（类型 ∈ [UPDATE, CHECKPOINT]、长度 ∈ [20, 4MiB]、
-    // 整条记录落在镜像内）误判概率极低，可放心用于对齐。
-    if (!log_image_.empty() && !is_valid_header_at(offset)) {
-        std::cerr << "[Recovery] analyze: invalid log header at start_offset="
-                  << offset << ", resyncing forward" << std::endl;
-        int image_end = image_base_ + static_cast<int>(log_image_.size());
-        int resync = offset + 1;
-        bool found = false;
-        while (resync < image_end) {
-            if (is_valid_header_at(resync)) {
-                found = true;
-                break;
+    // The checkpoint gate blocks new transactions and waits for every existing
+    // transaction to finish before publishing restart_file. Still verify the
+    // persisted pointer and record before treating it as a durable baseline.
+    std::int64_t scan_start = 0;
+    if (checkpoint_offset_ >= 0 &&
+        checkpoint_offset_ <= file_size - LOG_HEADER_SIZE) {
+        char checkpoint_header[LOG_HEADER_SIZE] = {};
+        const int checkpoint_bytes =
+            disk_manager_->read_log(checkpoint_header, LOG_HEADER_SIZE, checkpoint_offset_);
+        if (checkpoint_bytes == LOG_HEADER_SIZE) {
+            LogType checkpoint_type;
+            std::uint32_t checkpoint_length = 0;
+            memcpy(&checkpoint_type, checkpoint_header + OFFSET_LOG_TYPE,
+                   sizeof(checkpoint_type));
+            memcpy(&checkpoint_length, checkpoint_header + OFFSET_LOG_TOT_LEN,
+                   sizeof(checkpoint_length));
+            if (checkpoint_type == LogType::CHECKPOINT &&
+                checkpoint_length == static_cast<std::uint32_t>(LOG_HEADER_SIZE)) {
+                auto checkpoint =
+                    deserialize_log_record(checkpoint_header, sizeof(checkpoint_header));
+                if (checkpoint != nullptr && checkpoint->lsn_ != INVALID_LSN &&
+                    checkpoint->log_tid_ == INVALID_TXN_ID &&
+                    checkpoint->prev_lsn_ == INVALID_LSN) {
+                    scan_start = checkpoint_offset_;
+                }
             }
-            ++resync;
-        }
-        if (found) {
-            std::cerr << "[Recovery] analyze: resynced to offset=" << resync << std::endl;
-            offset = resync;
-        } else {
-            std::cerr << "[Recovery] analyze: no valid log header found after start_offset="
-                      << start_offset << ", skip recovery" << std::endl;
-            return;
         }
     }
 
-    while (true) {
-        const char* header_buf = log_at(offset, LOG_HEADER_SIZE);
-        if (header_buf == nullptr) break;
+    std::fprintf(stderr,
+                 "[RECOVERY-ANALYZE] file_size=%lld checkpoint=%lld scan_start=%lld\n",
+                 static_cast<long long>(file_size),
+                 static_cast<long long>(checkpoint_offset_),
+                 static_cast<long long>(scan_start));
 
-        LogRecord header;
-        header.deserialize(header_buf);
-
-        if (header.log_tot_len_ < LOG_HEADER_SIZE ||
-            header.log_tot_len_ > LOG_BUFFER_SIZE) {
-            std::cerr << "[Recovery] analyze: bad log at offset=" << offset
-                      << " tot_len=" << header.log_tot_len_ << std::endl;
+    std::int64_t offset = scan_start;
+    bool torn_tail = false;
+    const char *torn_tail_reason = nullptr;
+    std::vector<char> buffer;
+    buffer.reserve(kMaxWalRecordBytes);
+    while (offset < file_size) {
+        const std::int64_t remaining = file_size - offset;
+        if (remaining < LOG_HEADER_SIZE) {
+            torn_tail = true;
+            torn_tail_reason = "partial header";
             break;
         }
 
-        // 记录日志中出现过的最大事务 ID（供重启后推进事务 ID 计数器，避免 ID 复用）
-        if (header.log_tid_ > max_txn_id_) {
-            max_txn_id_ = header.log_tid_;
+        char header[LOG_HEADER_SIZE] = {};
+        if (disk_manager_->read_log(header, LOG_HEADER_SIZE, offset) != LOG_HEADER_SIZE) {
+            throw InternalError("failed to read a complete WAL header");
         }
 
-        switch (header.log_type_) {
+        std::uint32_t log_len = 0;
+        memcpy(&log_len, header + OFFSET_LOG_TOT_LEN, sizeof(log_len));
+        if (log_len < static_cast<std::uint32_t>(LOG_HEADER_SIZE) ||
+            log_len > kMaxWalRecordBytes) {
+            throw InternalError("invalid complete WAL record length at offset " +
+                                std::to_string(offset));
+        }
+        if (log_len > static_cast<std::uint64_t>(remaining)) {
+            torn_tail = true;
+            torn_tail_reason = "partial payload";
+            break;
+        }
+
+        buffer.resize(log_len);
+        if (disk_manager_->read_log(buffer.data(), static_cast<int>(buffer.size()), offset) !=
+            static_cast<int>(buffer.size())) {
+            throw InternalError("failed to read a complete WAL record");
+        }
+        auto rec = deserialize_log_record(buffer.data(), buffer.size());
+        if (rec == nullptr) {
+            throw InternalError("complete WAL record failed validation at offset " +
+                                std::to_string(offset));
+        }
+        if (rec->lsn_ == INVALID_LSN ||
+            (max_lsn_ != INVALID_LSN && rec->lsn_ <= max_lsn_)) {
+            throw InternalError("non-monotonic complete WAL record at offset " +
+                                std::to_string(offset));
+        }
+
+        LogMeta meta{offset, log_len, rec->log_type_, rec->log_tid_};
+        logs_.push_back(meta);
+        const txn_id_t tid = rec->log_tid_;
+        if (rec->lsn_ != INVALID_LSN) {
+            max_lsn_ = std::max(max_lsn_, rec->lsn_);
+        }
+        if (tid != INVALID_TXN_ID) {
+            max_txn_id_ = std::max(max_txn_id_, tid);
+        }
+        switch (rec->log_type_) {
             case LogType::begin:
-                undo_list_.insert(header.log_tid_);
+                undo_list_.insert(tid);
                 break;
             case LogType::commit:
-                undo_list_.erase(header.log_tid_);
-                redo_list_.insert(header.log_tid_);
+                undo_list_.erase(tid);
+                redo_list_.insert(tid);
                 break;
             case LogType::ABORT:
-                // 关键修复：已 abort 的事务不能从 undo_list_ 中移除。
-                // 事务 abort 时，物理回滚只发生在内存（buffer pool）中；若回滚后的
-                // 脏页在崩溃（SIGKILL）前未被驱逐落盘，磁盘上仍保留该事务的物理效果
-                // （如被 DELETE 删除的行、被 INSERT 插入的行）。ABORT 日志只证明
-                // "该事务未提交"，不证明"回滚已持久化"。
-                // ARIES 语义：只要没有 COMMIT 日志，undo 阶段就必须撤销该事务的
-                // 全部效果。undo 各分支（INSERT/DELETE/UPDATE）均按 slot 当前状态
-                // 幂等执行，重复撤销已回滚的事务是安全的。
+                redo_list_.erase(tid);
+                undo_list_.insert(tid);
                 break;
+            case LogType::INSERT:
+            case LogType::UPDATE:
+                undo_list_.insert(tid);
+                break;
+            case LogType::DELETE: {
+                undo_list_.insert(tid);
+                auto delete_log = std::static_pointer_cast<DeleteLogRecord>(rec);
+                const std::string table_name =
+                    table_name_from_log(delete_log->table_name_, delete_log->table_name_size_);
+                const auto &tab = sm_manager_->db_.get_table(table_name);
+                for (std::size_t index_no = 0; index_no < tab.indexes.size(); ++index_no) {
+                    delete_touched_indexes_.insert({table_name, index_no});
+                }
+                break;
+            }
             case LogType::CHECKPOINT:
                 break;
-            default: {
-                LogEntry entry;
-                entry.offset      = offset;
-                entry.log_type    = header.log_type_;
-                entry.txn_id      = header.log_tid_;
-                entry.log_tot_len = header.log_tot_len_;
-                log_entries_.push_back(entry);
-                break;
-            }
         }
-        offset += header.log_tot_len_;
+        offset += log_len;
     }
 
-    // 预扫描：已提交事务的 UPDATE 占用的 rid → 最后一条已提交 UPDATE 偏移，
-    // 供 undo UPDATE 依据"已提交的后来者优先"跳过误回滚（redo_list_ 此时已收敛）。
-    collect_committed_update_offsets();
-
-    std::cerr << "[Recovery] analyze done: redo=" << redo_list_.size()
-              << " undo=" << undo_list_.size()
-              << " entries=" << log_entries_.size()
-              << " elapsed_ms=" << std::chrono::duration_cast<std::chrono::milliseconds>(
-                                       std::chrono::steady_clock::now() - t0)
-                                       .count()
-              << std::endl;
+    if (torn_tail) {
+        std::fprintf(stderr,
+                     "[RECOVERY-WAL-TAIL] file_size=%lld scan_start=%lld truncate=%lld "
+                     "discarded=%lld last_lsn=%lld reason=%s\n",
+                     static_cast<long long>(file_size), static_cast<long long>(scan_start),
+                     static_cast<long long>(offset),
+                     static_cast<long long>(file_size - offset),
+                     static_cast<long long>(max_lsn_),
+                     torn_tail_reason == nullptr ? "unknown" : torn_tail_reason);
+        disk_manager_->truncate_log(offset);
+    }
 }
-
-// ============================================================
-// redo 阶段
-// ============================================================
 
 void RecoveryManager::redo() {
-    size_t error_count = 0;
-    const auto t0 = std::chrono::steady_clock::now();
-    for (auto& entry : log_entries_) {
-        if (redo_list_.find(entry.txn_id) == redo_list_.end()) continue;
+    const std::size_t committed_dml_count = static_cast<std::size_t>(std::count_if(
+        logs_.begin(), logs_.end(), [this](const LogMeta &meta) {
+            return redo_list_.count(meta.tid) != 0 &&
+                   (meta.type == LogType::INSERT || meta.type == LogType::DELETE ||
+                    meta.type == LogType::UPDATE);
+        }));
+    committed_writes_.reserve(committed_dml_count);
 
-        // 直接指向内存中的日志镜像，避免每条日志一次 read + 一次堆分配
-        const char* log_buf = log_at(entry.offset, static_cast<int>(entry.log_tot_len));
-        if (log_buf == nullptr) continue;
+    for (const auto &meta : logs_) {
+        if (redo_list_.count(meta.tid) == 0 ||
+            (meta.type != LogType::INSERT && meta.type != LogType::DELETE &&
+             meta.type != LogType::UPDATE)) {
+            continue;
+        }
 
+        auto rec = read_log_record(meta);
+        if (rec->log_type_ == LogType::INSERT) {
+            auto log = std::static_pointer_cast<InsertLogRecord>(rec);
+            std::string table_name = table_name_from_log(log->table_name_, log->table_name_size_);
+            auto *fh = get_table_file(table_name);
+            auto &tab = sm_manager_->db_.get_table(table_name);
+            auto current = physical_record(fh, log->rid_);
+            if (current != nullptr && !same_record(current.get(), &log->insert_value_)) {
+                delete_index_entries(sm_manager_, tab, log->rid_, current.get(),
+                                     &log->insert_value_, delete_touched_indexes_);
+            }
+            restore_record(fh, log->rid_, log->insert_value_);
+            ensure_index_entries(sm_manager_, fh, tab, log->rid_, &log->insert_value_,
+                                 nullptr, delete_touched_indexes_);
+            remember_committed_write(table_name, log->rid_);
+        } else if (rec->log_type_ == LogType::DELETE) {
+            auto log = std::static_pointer_cast<DeleteLogRecord>(rec);
+            std::string table_name = table_name_from_log(log->table_name_, log->table_name_size_);
+            auto *fh = get_table_file(table_name);
+            auto &tab = sm_manager_->db_.get_table(table_name);
+            auto current = physical_record(fh, log->rid_);
+            delete_index_entries(sm_manager_, tab, log->rid_, &log->delete_value_,
+                                 nullptr, delete_touched_indexes_);
+            delete_index_entries(sm_manager_, tab, log->rid_, current.get(),
+                                 nullptr, delete_touched_indexes_);
+            if (current != nullptr) {
+                fh->delete_record(log->rid_, nullptr);
+            }
+            remember_committed_write(table_name, log->rid_);
+        } else {
+            auto log = std::static_pointer_cast<UpdateLogRecord>(rec);
+            std::string table_name = table_name_from_log(log->table_name_, log->table_name_size_);
+            auto *fh = get_table_file(table_name);
+            auto &tab = sm_manager_->db_.get_table(table_name);
+            auto current = physical_record(fh, log->rid_);
+            delete_index_entries(sm_manager_, tab, log->rid_, &log->old_value_,
+                                 &log->new_value_, delete_touched_indexes_);
+            delete_index_entries(sm_manager_, tab, log->rid_, current.get(),
+                                 &log->new_value_, delete_touched_indexes_);
+            restore_record(fh, log->rid_, log->new_value_);
+            ensure_index_entries(sm_manager_, fh, tab, log->rid_, &log->new_value_,
+                                 &log->old_value_, delete_touched_indexes_);
+            remember_committed_write(table_name, log->rid_);
+        }
+    }
+    finalize_committed_writes();
+}
+
+void RecoveryManager::rebuild_delete_touched_indexes() {
+    auto *ix_manager = sm_manager_->get_ix_manager();
+    for (const auto &[table_name, index_no] : delete_touched_indexes_) {
+        auto &tab = sm_manager_->db_.get_table(table_name);
+        if (index_no >= tab.indexes.size()) {
+            throw InternalError("recovery index metadata changed during rebuild");
+        }
+
+        const IndexMeta index = tab.indexes[index_no];
+        const std::string index_name =
+            ix_manager->get_index_name(table_name, index.cols);
+        // Keep the temporary basename shorter than every valid target index
+        // name. Rebuilds run sequentially during startup, so one reserved
+        // hidden basename is sufficient and cannot collide with a SQL table.
+        const std::string temporary_table_name = ".";
+        const std::string temporary_index_name =
+            ix_manager->get_index_name(temporary_table_name, index.cols);
+
+        if (ix_manager->exists(temporary_table_name, index.cols)) {
+            ix_manager->destroy_index(temporary_table_name, index.cols);
+        }
+        ix_manager->create_index(temporary_table_name, index.cols);
+        auto rebuilt = ix_manager->open_index(temporary_table_name, index.cols);
+
+        std::uint64_t row_count = 0;
         try {
-            switch (entry.log_type) {
-                case LogType::INSERT: {
-                    InsertLogRecord log_rec;
-                    log_rec.deserialize(log_buf);
-                    std::string tab_name(log_rec.table_name_, log_rec.table_name_size_);
-                    if (!sm_manager_->db_.is_table(tab_name)) break;
-
-                    auto* fh = sm_manager_->fhs_.at(tab_name).get();
-                    ensure_page_exists(fh, log_rec.rid_.page_no);
-
-                    if (!is_record_safe(buffer_pool_manager_, fh, log_rec.rid_)) {
-                        // slot 空闲：执行数据插入
-                        fh->insert_record(log_rec.rid_, log_rec.insert_value_.data);
-                    } else {
-                        // slot 已占用：若当前记录不是本日志插入的记录（说明该 slot 在
-                        // 崩溃前被某未提交事务的写入占用、随后被释放又复用），
-                        // 已提交的插入必须获胜——覆盖旧记录并清理其索引项，
-                        // 否则已提交行会因 redo 跳过而丢失。
-                        auto cur = fh->get_record(log_rec.rid_, nullptr);
-                        if (cur != nullptr &&
-                            std::memcmp(cur->data, log_rec.insert_value_.data,
-                                        fh->get_file_hdr().record_size) != 0) {
-                            delete_from_indexes(sm_manager_, tab_name, cur->data);
-                            fh->update_record(log_rec.rid_, log_rec.insert_value_.data, nullptr);
-                        }
-                    }
-                    // 关键修复：确保索引项指向已提交行的 rid。磁盘上可能残留
-                    // 已中止事务遗留的同 key 悬挂条目（指向旧 slot），直接
-                    // insert_into_indexes 会因 key 重复而静默失败，已提交行将
-                    // 在恢复后的索引扫描（MAX/COUNT）中丢失——云端 0 行根因之一。
-                    // ensure_index_points_to 先清掉不指向本行的旧条目再插入。
-                    ensure_index_points_to(sm_manager_, tab_name,
-                                           log_rec.insert_value_.data, log_rec.rid_);
-                    // 记录该 rid 已被已提交事务的 INSERT 占用，undo 阶段据此
-                    // 判断 slot 上的记录归属（纯 key 表字节相同无法用 memcmp 区分）。
-                    committed_insert_rids_.insert(
-                        {fh->GetFd(), log_rec.rid_.page_no, log_rec.rid_.slot_no});
-                    break;
+            auto *fh = get_table_file(table_name);
+            std::vector<char> key(index.col_tot_len);
+            for (RmScan scan(fh); !scan.is_end(); scan.next()) {
+                auto record = fh->get_record(scan.rid(), nullptr);
+                int key_offset = 0;
+                for (const auto &column : index.cols) {
+                    memcpy(key.data() + key_offset,
+                           record->data + column.offset, column.len);
+                    key_offset += column.len;
                 }
-                case LogType::DELETE: {
-                    DeleteLogRecord log_rec;
-                    log_rec.deserialize(log_buf);
-                    std::string tab_name(log_rec.table_name_, log_rec.table_name_size_);
-                    if (!sm_manager_->db_.is_table(tab_name)) break;
-
-                    auto* fh = sm_manager_->fhs_.at(tab_name).get();
-                    // 无论 slot 是否已为空，都尝试从索引删除该 key（幂等安全）
-                    delete_from_indexes(sm_manager_, tab_name, log_rec.delete_value_.data);
-                    if (is_record_safe(buffer_pool_manager_, fh, log_rec.rid_)) {
-                        // slot 仍有记录，说明物理删除未持久化，执行删除
-                        fh->delete_record(log_rec.rid_, nullptr);
-                    }
-                    break;
-                }
-                case LogType::UPDATE: {
-                    UpdateLogRecord log_rec;
-                    log_rec.deserialize(log_buf);
-                    std::string tab_name(log_rec.table_name_, log_rec.table_name_size_);
-                    if (!sm_manager_->db_.is_table(tab_name)) break;
-
-                    auto* fh = sm_manager_->fhs_.at(tab_name).get();
-                    if (is_record_safe(buffer_pool_manager_, fh, log_rec.rid_)) {
-                        // 读出当前物理记录（可能是 old_value 也可能已经是 new_value）
-                        // 用当前值删旧索引（幂等：key 不存在时 delete_entry 返回 false）
-                        // 先尝试删除 old_value 对应的索引 key
-                        delete_from_indexes(sm_manager_, tab_name, log_rec.old_value_.data);
-                        // 再尝试删除当前物理值对应的索引 key（处理数据已是 new_value 但索引未更新的情况）
-                        delete_from_indexes(sm_manager_, tab_name, log_rec.new_value_.data);
-                        // 写入 new_value
-                        fh->update_record(log_rec.rid_, log_rec.new_value_.data, nullptr);
-                        // 插入 new_value 对应的索引 key（幂等：key 重复时 insert_entry 返回 IX_NO_PAGE）
-                        insert_into_indexes(sm_manager_, tab_name,
-                                            log_rec.rid_, log_rec.new_value_.data);
-                    }
-                    break;
-                }
-                default:
-                    break;
+                rebuilt->insert_entry(key.data(), scan.rid(), nullptr);
+                ++row_count;
             }
-        } catch (std::exception& e) {
-            std::cerr << "[Recovery] redo exception offset=" << entry.offset
-                      << " type=" << static_cast<int>(entry.log_type)
-                      << " txn=" << entry.txn_id << ": " << e.what() << std::endl;
-            ++error_count;
-        }
-        // log_buf 指向内存镜像，无需释放
-    }
-    std::cerr << "[Recovery] redo done." << (error_count ? " exceptions=" + std::to_string(error_count) : "")
-              << " elapsed_ms=" << std::chrono::duration_cast<std::chrono::milliseconds>(
-                                       std::chrono::steady_clock::now() - t0)
-                                       .count()
-              << std::endl;
-}
-
-// ============================================================
-// undo 阶段
-// ============================================================
-
-void RecoveryManager::collect_committed_insert_rids() {
-    int size = disk_manager_->get_log_file_size();
-    if (size <= LOG_HEADER_SIZE) return;
-    std::vector<char> buf(static_cast<size_t>(size));
-    int done = 0;
-    constexpr int CHUNK = 4 * 1024 * 1024;
-    while (done < size) {
-        int want = std::min(CHUNK, size - done);
-        int got = disk_manager_->read_log(buf.data() + done, want, done);
-        if (got <= 0) break;
-        done += got;
-    }
-    if (done < size) {
-        buf.resize(static_cast<size_t>(done));
-    }
-
-    // 第一遍：确定哪些事务已提交
-    std::set<txn_id_t> committed;
-    int offset = 0;
-    while (offset + LOG_HEADER_SIZE <= done) {
-        LogRecord header;
-        header.deserialize(buf.data() + offset);
-        if (header.log_tot_len_ < LOG_HEADER_SIZE ||
-            static_cast<int64_t>(offset) + header.log_tot_len_ > done) {
-            break;
-        }
-        if (header.log_type_ == LogType::commit) {
-            committed.insert(header.log_tid_);
-        }
-        offset += header.log_tot_len_;
-    }
-
-    // 第二遍：收集已提交事务的 INSERT 占用的 rid
-    offset = 0;
-    while (offset + LOG_HEADER_SIZE <= done) {
-        LogRecord header;
-        header.deserialize(buf.data() + offset);
-        if (header.log_tot_len_ < LOG_HEADER_SIZE ||
-            static_cast<int64_t>(offset) + header.log_tot_len_ > done) {
-            break;
-        }
-        if (header.log_type_ == LogType::INSERT && committed.count(header.log_tid_)) {
-            InsertLogRecord log_rec;
-            log_rec.deserialize(buf.data() + offset);
-            std::string tab_name(log_rec.table_name_, log_rec.table_name_size_);
-            if (sm_manager_->db_.is_table(tab_name)) {
-                auto* fh = sm_manager_->fhs_.at(tab_name).get();
-                committed_insert_rids_.insert(
-                    {fh->GetFd(), log_rec.rid_.page_no, log_rec.rid_.slot_no});
+            ix_manager->close_index(rebuilt.get());
+            rebuilt.reset();
+        } catch (...) {
+            if (rebuilt != nullptr) {
+                try {
+                    ix_manager->close_index(rebuilt.get());
+                } catch (...) {
+                }
+                rebuilt.reset();
             }
+            try {
+                if (ix_manager->exists(temporary_table_name, index.cols)) {
+                    ix_manager->destroy_index(temporary_table_name, index.cols);
+                }
+            } catch (...) {
+            }
+            throw;
         }
-        offset += header.log_tot_len_;
-    }
-}
 
-// ============================================================
-// 预扫描：收集日志窗口（log_entries_）内每个 rid 的最后一条已提交 UPDATE 偏移。
-//
-// undo UPDATE 依据"已提交的后来者优先"跳过恢复：若某 rid 在本（待撤销）日志之后
-// 还存在已提交的 UPDATE，当前物理值必属已提交事务，恢复 old_value 会误回滚已提交
-// 的写入。背景：运行时已 abort 事务会释放记录锁，后续已提交事务可写同一行且可能
-// 写入字节完全相同的记录（district d_next_o_id 自增场景：abort 前写入的值被驱逐
-// 落盘，rollback 只回滚内存页；后续提交事务基于回滚后的值写出相同字节）。undo 的
-// memcmp 无法区分记录归属，必须按日志顺序判定"谁后写谁优先"。
-// ============================================================
-void RecoveryManager::collect_committed_update_offsets() {
-    committed_update_last_offset_.clear();
-    for (auto& entry : log_entries_) {
-        if (entry.log_type != LogType::UPDATE) continue;
-        if (redo_list_.find(entry.txn_id) == redo_list_.end()) continue;
-        const char* log_buf = log_at(entry.offset, static_cast<int>(entry.log_tot_len));
-        if (log_buf == nullptr) continue;
-        UpdateLogRecord log_rec;
-        log_rec.deserialize(log_buf);
-        std::string tab_name(log_rec.table_name_, log_rec.table_name_size_);
-        if (!sm_manager_->db_.is_table(tab_name)) continue;
-        auto* fh = sm_manager_->fhs_.at(tab_name).get();
-        // 按 offset 递增顺序遍历，直接覆盖写入：最终保留该 rid 的最后一条已提交 UPDATE 偏移
-        committed_update_last_offset_[{fh->GetFd(), log_rec.rid_.page_no, log_rec.rid_.slot_no}] =
-            entry.offset;
+        auto current = sm_manager_->ihs_.find(index_name);
+        if (current == sm_manager_->ihs_.end()) {
+            throw InternalError("recovery index handle missing during rebuild");
+        }
+        ix_manager->close_index(current->second.get());
+        sm_manager_->ihs_.erase(current);
+
+        if (std::rename(temporary_index_name.c_str(), index_name.c_str()) != 0) {
+            // Keep the database usable if the atomic replacement itself
+            // fails; the old index file is still present.
+            sm_manager_->ihs_[index_name] =
+                ix_manager->open_index(table_name, index.cols);
+            throw UnixError();
+        }
+        disk_manager_->sync_directory(".");
+        sm_manager_->ihs_[index_name] =
+            ix_manager->open_index(table_name, index.cols);
+
+        std::fprintf(stderr,
+                     "[RECOVERY-INDEX-REBUILD] table=%s index=%s rows=%llu\n",
+                     table_name.c_str(), index_name.c_str(),
+                     static_cast<unsigned long long>(row_count));
+        malloc_trim(0);
     }
 }
 
 void RecoveryManager::undo() {
-    size_t error_count = 0;
-    const auto t0 = std::chrono::steady_clock::now();
-
-    // 预收集：所有已提交事务的 INSERT 占用的 rid（覆盖整个 WAL，含 checkpoint 前）。
-    // 已提交、已落盘的行可能与 checkpoint 后未提交事务复用同一 slot（纯 key 表如
-    // new_orders 字节完全相同，undo 的 memcmp 无法区分记录归属）。redo 阶段只能
-    // 收集"checkpoint 后重放过的已提交 INSERT"（log_entries_ 从 checkpoint 偏移
-    // 开始）；有 checkpoint 时必须全量扫描补齐，否则 undo 会把 checkpoint 前已
-    // 落盘的已提交行误判为自己的行而物理删除（恢复后该分区 COUNT/MAX 少行）。
-    if (image_base_ > 0) {
-        collect_committed_insert_rids();
-    }
-
-    for (int i = static_cast<int>(log_entries_.size()) - 1; i >= 0; --i) {
-        auto& entry = log_entries_[i];
-        if (undo_list_.find(entry.txn_id) == undo_list_.end()) continue;
-
-        // 直接指向内存中的日志镜像
-        const char* log_buf = log_at(entry.offset, static_cast<int>(entry.log_tot_len));
-        if (log_buf == nullptr) continue;
-
-        try {
-            switch (entry.log_type) {
-                case LogType::INSERT: {
-                    // undo INSERT = 删除该记录
-                    InsertLogRecord log_rec;
-                    log_rec.deserialize(log_buf);
-                    std::string tab_name(log_rec.table_name_, log_rec.table_name_size_);
-                    if (!sm_manager_->db_.is_table(tab_name)) break;
-
-                    auto* fh = sm_manager_->fhs_.at(tab_name).get();
-                    // 若该 rid 已被已提交事务的 INSERT 占用（纯 key 表如 new_orders：
-                    // 多个中止/已提交事务复用同一 slot，记录字节完全相同，memcmp
-                    // 无法区分归属），当前记录必属已提交事务，撤销会误删已提交行
-                    // ——恢复后该分区 COUNT/MAX 少行的根因。必须跳过。
-                    if (committed_insert_rids_.count(
-                            {fh->GetFd(), log_rec.rid_.page_no, log_rec.rid_.slot_no})) {
-                        break;
-                    }
-                    // 仅当 slot 中当前记录正是本事务插入的记录时才撤销（删除）：
-                    // 若 slot 已被其它（已提交）事务复用，删除会误伤已提交行，
-                    // 这正是云端"关键点查询返回 0 行"（SQL result shape mismatch）的根因。
-                    if (is_record_safe(buffer_pool_manager_, fh, log_rec.rid_)) {
-                        auto cur = fh->get_record(log_rec.rid_, nullptr);
-                        if (cur != nullptr &&
-                            std::memcmp(cur->data, log_rec.insert_value_.data,
-                                        fh->get_file_hdr().record_size) == 0) {
-                            // 本事务的记录仍在原 slot：仅当索引项指向本 rid 时才删除。
-                            // 同名 key 可能已被另一个已提交事务占用（并发 NewOrder
-                            // 读到同一 d_next_o_id，一个中止一个提交），按 key 无条件
-                            // 删除会误删已提交行的索引项——云端 0 行的根因。
-                            delete_index_points_to(sm_manager_, tab_name,
-                                                   log_rec.insert_value_.data, log_rec.rid_);
-                            fh->delete_record(log_rec.rid_, nullptr);
-                        } else if (cur != nullptr) {
-                            // slot 被复用：复用者可能就是与本日志同 key 的已提交行
-                            // （并发 NewOrder 读到同一 d_next_o_id，一个中止一个提交），
-                            // 该 key 的索引项属于它，必须保留。仅当复用者的索引 key
-                            // 与本日志记录不同时，指向本 rid 的条目才是本事务的悬挂项，
-                            // 才可删除（同样按 rid 校验）。
-                            bool same_key = true;
-                            TabMeta& tab = sm_manager_->db_.get_table(tab_name);
-                            for (auto& index : tab.indexes) {
-                                for (int i = 0; i < index.col_num; ++i) {
-                                    if (memcmp(cur->data + index.cols[i].offset,
-                                               log_rec.insert_value_.data + index.cols[i].offset,
-                                               index.cols[i].len) != 0) {
-                                        same_key = false;
-                                        break;
-                                    }
-                                }
-                                if (!same_key) break;
-                            }
-                            if (!same_key) {
-                                delete_index_points_to(sm_manager_, tab_name,
-                                                       log_rec.insert_value_.data,
-                                                       log_rec.rid_);
-                            }
-                        }
-                    }
-                    break;
-                }
-                case LogType::DELETE: {
-                    // undo DELETE = 重新插入记录
-                    DeleteLogRecord log_rec;
-                    log_rec.deserialize(log_buf);
-                    std::string tab_name(log_rec.table_name_, log_rec.table_name_size_);
-                    if (!sm_manager_->db_.is_table(tab_name)) break;
-
-                    auto* fh = sm_manager_->fhs_.at(tab_name).get();
-                    ensure_page_exists(fh, log_rec.rid_.page_no);
-                    if (!is_record_safe(buffer_pool_manager_, fh, log_rec.rid_)) {
-                        // 原 slot 仍空闲：恢复原位置
-                        fh->insert_record(log_rec.rid_, log_rec.delete_value_.data);
-                        ensure_index_points_to(sm_manager_, tab_name,
-                                               log_rec.delete_value_.data, log_rec.rid_);
-                    } else {
-                        // 原 slot 被占用：很可能是"未提交 DELETE 释放的 slot 已被其它
-                        // 已提交 INSERT 复用"。该事务的删除必须撤销 —— 被删除的已提交行
-                        // 必须恢复，否则恢复后 COUNT 少 1、关键点查询返回 0 行。
-                        // 若当前占用者正是被删除的记录本身（物理删除未落盘），数据已恢复，
-                        // 只需幂等补齐索引；否则将其恢复到新的空闲 slot（不能覆盖已提交行）。
-                        auto cur = fh->get_record(log_rec.rid_, nullptr);
-                        size_t rec_size = fh->get_file_hdr().record_size;
-                        if (cur == nullptr ||
-                            std::memcmp(cur->data, log_rec.delete_value_.data, rec_size) != 0) {
-                            Rid new_rid = fh->insert_record(log_rec.delete_value_.data, nullptr);
-                            ensure_index_points_to(sm_manager_, tab_name,
-                                                   log_rec.delete_value_.data, new_rid);
-                        } else {
-                            // 记录已在原位置，补齐可能缺失的索引项（确保指向本行 rid）
-                            ensure_index_points_to(sm_manager_, tab_name,
-                                                   log_rec.delete_value_.data, log_rec.rid_);
-                        }
-                    }
-                    break;
-                }
-                case LogType::UPDATE: {
-                    // undo UPDATE = 恢复旧值
-                    UpdateLogRecord log_rec;
-                    log_rec.deserialize(log_buf);
-                    std::string tab_name(log_rec.table_name_, log_rec.table_name_size_);
-                    if (!sm_manager_->db_.is_table(tab_name)) break;
-
-                    auto* fh = sm_manager_->fhs_.at(tab_name).get();
-                    // 已提交的后来者优先：若该 rid 在本日志（offset）之后还存在已提交的
-                    // UPDATE，当前物理值必属已提交事务（可能由 redo 写入，也可能与已
-                    // abort 事务落盘的字节完全相同）——恢复 old_value 会误回滚已提交的
-                    // 写入（district d_next_o_id 自增在崩溃恢复后少 1 的根因）。已 abort
-                    // 事务释放了记录锁，后续已提交事务可写同一行且字节完全一致，memcmp
-                    // 无法区分归属，必须按日志顺序判定"谁后写谁优先"。
-                    auto update_key = std::tuple<int, int, int>{
-                        fh->GetFd(), log_rec.rid_.page_no, log_rec.rid_.slot_no};
-                    auto up_it = committed_update_last_offset_.find(update_key);
-                    if (up_it != committed_update_last_offset_.end() &&
-                        up_it->second > entry.offset) {
-                        break;
-                    }
-                    // 仅当 slot 当前记录仍是本事务写入的 new_value 时才恢复旧值；
-                    // 已是 old_value → 重复撤销，幂等跳过；被其它记录占用 → slot 复用，跳过。
-                    if (is_record_safe(buffer_pool_manager_, fh, log_rec.rid_)) {
-                        auto cur = fh->get_record(log_rec.rid_, nullptr);
-                        if (cur != nullptr) {
-                            size_t rec_size = fh->get_file_hdr().record_size;
-                            if (std::memcmp(cur->data, log_rec.new_value_.data, rec_size) == 0) {
-                                // 仅当 new_value 的索引项指向本 rid 时才删除（避免误删
-                                // 同 key 的已提交行条目）；恢复旧值后确保旧值索引项存在。
-                                delete_index_points_to(sm_manager_, tab_name,
-                                                       log_rec.new_value_.data, log_rec.rid_);
-                                fh->update_record(log_rec.rid_, log_rec.old_value_.data, nullptr);
-                                ensure_index_points_to(sm_manager_, tab_name,
-                                                       log_rec.old_value_.data, log_rec.rid_);
-                            }
-                        }
-                    }
-                    break;
-                }
-                default:
-                    break;
-            }
-        } catch (std::exception& e) {
-            std::cerr << "[Recovery] undo exception offset=" << entry.offset
-                      << " type=" << static_cast<int>(entry.log_type)
-                      << " txn=" << entry.txn_id << ": " << e.what() << std::endl;
-            ++error_count;
+    for (auto it = logs_.rbegin(); it != logs_.rend(); ++it) {
+        if (undo_list_.count(it->tid) == 0 ||
+            (it->type != LogType::INSERT && it->type != LogType::DELETE &&
+             it->type != LogType::UPDATE)) {
+            continue;
         }
-        // log_buf 指向内存镜像，无需释放
+
+        auto rec = read_log_record(*it);
+        if (rec->log_type_ == LogType::INSERT) {
+            auto log = std::static_pointer_cast<InsertLogRecord>(rec);
+            std::string table_name =
+                table_name_from_log(log->table_name_, log->table_name_size_);
+            auto *fh = get_table_file(table_name);
+            auto &tab = sm_manager_->db_.get_table(table_name);
+            auto current = physical_record(fh, log->rid_);
+            if (has_committed_write(table_name, log->rid_)) {
+                continue;
+            }
+            delete_index_entries(sm_manager_, tab, log->rid_, &log->insert_value_,
+                                 nullptr, delete_touched_indexes_);
+            if (same_record(current.get(), &log->insert_value_)) {
+                delete_index_entries(sm_manager_, tab, log->rid_, current.get(),
+                                     nullptr, delete_touched_indexes_);
+                fh->delete_record(log->rid_, nullptr);
+            }
+        } else if (rec->log_type_ == LogType::DELETE) {
+            auto log = std::static_pointer_cast<DeleteLogRecord>(rec);
+            std::string table_name =
+                table_name_from_log(log->table_name_, log->table_name_size_);
+            auto *fh = get_table_file(table_name);
+            auto &tab = sm_manager_->db_.get_table(table_name);
+            auto current = physical_record(fh, log->rid_);
+            if (has_committed_write(table_name, log->rid_)) {
+                continue;
+            }
+            delete_index_entries(sm_manager_, tab, log->rid_, current.get(),
+                                 &log->delete_value_, delete_touched_indexes_);
+            restore_record(fh, log->rid_, log->delete_value_);
+            ensure_index_entries(sm_manager_, fh, tab, log->rid_, &log->delete_value_,
+                                 nullptr, delete_touched_indexes_);
+        } else if (rec->log_type_ == LogType::UPDATE) {
+            auto log = std::static_pointer_cast<UpdateLogRecord>(rec);
+            std::string table_name =
+                table_name_from_log(log->table_name_, log->table_name_size_);
+            auto *fh = get_table_file(table_name);
+            auto &tab = sm_manager_->db_.get_table(table_name);
+            auto current = physical_record(fh, log->rid_);
+            if (has_committed_write(table_name, log->rid_)) {
+                continue;
+            }
+            delete_index_entries(sm_manager_, tab, log->rid_, &log->new_value_,
+                                 &log->old_value_, delete_touched_indexes_);
+            delete_index_entries(sm_manager_, tab, log->rid_, current.get(),
+                                 &log->old_value_, delete_touched_indexes_);
+            restore_record(fh, log->rid_, log->old_value_);
+            ensure_index_entries(sm_manager_, fh, tab, log->rid_, &log->old_value_,
+                                 &log->new_value_, delete_touched_indexes_);
+        }
+    }
+    finish_recovery();
+}
+
+void RecoveryManager::finish_recovery() {
+    rebuild_delete_touched_indexes();
+
+    for (auto &entry : sm_manager_->fhs_) {
+        buffer_pool_manager_->flush_all_pages(entry.second->GetFd());
+        entry.second->flush_file_hdr();
+        disk_manager_->sync_file(entry.second->GetFd());
+    }
+    for (auto &entry : sm_manager_->ihs_) {
+        buffer_pool_manager_->flush_all_pages(entry.second->GetFd());
+        entry.second->flush_file_hdr();
+        disk_manager_->sync_file(entry.second->GetFd());
     }
 
-    std::cerr << "[Recovery] undo done." << (error_count ? " exceptions=" + std::to_string(error_count) : "")
-              << " elapsed_ms=" << std::chrono::duration_cast<std::chrono::milliseconds>(
-                                       std::chrono::steady_clock::now() - t0)
-                                       .count()
-              << std::endl;
-    log_entries_.clear();
-    redo_list_.clear();
+    std::vector<LogMeta>().swap(logs_);
     undo_list_.clear();
-    // 释放日志内存镜像（恢复结束后不再需要，避免长期占用数百 MB）
-    log_image_.clear();
-    log_image_.shrink_to_fit();
+    redo_list_.clear();
+    delete_touched_indexes_.clear();
+    recovery_table_ids_.clear();
+    std::vector<CommittedWriteMeta>().swap(committed_writes_);
+    malloc_trim(0);
 }

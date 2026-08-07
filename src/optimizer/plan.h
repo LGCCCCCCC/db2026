@@ -14,17 +14,19 @@ See the Mulan PSL v2 for more details. */
 #include <cstring>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
 #include "parser/ast.h"
 
 #include "parser/parser.h"
 
 typedef enum PlanTag{
+    T_StaticCheckpoint,
     T_Invalid = 1,
     T_Help,
     T_ShowTable,
-    T_DescTable,
     T_ShowIndex,
+    T_DescTable,
     T_CreateTable,
     T_DropTable,
     T_CreateIndex,
@@ -38,30 +40,28 @@ typedef enum PlanTag{
     T_Transaction_commit,
     T_Transaction_abort,
     T_Transaction_rollback,
+    T_SetIsolation,
     T_SeqScan,
     T_IndexScan,
     T_NestLoop,
     T_SortMerge,    // sort merge join
     T_Sort,
     T_Projection,
-    T_Filter,
-    T_Aggregate,    // 新增：聚合
-    T_MinMaxIndexAggregate,   // 新增：索引聚合（MIN/MAX，O(log N) 前驱/首键）
-    T_CountIndexAggregate,    // 新增：索引聚合（COUNT，索引条目计数）
-    T_Union,        // 新增：Union集合算子
-    T_SetIsolationLevel,  // 新增：设置隔离级别
-    T_StaticCheckpoint,   // 新增：静态检查点
-    T_Load,               // 新增：LOAD 数据装载
-    T_Explain,
-    T_SetOutputFile  // 新增：SET OUTPUT_FILE ON/OFF
+    T_ExplainAnalyze,
+    T_Union,
+    T_Aggregate
 } PlanTag;
+
+struct OrderByPlan {
+    TabCol col;
+    bool is_desc = false;
+};
 
 // 查询执行计划
 class Plan
 {
 public:
     PlanTag tag;
-    mutable size_t rows_ = 0;  // Runtime row count for EXPLAIN ANALYZE
     virtual ~Plan() = default;
 };
 
@@ -78,17 +78,20 @@ class ScanPlan : public Plan
             len_ = cols_.back().offset + cols_.back().len;
             fed_conds_ = conds_;
             index_col_names_ = index_col_names;
-        
+
         }
         ~ScanPlan(){}
         // 以下变量同ScanExecutor中的变量
-        std::string tab_name_;                     
-        std::vector<ColMeta> cols_;                
-        std::vector<Condition> conds_;             
-        size_t len_;                               
+        std::string tab_name_;
+        std::vector<ColMeta> cols_;
+        std::vector<Condition> conds_;
+        size_t len_;
         std::vector<Condition> fed_conds_;
         std::vector<std::string> index_col_names_;
-    
+        std::vector<OrderByPlan> index_order_bys_;
+        int index_limit_ = -1;
+        int index_limit_param_index_ = -1;
+
 };
 
 class JoinPlan : public Plan
@@ -101,7 +104,6 @@ class JoinPlan : public Plan
             right_ = std::move(right);
             conds_ = std::move(conds);
             type = INNER_JOIN;
-            use_index_join_ = false;
         }
         ~JoinPlan(){}
         // 左节点
@@ -112,45 +114,24 @@ class JoinPlan : public Plan
         std::vector<Condition> conds_;
         // future TODO: 后续可以支持的连接类型
         JoinType type;
-        // INLJ 相关
-        bool use_index_join_;                      // 是否使用索引连接
-        std::string right_tab_name_;               // 右表表名（INLJ用）
-        std::vector<std::string> index_col_names_; // 索引列名（INLJ用）
-        // 右表(内表)的剩余条件（INLJ 用）：包含用于填充索引前缀的等值常量条件
-        // （如 s_w_id=$1）以及非索引列的残余过滤（如 s_quantity<$5）。
-        // 切换到 INLJ 后右表不再作为独立算子执行，这些条件必须交给 INLJ 执行器
-        // 施加，否则会丢失过滤导致结果错误。
-        std::vector<Condition> right_conds_;
 };
 
 class ProjectionPlan : public Plan
 {
     public:
-        ProjectionPlan(PlanTag tag, std::shared_ptr<Plan> subplan, std::vector<TabCol> sel_cols)
+        ProjectionPlan(PlanTag tag, std::shared_ptr<Plan> subplan, std::vector<TabCol> sel_cols,
+                       std::vector<TabCol> output_cols = {})
         {
             Plan::tag = tag;
             subplan_ = std::move(subplan);
             sel_cols_ = std::move(sel_cols);
-            show_star_ = false;
+            output_cols_ = output_cols.empty() ? sel_cols_ : std::move(output_cols);
         }
         ~ProjectionPlan(){}
         std::shared_ptr<Plan> subplan_;
         std::vector<TabCol> sel_cols_;
-        bool show_star_;  // EXPLAIN 时是否显示为 [*]
-};
+        std::vector<TabCol> output_cols_;
 
-class FilterPlan : public Plan
-{
-    public:
-        FilterPlan(std::shared_ptr<Plan> subplan, std::vector<Condition> conds)
-        {
-            Plan::tag = T_Filter;
-            subplan_ = std::move(subplan);
-            conds_ = std::move(conds);
-        }
-        ~FilterPlan(){}
-        std::shared_ptr<Plan> subplan_;
-        std::vector<Condition> conds_;
 };
 
 class SortPlan : public Plan
@@ -160,135 +141,23 @@ class SortPlan : public Plan
         {
             Plan::tag = tag;
             subplan_ = std::move(subplan);
-            sel_col_ = sel_col;
-            is_desc_ = is_desc;
+            order_bys_.push_back({sel_col, is_desc});
         }
-        ~SortPlan(){}
-        std::shared_ptr<Plan> subplan_;
-        TabCol sel_col_;
-        bool is_desc_;
-        
-};
-
-// 多列排序计划
-class MultiSortPlan : public Plan
-{
-    public:
-        MultiSortPlan(std::shared_ptr<Plan> subplan, 
-                     std::vector<TabCol> sort_cols, 
-                     std::vector<bool> is_descs)
-        {
-            Plan::tag = T_Sort;
-            subplan_ = std::move(subplan);
-            sort_cols_ = std::move(sort_cols);
-            is_descs_ = std::move(is_descs);
-        }
-        ~MultiSortPlan(){}
-        std::shared_ptr<Plan> subplan_;
-        std::vector<TabCol> sort_cols_;
-        std::vector<bool> is_descs_;
-};
-
-class AggregatePlan : public Plan
-{
-    public:
-        AggregatePlan(PlanTag tag, std::shared_ptr<Plan> subplan,
-                     std::vector<TabCol> sel_cols,
-                     std::vector<AggType> agg_types,
-                     std::vector<TabCol> group_bys,
-                     std::vector<Condition> havings,
-                     std::vector<std::string> col_aliases = {},
-                     std::vector<bool> is_distinct = {})
+        SortPlan(PlanTag tag, std::shared_ptr<Plan> subplan, std::vector<OrderByPlan> order_bys, int limit,
+                 int limit_param_index = -1)
         {
             Plan::tag = tag;
             subplan_ = std::move(subplan);
-            sel_cols_ = std::move(sel_cols);
-            agg_types_ = std::move(agg_types);
-            group_bys_ = std::move(group_bys);
-            havings_ = std::move(havings);
-            col_aliases_ = std::move(col_aliases);
-            is_distinct_ = std::move(is_distinct);
-            // 若未提供 distinct 信息，默认全部为非 distinct
-            if (is_distinct_.empty()) {
-                is_distinct_.assign(agg_types_.size(), false);
-            }
-        }
-        ~AggregatePlan(){}
-        std::shared_ptr<Plan> subplan_;
-        std::vector<TabCol> sel_cols_;
-        std::vector<AggType> agg_types_;
-        std::vector<TabCol> group_bys_;
-        std::vector<Condition> havings_;
-        std::vector<std::string> col_aliases_;
-        std::vector<bool> is_distinct_;
-};
-
-// 索引聚合计划：MIN/MAX（通过 B+ 树前驱/首键 O(log N) 求解）
-class MinMaxIndexAggregatePlan : public Plan
-{
-    public:
-        MinMaxIndexAggregatePlan(std::string tab_name,
-                                 std::vector<Condition> conds,
-                                 std::vector<std::string> index_col_names,
-                                 TabCol agg_col,
-                                 AggType agg_type,
-                                 std::vector<TabCol> output_cols)
-        {
-            Plan::tag = T_MinMaxIndexAggregate;
-            tab_name_ = std::move(tab_name);
-            conds_ = std::move(conds);
-            index_col_names_ = std::move(index_col_names);
-            agg_col_ = std::move(agg_col);
-            agg_type_ = agg_type;
-            output_cols_ = std::move(output_cols);
-        }
-        ~MinMaxIndexAggregatePlan() {}
-        std::string tab_name_;
-        std::vector<Condition> conds_;
-        std::vector<std::string> index_col_names_;
-        TabCol agg_col_;
-        AggType agg_type_;
-        std::vector<TabCol> output_cols_;
-};
-
-// 索引聚合计划：COUNT（对索引范围内的可见条目计数，不取堆记录）
-class CountIndexAggregatePlan : public Plan
-{
-    public:
-        CountIndexAggregatePlan(std::string tab_name,
-                                std::vector<Condition> conds,
-                                std::vector<std::string> index_col_names,
-                                bool count_star,
-                                std::vector<TabCol> output_cols)
-        {
-            Plan::tag = T_CountIndexAggregate;
-            tab_name_ = std::move(tab_name);
-            conds_ = std::move(conds);
-            index_col_names_ = std::move(index_col_names);
-            count_star_ = count_star;
-            output_cols_ = std::move(output_cols);
-        }
-        ~CountIndexAggregatePlan() {}
-        std::string tab_name_;
-        std::vector<Condition> conds_;
-        std::vector<std::string> index_col_names_;
-        bool count_star_ = false;
-        std::vector<TabCol> output_cols_;
-};
-
-// LIMIT 计划节点
-class LimitPlan : public Plan
-{
-    public:
-        LimitPlan(std::shared_ptr<Plan> subplan, int limit)
-        {
-            Plan::tag = T_Sort;  // 复用已有 tag
-            subplan_ = std::move(subplan);
+            order_bys_ = std::move(order_bys);
             limit_ = limit;
+            limit_param_index_ = limit_param_index;
         }
-        ~LimitPlan(){}
+        ~SortPlan(){}
         std::shared_ptr<Plan> subplan_;
-        int limit_;
+        std::vector<OrderByPlan> order_bys_;
+        int limit_ = -1;
+        int limit_param_index_ = -1;
+
 };
 
 // dml语句，包括insert; delete; update; select语句　
@@ -338,10 +207,11 @@ class OtherPlan : public Plan
         OtherPlan(PlanTag tag, std::string tab_name)
         {
             Plan::tag = tag;
-            tab_name_ = std::move(tab_name);            
+            tab_name_ = std::move(tab_name);
         }
         ~OtherPlan(){}
         std::string tab_name_;
+        IsolationLevel isolation_level_ = IsolationLevel::SERIALIZABLE;
 };
 
 // Set Knob Plan
@@ -357,75 +227,67 @@ class SetKnobPlan : public Plan
     bool bool_value_;
 };
 
-// 设置隔离级别的计划
-class SetIsolationLevelPlan : public Plan
-{
-    public:
-        SetIsolationLevelPlan(ast::SvIsolationLevel level) {
-            Plan::tag = T_SetIsolationLevel;
-            isolation_level_ = level;
-        }
-    ast::SvIsolationLevel isolation_level_;
+class UnionPlan : public Plan {
+   public:
+    UnionPlan(std::vector<std::shared_ptr<Plan>> children, std::vector<ColMeta> output_cols,
+              std::vector<TabCol> sel_cols, std::vector<OrderByPlan> order_bys) {
+        Plan::tag = T_Union;
+        children_ = std::move(children);
+        output_cols_ = std::move(output_cols);
+        sel_cols_ = std::move(sel_cols);
+        order_bys_ = std::move(order_bys);
+    }
+
+    std::vector<std::shared_ptr<Plan>> children_;
+    std::vector<ColMeta> output_cols_;
+    std::vector<TabCol> sel_cols_;
+    std::vector<OrderByPlan> order_bys_;
 };
 
-// SET OUTPUT_FILE ON/OFF 计划
-class SetOutputFilePlan : public Plan
-{
-    public:
-        SetOutputFilePlan(bool on) {
-            Plan::tag = T_SetOutputFile;
-            output_file_on_ = on;
-        }
-    bool output_file_on_;
+class AggregatePlan : public Plan {
+   public:
+    AggregatePlan(std::shared_ptr<Plan> subplan, std::vector<std::shared_ptr<ast::SelectItem>> items,
+                  std::vector<TabCol> group_cols, std::vector<std::shared_ptr<ast::BinaryExpr>> having_conds,
+                  std::vector<OrderByPlan> order_bys, std::vector<TabCol> sel_cols, int limit = -1,
+                  int limit_param_index = -1) {
+        Plan::tag = T_Aggregate;
+        subplan_ = std::move(subplan);
+        items_ = std::move(items);
+        group_cols_ = std::move(group_cols);
+        having_conds_ = std::move(having_conds);
+        order_bys_ = std::move(order_bys);
+        sel_cols_ = std::move(sel_cols);
+        limit_ = limit;
+        limit_param_index_ = limit_param_index;
+    }
+
+    std::shared_ptr<Plan> subplan_;
+    std::vector<std::shared_ptr<ast::SelectItem>> items_;
+    std::vector<TabCol> group_cols_;
+    std::vector<std::shared_ptr<ast::BinaryExpr>> having_conds_;
+    std::vector<OrderByPlan> order_bys_;
+    std::vector<TabCol> sel_cols_;
+    int limit_ = -1;
+    int limit_param_index_ = -1;
 };
 
-// LOAD 数据装载计划
-class LoadPlan : public Plan
-{
-    public:
-        LoadPlan(std::string file_name, std::string tab_name) {
-            Plan::tag = T_Load;
-            file_name_ = std::move(file_name);
-            tab_name_ = std::move(tab_name);
-        }
-    std::string file_name_;
-    std::string tab_name_;
-};
+class ExplainAnalyzePlan : public Plan {
+   public:
+    ExplainAnalyzePlan(std::vector<std::string> tables, std::vector<TabCol> cols, std::vector<Condition> conds,
+                       std::unordered_map<std::string, std::string> table_to_alias, bool select_all)
+        : tables_(std::move(tables)),
+          cols_(std::move(cols)),
+          conds_(std::move(conds)),
+          table_to_alias_(std::move(table_to_alias)),
+          select_all_(select_all) {
+        Plan::tag = T_ExplainAnalyze;
+    }
 
-class ExplainPlan : public Plan
-{
-    public:
-        ExplainPlan(bool analyze, std::shared_ptr<Plan> subplan, 
-                    std::map<std::string, std::string> table_to_alias = {})
-        {
-            Plan::tag = T_Explain;
-            analyze_ = analyze;
-            subplan_ = std::move(subplan);
-            table_to_alias_ = std::move(table_to_alias);
-        }
-        ~ExplainPlan(){}
-        bool analyze_;
-        std::shared_ptr<Plan> subplan_;
-        std::map<std::string, std::string> table_to_alias_;  // 真实表名 -> 别名
-};
-
-// Union plan: 合并多个子计划的结果并去重
-class UnionPlan : public Plan
-{
-    public:
-        UnionPlan(std::vector<std::shared_ptr<Plan>> subplans,
-                  std::vector<ColMeta> output_cols,
-                  size_t output_len)
-        {
-            Plan::tag = T_Union;
-            subplans_ = std::move(subplans);
-            output_cols_ = std::move(output_cols);
-            output_len_ = output_len;
-        }
-        ~UnionPlan(){}
-        std::vector<std::shared_ptr<Plan>> subplans_;  // 各分支的执行计划
-        std::vector<ColMeta> output_cols_;              // 输出列元信息（统一后的类型）
-        size_t output_len_;                            // 输出记录长度
+    std::vector<std::string> tables_;
+    std::vector<TabCol> cols_;
+    std::vector<Condition> conds_;
+    std::unordered_map<std::string, std::string> table_to_alias_;
+    bool select_all_;
 };
 
 class plannerInfo{

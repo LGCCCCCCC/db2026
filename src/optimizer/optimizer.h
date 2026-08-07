@@ -27,10 +27,10 @@ class Optimizer {
     Planner *planner_;
 
    public:
-    Optimizer(SmManager *sm_manager,  Planner *planner) 
+    Optimizer(SmManager *sm_manager,  Planner *planner)
         : sm_manager_(sm_manager),  planner_(planner)
         {}
-    
+
     std::shared_ptr<Plan> plan_query(std::shared_ptr<Query> query, Context *context) {
         if (auto x = std::dynamic_pointer_cast<ast::Help>(query->parse)) {
             // help;
@@ -56,18 +56,11 @@ class Optimizer {
         } else if (auto x = std::dynamic_pointer_cast<ast::SetStmt>(query->parse)) {
             // Set Knob Plan
             return std::make_shared<SetKnobPlan>(x->set_knob_type_, x->bool_val_);
-        } else if (auto x = std::dynamic_pointer_cast<ast::SetIsolationLevelStmt>(query->parse)) {
-            // Set Isolation Level Plan
-            return std::make_shared<SetIsolationLevelPlan>(x->isolation_level_);
-        } else if (auto x = std::dynamic_pointer_cast<ast::SetOutputFileStmt>(query->parse)) {
-            // Set Output File Plan
-            return std::make_shared<SetOutputFilePlan>(x->output_file_on_);
-        } else if (auto x = std::dynamic_pointer_cast<ast::CreateStaticCheckpoint>(query->parse)) {
-            // Static Checkpoint
-            return std::make_shared<OtherPlan>(T_StaticCheckpoint, std::string());
-        } else if (auto x = std::dynamic_pointer_cast<ast::LoadStmt>(query->parse)) {
-            // LOAD file INTO table
-            return std::make_shared<LoadPlan>(x->file_name, x->tab_name);
+        } else if (auto x = std::dynamic_pointer_cast<ast::SetIsolationStmt>(query->parse)) {
+            auto plan = std::make_shared<OtherPlan>(T_SetIsolation, std::string());
+            plan->isolation_level_ = x->isolation_level == ast::ISO_SNAPSHOT ? IsolationLevel::SNAPSHOT_ISOLATION
+                                                                             : IsolationLevel::SERIALIZABLE;
+            return plan;
         } else {
             return planner_->do_planner(query, context);
         }

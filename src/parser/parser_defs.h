@@ -19,7 +19,3 @@ typedef struct yy_buffer_state *YY_BUFFER_STATE;
 YY_BUFFER_STATE yy_scan_string(const char *str);
 
 void yy_delete_buffer(YY_BUFFER_STATE buffer);
-
-// 把词法分析器的 start condition 复位为 INITIAL。
-// 每次解析新语句前调用，避免上一条语句遗留的词法状态影响切词。
-void reset_lexer_state();

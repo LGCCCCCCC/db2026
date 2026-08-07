@@ -10,8 +10,6 @@ See the Mulan PSL v2 for more details. */
 
 #pragma once
 
-#include <shared_mutex>
-
 #include "common/config.h"
 
 /**
@@ -67,24 +65,11 @@ class Page {
 
     static constexpr size_t OFFSET_PAGE_START = 0;
     static constexpr size_t OFFSET_LSN = 0;
-    // B2-2：页首 8 字节存该页最近一次修改对应的 WAL LSN（get_page_lsn/set_page_lsn）。
-    // 页头区域必须让出 LSN 的 8 字节——记录页 RmPageHdr 从 data_+OFFSET_PAGE_HDR 起映射，
-    // 驱逐脏页时按 flush_log_to_disk_until(page_lsn) 只刷该页对应的日志段（对齐参考库 page.h）。
-    static constexpr size_t OFFSET_PAGE_HDR = sizeof(lsn_t);
+    static constexpr size_t OFFSET_PAGE_HDR = 4;
 
     inline lsn_t get_page_lsn() { return *reinterpret_cast<lsn_t *>(get_data() + OFFSET_LSN) ; }
 
     inline void set_page_lsn(lsn_t page_lsn) { memcpy(get_data() + OFFSET_LSN, &page_lsn, sizeof(lsn_t)); }
-
-    // B1b 页级 latch：读路径持共享锁（读读并行），写路径持排他锁（读写互斥）。
-    // 锁顺序保证：任何"锁 → 解锁 → unpin"，锁持有期 ⊂ pin 持有期。
-    void r_latch() { page_latch_.lock_shared(); }
-
-    void r_unlatch() { page_latch_.unlock_shared(); }
-
-    void w_latch() { page_latch_.lock(); }
-
-    void w_unlatch() { page_latch_.unlock(); }
 
    private:
     void reset_memory() { memset(data_, OFFSET_PAGE_START, PAGE_SIZE); }  // 将data_的PAGE_SIZE个字节填充为0
@@ -102,7 +87,4 @@ class Page {
 
     /** The pin count of this page. */
     int pin_count_ = 0;
-
-    /** B1b 页级读写锁：保护页面 data_ 的内容互斥（帧稳定性由缓冲池 pin 计数保证） */
-    mutable std::shared_mutex page_latch_;
 };
