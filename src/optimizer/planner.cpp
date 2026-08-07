@@ -1414,6 +1414,17 @@ void Planner::check_index_join(std::shared_ptr<JoinPlan> join_plan)
             eq_const_cols.insert(c.lhs_col.col_name);
         }
     }
+    // 方案 A（NewOrder JOIN 超时修复）：连接键（列-列等值）也能绑定索引前缀列。
+    // INLJ 执行器（find_right_matches 步骤 2）会用连接条件中左表侧的值填充右表
+    // 对应索引列，与等值常量填充等价。若不扩展，orders⋈order_line 这类"复合键全部
+    // 来自连接条件（o_w_id=ol_w_id AND o_d_id=ol_d_id AND o_id=ol_o_id）"的 JOIN
+    // 因前缀无常量绑定而回退朴素 NLJ，内表百万行被外表每行重复全扫 → 60s 超时。
+    std::set<std::string> bound_cols = eq_const_cols;
+    for (const auto& cond : join_plan->conds_) {
+        if (cond.is_rhs_val || cond.op != OP_EQ) continue;
+        if (cond.lhs_col.tab_name == right_tab_name) bound_cols.insert(cond.lhs_col.col_name);
+        if (cond.rhs_col.tab_name == right_tab_name) bound_cols.insert(cond.rhs_col.col_name);
+    }
 
     // 遍历连接条件，找出连接列（列-列等值）
     for (const auto& cond : join_plan->conds_) {
@@ -1440,13 +1451,18 @@ void Planner::check_index_join(std::shared_ptr<JoinPlan> join_plan)
                 if (index_meta.cols[i].name == join_col_name) { join_pos = (int)i; break; }
             }
             if (join_pos < 0) continue;  // 连接列不在此索引中
-            // 必须是最后一列，保证前缀常量 + 连接键覆盖整个索引（完整键）
-            if (join_pos != (int)index_meta.cols.size() - 1) continue;
+            // 连接列允许不在末列（join_pos 之后可仍有索引列）：INLJ 执行器会用
+            // "绑定的前缀列 + 0 填充尾列"做 lower/upper_bound 前缀范围扫描
+            // （find_right_matches 步骤 3/4），等价于按前缀等值定位后扫描该前缀
+            // 全部条目再施加残余过滤。这是 orders⋈order_line（赛题索引 4 列
+            // (ol_w_id,ol_d_id,ol_o_id,ol_number)，连接键仅覆盖前 3 列）走 INLJ 的
+            // 必要条件；此前强制"连接列必须是末列"使此类 JOIN 回退朴素 NLJ，
+            // 内表百万行被外表每行重复全扫 → NewOrder 60s 超时。
 
-            // 校验 join_pos 之前的每一列都被等值常量绑定
+            // 校验 join_pos 之前的每一列都被绑定（等值常量 或 连接键，见 bound_cols）
             bool prefix_ok = true;
             for (int i = 0; i < join_pos; ++i) {
-                if (eq_const_cols.count(index_meta.cols[i].name) == 0) {
+                if (bound_cols.count(index_meta.cols[i].name) == 0) {
                     prefix_ok = false;
                     break;
                 }

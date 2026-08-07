@@ -2,6 +2,9 @@
 RMDB is licensed under Mulan PSL v2. */
 
 #pragma once
+#include <limits>
+#include <cstring>
+
 #include "execution_defs.h"
 #include "execution_manager.h"
 #include "executor_abstract.h"
@@ -372,15 +375,18 @@ class IndexNestedLoopJoinExecutor : public AbstractExecutor {
             return;
         }
 
-        // 4) 若前缀未覆盖整个索引，用 lower/upper bound 做前缀范围扫描；
-        //    否则是完整键的等值查找。IxScan 以 [lower,upper) 遍历。
-        Iid lower = right_ih_->lower_bound(key.get());
-        Iid upper = right_ih_->upper_bound(key.get());
-        
-        auto scan = std::make_unique<IxScan>(right_ih_, lower, upper, sm_manager_->get_bpm());
-        
-        while (!scan->is_end()) {
-            Rid rid = scan->rid();
+        // 4) 索引范围扫描：
+        //    - 前缀覆盖整个索引：lower=first>=key、upper=first>key，即完整键等值查找
+        //      （含重复键，order_line 索引第 4 列 ol_number 使键唯一）。
+        //    - 前缀未覆盖整个索引：不能用"完整键（尾列填 0）"构造 upper_bound——
+        //      ix_compare 按全部索引列比较，尾列全 0 会退化成"尾列==0"的错误匹配，
+        //      upper==lower 区间为空 → 0 行。正确做法：以"前缀 + 各尾列最小填充"为
+        //      lower_bound 定位到该前缀区间首键，从下界顺序扫描，逐键比较前缀字节，
+        //      一旦前缀不同立即停止（同前缀的键在复合键全序中天然连续）。
+        int prefix_byte_len = 0;
+        for (size_t i = 0; i < key_prefix_len; ++i) prefix_byte_len += index_meta_.cols[i].len;
+
+        auto process_current = [&](const Rid &rid) {
             auto rec = get_mvcc_record(rid);
             if (rec) {
                 // 施加残余过滤（非前缀等值列 + 范围/不等条件），保证结果正确。
@@ -389,6 +395,45 @@ class IndexNestedLoopJoinExecutor : public AbstractExecutor {
                     right_matches_.push_back({rid, std::move(rec)});
                 }
             }
+        };
+
+        if (key_prefix_len == index_meta_.cols.size()) {
+            // 完整键等值查找
+            Iid lower = right_ih_->lower_bound(key.get());
+            Iid upper = right_ih_->upper_bound(key.get());
+            auto scan = std::make_unique<IxScan>(right_ih_, lower, upper, sm_manager_->get_bpm());
+            while (!scan->is_end()) {
+                process_current(scan->rid());
+                scan->next();
+            }
+            return;
+        }
+
+        // 前缀范围扫描：构造"前缀 + 尾列最小填充"的搜索键，保证下界落在该前缀首键上。
+        std::unique_ptr<char[]> lo_key(new char[index_meta_.col_tot_len]);
+        memcpy(lo_key.get(), key.get(), index_meta_.col_tot_len);
+        size_t koff = (size_t)prefix_byte_len;
+        for (size_t i = key_prefix_len; i < index_meta_.cols.size(); ++i) {
+            if (index_meta_.cols[i].type == TYPE_INT) {
+                int v = std::numeric_limits<int>::min();
+                memcpy(lo_key.get() + koff, &v, sizeof(int));
+            } else if (index_meta_.cols[i].type == TYPE_FLOAT) {
+                float v = -std::numeric_limits<float>::max();
+                memcpy(lo_key.get() + koff, &v, sizeof(float));
+            } else {  // TYPE_STRING：全 0 字节即最小
+                memset(lo_key.get() + koff, 0, index_meta_.cols[i].len);
+            }
+            koff += index_meta_.cols[i].len;
+        }
+        Iid lower = right_ih_->lower_bound(lo_key.get());
+
+        auto scan = std::make_unique<IxScan>(right_ih_, lower, right_ih_->leaf_end(), sm_manager_->get_bpm());
+        while (!scan->is_end()) {
+            std::string cur_key;
+            scan->current_key(&cur_key);
+            // 当前键的前缀与目标前缀不一致 → 已越过该前缀区间，停止扫描。
+            if (memcmp(cur_key.data(), key.get(), (size_t)prefix_byte_len) != 0) break;
+            process_current(scan->rid());
             scan->next();
         }
     }
