@@ -110,6 +110,12 @@ private:
             context_->txn_ == nullptr || !is_mvcc_level(context_->txn_->get_isolation_level())) {
             return {};
         }
+        // 本表无任何未稳定版本链 ⇒ 补充必为空集，直接跳过 O(全表 deleted_rids 集合) 的遍历。
+        // 语义等价性：beginTuple 时刻集合为空 ⇒ 此刻构建补充也必为空；与 beginTuple 同时发生的
+        // 并发删/改无论是否走本门控都存在相同竞速窗口，行为等价。
+        if (!context_->mvcc_mgr_->table_has_unsettled_entries(tab_name_)) {
+            return {};
+        }
         return context_->mvcc_mgr_->get_visible_absent_records(
             tab_name_,
             context_->txn_->get_transaction_id(),

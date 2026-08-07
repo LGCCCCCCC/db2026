@@ -239,15 +239,22 @@ class IndexScanExecutor : public AbstractExecutor {
         if (context_ == nullptr || context_->mvcc_mgr_ == nullptr || context_->txn_ == nullptr) return;
         if (!is_mvcc_level(context_->txn_->get_isolation_level())) return;
 
-        // Part 2（修复 A）：all_eq 点查快速出口。
-        // all_eq_ 已保证"每个索引列恰有一个 EQ 值条件"，索引范围退化为单点；
+        // Part 2（修复 A）+ OrderStatus 修复：无未稳定集合 ⇒ 补充扫描必为空集。
         // table_has_unsettled_entries 为 false 保证本表无"被并发删除/改键但对当前
-        // 快照仍可见"的行（dirty_rids_/deleted_rids_ 均为空）。两者兼得 ⇒ 索引对
-        // 当前快照完全权威，补充扫描必为空集，直接返回。
-        // 保守性：非 all_eq / 存在未稳定登记 / 非 MVCC 路径均走原补充扫描，行为不变。
-        // Part 3（修复 2）：force_extra_scan_ 为 true 时强制走完整补充扫描（防御性回退）。
-        if (all_eq_ && !force_extra_scan_ && !context_->mvcc_mgr_->table_has_unsettled_entries(tab_name_)) {
-            fast_path_skipped_ = true;
+        // 快照仍可见"的行（dirty_rids_/deleted_rids_ 均为空）⇒ 索引对当前快照完全
+        // 权威，补充扫描必为空集，直接返回。对 all_eq 点查与范围扫描（OrderStatus 的
+        // ORDER BY 明细、COUNT 范围条件均在此列）都成立 —— 消除只读查询在 warmup
+        // 并发写大时每次 O(全表脏行集合) 的补充扫描（60s 超时的直接成因）。
+        // 语义等价性：beginTuple 时刻集合为空 ⇒ 此刻构建补充也必为空；与 beginTuple
+        // 同时发生的并发删/改，无论是否走本门控都存在相同竞速窗口，行为等价。
+        // 保守性：存在未稳定登记 / force_extra_scan_（Part 3 防御性回退）/ 非 MVCC
+        // 路径均走原补充扫描，行为不变。
+        // 门控从 all_eq 扩展到所有查询：无未稳定集合时，补充扫描必为空集，直接跳过。
+        // 对 all_eq 点查保留 Part 3 双检兜底（fast_path_skipped_ 标记走快速出口，
+        // 供索引流 0 命中时重查 table_has_unsettled_entries 触发防御性重扫）。
+        if (!force_extra_scan_ &&
+            !context_->mvcc_mgr_->table_has_unsettled_entries(tab_name_)) {
+            if (all_eq_) fast_path_skipped_ = true;  // 仅 all_eq 有 Part 3 双检兜底
             return;
         }
 

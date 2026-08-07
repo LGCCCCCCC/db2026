@@ -150,11 +150,15 @@ class InsertExecutor : public AbstractExecutor {
             }
         }
         
-        // MVCC: 创建新版本（在记录写操作之前，保证 abort 时版本链也会被清理）
+        // MVCC: 创建新版本（在记录写操作之前，保证 abort 时版本链也会被清理）。
+        // register_dirty=false：INSERT 行索引条目已存在、可见版本即物理记录，索引流
+        // 完全覆盖，补充扫描永不产出结果 —— 不登记 dirty_rids，避免脏集被 order_line
+        // 等大量 INSERT 灌满（warmup 并发写大时 OrderStatus 等只读范围查询的
+        // O(全表脏集) 补充扫描被无限放大）。
         if (context_->mvcc_mgr_ != nullptr && context_->txn_ != nullptr &&
             is_mvcc_level(context_->txn_->get_isolation_level())) {
             context_->mvcc_mgr_->create_version(tab_name_, rid_, rec,
-                                                 context_->txn_->get_transaction_id());
+                                                 context_->txn_->get_transaction_id(), false);
         }
         
         // 记录写操作到事务（用于回滚）— 必须在 SSI 检测之前，确保 abort 时能回滚物理插入

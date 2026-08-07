@@ -279,9 +279,16 @@ public:
 
     // ========== 版本链管理 ==========
 
-    // INSERT: 创建新版本，同时维护反向索引（供 commit_versions 快速定位）
+    // INSERT/UPDATE: 创建新版本，同时维护反向索引（供 commit_versions 快速定位）。
+    // register_dirty=false（INSERT 场景）时不登记 dirty_rids：
+    // 新插入行的索引条目已存在、可见版本即物理记录，索引流完全覆盖它，补充扫描
+    // （get_visible_updated_records）对它永不产出结果 —— 登记纯属浪费，且是
+    // warmup 并发写大时脏集膨胀的主体（TPC-C 每笔 NewOrder 插入 10+ 行 order_line，
+    // order_line 从不改键，INSERT 登记全为无效负担，直接拖垮 OrderStatus 等只读
+    // 范围查询的 O(全表脏集) 补充扫描）。UPDATE（键可能变化）必须登记。
     void create_version(const std::string& tab_name, const Rid& rid,
-                       const RmRecord& data, txn_id_t txn_id) {
+                       const RmRecord& data, txn_id_t txn_id,
+                       bool register_dirty = true) {
         auto& shard = shards_[shard_for(tab_name, rid)];
         std::lock_guard<std::mutex> lock(shard.latch);
         RecordVersion ver(data, txn_id);
@@ -292,7 +299,9 @@ public:
             txn_versions_[txn_id].emplace_back(tab_name, rid);
         }
         // 登记脏行：该 rid 版本链新增了未提交版本，补充扫描需要考虑它
-        shard.dirty_rids[tab_name].insert(rid);
+        if (register_dirty) {
+            shard.dirty_rids[tab_name].insert(rid);
+        }
     }
 
     // 检测到写写冲突时调用：在仍持有分片锁的临界区内立即把当前事务
