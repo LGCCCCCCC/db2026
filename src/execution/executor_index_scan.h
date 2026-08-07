@@ -60,6 +60,21 @@ class IndexScanExecutor : public AbstractExecutor {
     std::unique_ptr<RmRecord> pend_idx_rec_;
     Rid pend_idx_rid_;
     bool pend_idx_valid_{false};
+    // Part 3（修复 2）：all_eq 点查的防御性回退状态。
+    // force_extra_scan_ = true 时强制 build_extra_records 走完整补充扫描（绕过快速出口）；
+    // extra_fallback_done_ 保证每次 beginTuple 只兜底一次（避免索引流 0 行时无限重扫）。
+    // fast_path_skipped_ 记录本次 beginTuple 中 build_extra_records 是否走了快速出口
+    // （登记集合为空 → 跳过补充扫描）。兜底仅在快速路径真实发生时才允许触发：
+    // 若初始即为完整补充扫描，其候选已全部发射，扫描耗尽时再兜底重建会把同一 rid
+    // 重复发射（"2行"症状：同一条记录被输出两次，破坏"点查恰好 1 行"断言）。
+    bool force_extra_scan_{false};
+    bool extra_fallback_done_{false};
+    bool fast_path_skipped_{false};
+    // Part 3（修复 2）：本扫描已发射的 rid（仅 all_eq 点查维护，非 all_eq 为空集）。
+    // 兜底重建可能把"索引流已发射过的行"（快照下同一 rid 的可见版本）再次补进
+    // extra_recs_，发射前查重避免同一条记录被输出两次（"2行"）。非 all_eq 扫描
+    // 无兜底路径，无需维护。
+    std::set<Rid, RidCompare> emitted_rids_;
     
     constexpr static int int_min_ = INT32_MIN;
     constexpr static int int_max_ = INT32_MAX;
@@ -230,7 +245,9 @@ class IndexScanExecutor : public AbstractExecutor {
         // 快照仍可见"的行（dirty_rids_/deleted_rids_ 均为空）。两者兼得 ⇒ 索引对
         // 当前快照完全权威，补充扫描必为空集，直接返回。
         // 保守性：非 all_eq / 存在未稳定登记 / 非 MVCC 路径均走原补充扫描，行为不变。
-        if (all_eq_ && !context_->mvcc_mgr_->table_has_unsettled_entries(tab_name_)) {
+        // Part 3（修复 2）：force_extra_scan_ 为 true 时强制走完整补充扫描（防御性回退）。
+        if (all_eq_ && !force_extra_scan_ && !context_->mvcc_mgr_->table_has_unsettled_entries(tab_name_)) {
+            fast_path_skipped_ = true;
             return;
         }
 
@@ -319,6 +336,25 @@ class IndexScanExecutor : public AbstractExecutor {
         while (true) {
             bool have_extra = (extra_idx_ < extra_recs_.size());
             if (!pend_idx_valid_ && !have_extra) {
+                // Part 3（修复 2）：all_eq 点查的防御性回退（双检兜底）。
+                // 快速路径（build_extra_records 时登记集合为空 → 跳过补充扫描）成立的前提
+                // 是"索引流绝对权威"，但键变化 UPDATE 的索引维护窗口（mark_delete/create_version
+                // 登记先于 delete_entry 摘条目）可能破坏该前提：登记为空时跳过的补充扫描，
+                // 恰好落在"旧键已摘、索引流 0 行"的窗口。此时索引流已耗尽且 0 行命中，
+                // 重查登记集合，若已变非空则强制重跑一次完整补充扫描兜底。
+                // fast_path_skipped_ 门控：仅当本次扫描确实走了快速出口才允许兜底。
+                // 初始即为完整补充扫描时（登记集合本就非空），其候选已在首轮发射完毕，
+                // 耗尽时兜底重建会把同一 rid 重复发射（"2行"），故直接判结束。
+                if (all_eq_ && fast_path_skipped_ && !extra_fallback_done_ &&
+                    context_ != nullptr && context_->mvcc_mgr_ != nullptr && context_->txn_ != nullptr &&
+                    is_mvcc_level(context_->txn_->get_isolation_level()) &&
+                    context_->mvcc_mgr_->table_has_unsettled_entries(tab_name_)) {
+                    extra_fallback_done_ = true;
+                    force_extra_scan_ = true;
+                    build_extra_records();
+                    force_extra_scan_ = false;
+                    continue;  // 重新循环：此时 extra_recs_ 可能已含被移动键的可见旧版本
+                }
                 rm_record_ = nullptr;
                 is_end_ = true;
                 return;
@@ -331,14 +367,47 @@ class IndexScanExecutor : public AbstractExecutor {
             } else {
                 // 同一 rid 去重：如果索引流和补充记录指向同一 rid，跳过补充记录
                 if (pend_idx_rid_ == extra_recs_[extra_idx_].first) {
+                    if (mvcc_debug_on() && context_ != nullptr && context_->txn_ != nullptr) {
+                        std::cerr << "[IDXSCAN] DEDUP txn=" << context_->txn_->get_transaction_id()
+                                  << " skip extra rid=(" << extra_recs_[extra_idx_].first.page_no
+                                  << "," << extra_recs_[extra_idx_].first.slot_no << ")" << std::endl;
+                    }
                     ++extra_idx_;
                     continue;  // 重新循环，用索引流的版本
                 }
                 // 补充记录键 <= 索引键时，先发补充记录，保证整体升序
                 take_extra = (cmp_index_key(extra_recs_[extra_idx_].second.data,
                                             pend_idx_rec_->data) <= 0);
+                if (mvcc_debug_on() && context_ != nullptr && context_->txn_ != nullptr) {
+                    int ek = -1, pk = -1;
+                    memcpy(&ek, extra_recs_[extra_idx_].second.data, 4);
+                    if (pend_idx_rec_) memcpy(&pk, pend_idx_rec_->data, 4);
+                    std::cerr << "[IDXSCAN] CMP txn=" << context_->txn_->get_transaction_id()
+                              << " pendRid=(" << pend_idx_rid_.page_no << "," << pend_idx_rid_.slot_no
+                              << ") key=" << pk << " extraRid=(" << extra_recs_[extra_idx_].first.page_no
+                              << "," << extra_recs_[extra_idx_].first.slot_no << ") key=" << ek
+                              << " take_extra=" << take_extra << std::endl;
+                }
             }
             if (take_extra) {
+                // 兜底重建后查重：该 rid 可能已在索引流或首轮补充流发射过（快照下
+                // 同一 rid 的可见版本唯一），跳过避免同一条记录被输出两次（"2行"）。
+                if (all_eq_ && emitted_rids_.count(extra_recs_[extra_idx_].first) > 0) {
+                    if (mvcc_debug_on() && context_ != nullptr && context_->txn_ != nullptr) {
+                        std::cerr << "[IDXSCAN] REDUP txn=" << context_->txn_->get_transaction_id()
+                                  << " skip re-emit rid=(" << extra_recs_[extra_idx_].first.page_no
+                                  << "," << extra_recs_[extra_idx_].first.slot_no << ")" << std::endl;
+                    }
+                    ++extra_idx_;
+                    continue;
+                }
+                if (mvcc_debug_on() && context_ != nullptr && context_->txn_ != nullptr) {
+                    std::cerr << "[IDXSCAN] EMIT_EXTRA txn=" << context_->txn_->get_transaction_id()
+                              << " rid=(" << extra_recs_[extra_idx_].first.page_no
+                              << "," << extra_recs_[extra_idx_].first.slot_no << ")"
+                              << " extra_idx=" << extra_idx_ << "/" << extra_recs_.size()
+                              << " all_eq=" << all_eq_ << std::endl;
+                }
                 rid_ = extra_recs_[extra_idx_].first;
                 rm_record_ = std::make_unique<RmRecord>(extra_recs_[extra_idx_].second);
                 ++extra_idx_;
@@ -348,6 +417,7 @@ class IndexScanExecutor : public AbstractExecutor {
                 pend_idx_valid_ = false;
                 load_pending_index();  // 补充索引流前瞻
             }
+            if (all_eq_) emitted_rids_.insert(rid_);
             ssi_do_point_read(rid_);
             return;
         }
@@ -406,6 +476,11 @@ class IndexScanExecutor : public AbstractExecutor {
 
 
     void beginTuple() override {
+        // Part 3（修复 2）：每次重新扫描前重置防御性回退状态（begin 可能被复用）。
+        extra_fallback_done_ = false;
+        force_extra_scan_ = false;
+        fast_path_skipped_ = false;
+        emitted_rids_.clear();
         // SSI: 记录谓词读并检测读端依赖
         if (context_ != nullptr && context_->ssi_mgr_ != nullptr && context_->txn_ != nullptr &&
             is_ssi_level(context_->txn_->get_isolation_level()) && !context_->ssi_no_read_track_) {

@@ -229,21 +229,18 @@ class UpdateExecutor : public AbstractExecutor {
             }
             
             // MVCC: 先创建新版本（在物理更新与索引维护之前，避免并发读到脏数据）。
-            // 顺序约束：create_version 必须先于 delete_entry —— 保证版本链尾键恒等于
-            // 索引中该 rid 的当前键（"链尾键比较 = 快照索引历史"的前提），闭合
-            // "旧索引条目已删、链上尚无新版本"的窗口；该窗口下补充扫描按可见键
-            // 无法定位行，旧 memcmp 路径同样覆盖不到。
+            // 顺序约束：create_version 必须先于后续索引维护 —— 保证版本链尾键恒等于
+            // 索引中该 rid 的当前键（“链尾键比较 = 快照索引历史”的前提）。
             if (context_ != nullptr && context_->mvcc_mgr_ != nullptr && context_->txn_ != nullptr &&
                 is_mvcc_level(context_->txn_->get_isolation_level())) {
                 context_->mvcc_mgr_->create_version(tab_name_, rid, new_rec,
                                                      context_->txn_->get_transaction_id());
             }
 
-            // 更新索引：仅当索引键发生变化时才删除旧键。
-            // 键未变的索引（TPC-C 的 district/stock 更新只改非索引列）跳过删除+重插，
-            // 否则“删除→插入”之间索引条目短暂消失，并发索引点查 / UPDATE rid 收集扫描
-            // 会漏行返回 0 行 —— 这是 warmup “expected exactly one valid stock row”
-            // 与 district d_next_o_id 停滞（UPDATE 被跳过 → 订单号重复）的根因。
+            // 计算各索引键是否变化：仅对键变化的索引做索引维护。
+            // 键未变的索引（TPC-C 的 district/stock 更新只改非索引列）完全不动索引，
+            // 避免“删除→插入”窗口（并发索引点查 / UPDATE rid 收集扫描漏行返回 0 行
+            // 的根因；云端 warmup 的 stock 点查要求恰好命中 1 行）。
             std::vector<int> idx_changed(tab_.indexes.size(), 0);
             for (size_t ki = 0; ki < tab_.indexes.size(); ++ki) {
                 auto &index = tab_.indexes[ki];
@@ -254,11 +251,45 @@ class UpdateExecutor : public AbstractExecutor {
                     offset += index.cols[i].len;
                 }
                 idx_changed[ki] = (memcmp(old_keys[ki].get(), new_key, index.col_tot_len) != 0) ? 1 : 0;
-                if (idx_changed[ki]) {
-                    auto ih = sm_manager_->ihs_.at(sm_manager_->get_ix_manager()->get_index_name(tab_name_, index.cols)).get();
-                    ih->delete_entry(old_keys[ki].get(), context_->txn_);
-                }
                 delete[] new_key;
+            }
+
+            // 键变化索引维护采用“先插入新键 → 更新堆 → 删除旧键”（对齐参考实现）：
+            // 切换窗口内索引始终至少保留一个能定位该 rid 的键，并发索引点查不会漏行；
+            // 临时双键窗口由索引扫描的谓词复核过滤。先删后插会让索引条目短暂消失，
+            // 点查恰落入该窗口时返回 0 行 —— 这是本修复消除的竞速路径。
+            for (size_t ki = 0; ki < tab_.indexes.size(); ++ki) {
+                if (!idx_changed[ki]) continue;
+                auto &index = tab_.indexes[ki];
+                auto ih = sm_manager_->ihs_.at(sm_manager_->get_ix_manager()->get_index_name(tab_name_, index.cols)).get();
+                char* new_key = new char[index.col_tot_len];
+                int offset = 0;
+                for (size_t i = 0; i < (size_t)index.col_num; ++i) {
+                    memcpy(new_key + offset, new_rec.data + index.cols[i].offset, index.cols[i].len);
+                    offset += index.cols[i].len;
+                }
+                page_id_t insert_result = ih->insert_entry(new_key, rid, context_->txn_);
+                delete[] new_key;
+                if (insert_result == IX_NO_PAGE) {
+                    // 唯一性约束冲突：当前 ki 索引插入失败，旧键尚未删除（先插后删），
+                    // 仅需回滚已插入的新键（0..ki-1 中键变化的索引）。MVCC 版本链由
+                    // 事务 abort 的 abort_versions 清理，物理记录尚未修改无需恢复。
+                    for (size_t rki = 0; rki < ki; ++rki) {
+                        if (!idx_changed[rki]) continue;
+                        auto &rollback_index = tab_.indexes[rki];
+                        auto r_ih = sm_manager_->ihs_.at(
+                            sm_manager_->get_ix_manager()->get_index_name(tab_name_, rollback_index.cols)).get();
+                        char* rb_key = new char[rollback_index.col_tot_len];
+                        int rb_offset = 0;
+                        for (size_t m = 0; m < (size_t)rollback_index.col_num; ++m) {
+                            memcpy(rb_key + rb_offset, new_rec.data + rollback_index.cols[m].offset, rollback_index.cols[m].len);
+                            rb_offset += rollback_index.cols[m].len;
+                        }
+                        r_ih->delete_entry(rb_key, context_->txn_);
+                        delete[] rb_key;
+                    }
+                    throw InternalError("Duplicate key violates unique index constraint");
+                }
             }
 
             // 记录写操作到事务（用于回滚）：保存更新前的原始记录（pre-image）
@@ -304,40 +335,14 @@ class UpdateExecutor : public AbstractExecutor {
                 }
             }
             
-            // Update index: insert new key（仅键变化的索引）。
-            // 键未变的索引条目在删除循环中从未被删除（见上方 idx_changed 判定），无需重插，
-            // 彻底消除“删除→插入”窗口（并发索引点查 / UPDATE rid 收集扫描漏行的根因）。
+            // 更新堆后删除旧键（先插后删的收尾）：新键已入索引，此刻删除旧键
+            // 不会产生“索引无可定位条目”的窗口。SSI 检查已在此前完成，其后无异常点；
+            // 事务后续 abort 回滚时（删除旧键已发生）可安全地“删新键 + 重插旧键”。
             for (size_t ki = 0; ki < tab_.indexes.size(); ++ki) {
                 if (!idx_changed[ki]) continue;
                 auto &index = tab_.indexes[ki];
                 auto ih = sm_manager_->ihs_.at(sm_manager_->get_ix_manager()->get_index_name(tab_name_, index.cols)).get();
-                char* new_key = new char[index.col_tot_len];
-                int offset = 0;
-                for (size_t i = 0; i < (size_t)index.col_num; ++i) {
-                    memcpy(new_key + offset, new_rec.data + index.cols[i].offset, index.cols[i].len);
-                    offset += index.cols[i].len;
-                }
-                page_id_t insert_result = ih->insert_entry(new_key, rid, context_->txn_);
-                delete[] new_key;
-                if (insert_result == IX_NO_PAGE) {
-                    // 唯一性约束冲突：回滚记录到原值，并重新插入旧索引 key（仅键变化的索引）
-                    fh_->update_record(rid, rec->data, context_);
-                    for (size_t rki = 0; rki < tab_.indexes.size(); ++rki) {
-                        if (!idx_changed[rki]) continue;
-                        auto &rollback_index = tab_.indexes[rki];
-                        auto r_ih = sm_manager_->ihs_.at(
-                            sm_manager_->get_ix_manager()->get_index_name(tab_name_, rollback_index.cols)).get();
-                        char* old_key = new char[rollback_index.col_tot_len];
-                        int old_offset = 0;
-                        for (size_t m = 0; m < (size_t)rollback_index.col_num; ++m) {
-                            memcpy(old_key + old_offset, rec->data + rollback_index.cols[m].offset, rollback_index.cols[m].len);
-                            old_offset += rollback_index.cols[m].len;
-                        }
-                        r_ih->insert_entry(old_key, rid, context_->txn_);
-                        delete[] old_key;
-                    }
-                    throw InternalError("Duplicate key violates unique index constraint");
-                }
+                ih->delete_entry(old_keys[ki].get(), context_->txn_);
             }
             
             // WAL: 写UPDATE日志（commit时统一刷盘）
