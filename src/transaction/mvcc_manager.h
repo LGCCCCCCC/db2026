@@ -589,16 +589,25 @@ public:
                 for (auto& [rid, versions] : rid_map) {
                     if (versions.empty()) continue;
 
-                    // 找到最新的、对所有活跃事务都可见的已提交版本的索引
-                    // 该版本之前的所有旧版本都可以安全删除
+                    // 找到最新的、对所有活跃事务都"存活可见"的已提交版本的索引；
+                    // 该版本之前的所有旧版本对任意活跃事务都不可见（被该基线版本
+                    // 直接覆盖），可以安全删除。
+                    // 【C 修复】基线版本必须满足：
+                    //   1) create_ts != INVALID_TS（未提交版本不能作为基线）；
+                    //   2) create_ts < watermark（否则部分活跃事务的 start_ts 更小，看不到它）；
+                    //   3) delete_ts == INVALID_TS（未被提交删除）。若基线版本已提交删除，
+                    //      对 start_ts >= delete_ts 的活跃读者它不可见，读者会沿链向下找
+                    //      更旧的版本——而它们已被清除 → 返回 0 行（NewOrder stock lookup
+                    //      期望恰好 1 行失败）。故已提交删除的版本必须跳过，基线前移到
+                    //      更旧的存活版本（或 keep_from=-1 什么都不删，保守安全）。
                     int keep_from = -1;  // -1 表示还没找到
                     for (int i = (int)versions.size() - 1; i >= 0; --i) {
                         const auto& ver = versions[i];
-                        if (ver.create_ts == INVALID_TS) continue;  // 未提交，跳过
-                        if (ver.create_ts < min_active_start_ts) {
-                            keep_from = i;  // 保留这条及之后的版本
-                            break;
-                        }
+                        if (ver.create_ts == INVALID_TS) continue;       // 未提交，跳过
+                        if (ver.create_ts >= min_active_start_ts) continue;  // 近期提交，跳过
+                        if (ver.delete_ts != INVALID_TS) continue;       // 已提交删除，跳过（见上）
+                        keep_from = i;  // 保留这条及之后的版本
+                        break;
                     }
 
                     if (keep_from > 0) {
@@ -712,13 +721,19 @@ public:
             return;
         }
 
-        // 找到最新的、对所有活跃事务都可见的已提交版本的索引；
-        // 该版本之前的所有旧版本都可以安全删除
+        // 找到最新的、对所有活跃事务都"存活可见"的已提交版本的索引；
+        // 该版本之前的所有旧版本都可以安全删除。
+        // 【C 修复】与 gc_versions 相同：基线版本必须未提交删除（delete_ts == INVALID_TS）。
+        // 已提交删除的版本对 start_ts >= delete_ts 的活跃读者不可见，以其为基线会把
+        // 更旧的存活版本误删 → 读者 0 行。
         int keep_from = -1;
         for (int i = (int)versions.size() - 1; i >= 0; --i) {
             const auto& ver = versions[i];
-            if (ver.create_ts == INVALID_TS) continue;  // 未提交，跳过
-            if (ver.create_ts < min_ts) { keep_from = i; break; }
+            if (ver.create_ts == INVALID_TS) continue;          // 未提交，跳过
+            if (ver.create_ts >= min_ts) continue;              // 近期提交，跳过
+            if (ver.delete_ts != INVALID_TS) continue;          // 已提交删除，跳过（见上）
+            keep_from = i;
+            break;
         }
         if (keep_from > 0) {
             versions.erase(versions.begin(), versions.begin() + keep_from);
