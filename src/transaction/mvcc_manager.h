@@ -644,13 +644,17 @@ public:
                     // 以及 delete_ts > watermark 的历史层（活跃读者仍可见）必须保留。
                     // 旧逻辑要求"存活版本 create_ts < watermark"作基线才裁剪，热点行
                     // 最新存活层总是比 watermark 新 → 永不满足 → 链长无界增长。
+                    // 从链头向后扫描，找到第一个"不可删"的版本（其与之后所有层全部保留）。
+                    // 与 gc_one_rid 一致（修复3）：逐层独立判断，不因更近层仍可见而连带
+                    // 裁剪更旧层 —— 更旧层的 delete_ts 若同样 > 水位，仍有更老的活跃
+                    // 读者依赖它（点查 0 行的根因）。对齐参考库逐版本 end_ts <= horizon 判定。
                     int keep_from = (int)versions.size();  // 删除 [0, keep_from)
-                    for (int i = (int)versions.size() - 1; i >= 0; --i) {
+                    for (int i = 0; i < (int)versions.size(); ++i) {
                         const auto& ver = versions[i];
                         if (ver.create_ts == INVALID_TS) { keep_from = i; break; }    // 未提交层：保留
-                        if (ver.delete_ts == INVALID_TS) { keep_from = i; continue; } // 最新存活层：保留
+                        if (ver.delete_ts == INVALID_TS) { keep_from = i; break; }    // 最新存活层：保留
                         if (ver.delete_ts > min_active_start_ts) { keep_from = i; break; } // 读者仍可见
-                        // delete_ts <= watermark：对所有活跃读者不可见，可删
+                        // delete_ts <= watermark：对所有活跃读者不可见，可删（继续向后检查更旧层）
                     }
                     if (keep_from > 0) {
                         // 删除 keep_from 之前的所有旧版本
@@ -758,24 +762,39 @@ public:
             return;
         }
 
-        // 【修复2】裁剪规则（对齐参考库 GarbageCollection：直接删除"已提交且已结束
-        // （end_ts <= 水位）"的版本，不要求存活层旧于水位）：
+        // 【修复2+3】裁剪规则（对齐参考库 GarbageCollection / prune_version_chain_locked：
+        // obsolete = begin_committed && end_committed && end_ts != INVALID && end_ts <= horizon，
+        // 逐版本独立删除）：
         // 链上最新一层"存活"（delete_ts == INVALID，当前行身份，必须保留），
         // 其余为历史层（被后续 UPDATE/DELETE 覆盖，delete_ts 已提交）。
         // 历史层可删当且仅当 delete_ts <= min_ts：删除早于所有活跃事务快照，
         // 任意 start_ts >= min_ts 的读者都看不到它。delete_ts > min_ts 的历史层
         // 仍有活跃读者可见，必须保留。未提交层必须保留（写者可能仍在/将提交）。
-        // 旧 keep_from 逻辑要求"存活版本 create_ts < watermark"作基线才裁剪，
-        // 但热点行最新存活层总是比 watermark（最老活跃事务 start_ts）新 → 永不
-        // 满足 → 链长 = 累计写入（版本链只增不减）。本规则只按删除时间戳判断，
-        // 热点行历史层在删除早于水位后立即被回收，链长有界。
+        // 修复2（按删除时间戳判断）：旧逻辑要求"存活版本 create_ts < watermark"作基线，
+        // 但热点行最新存活层总是比 watermark 新 → 永不满足 → 链长 = 累计写入无界增长；
+        // 本规则只按删除时间戳判断，热点行历史层在删除早于水位后立即被回收，链长有界。
+        // 修复3（逐层独立，不连带裁剪）：旧逻辑从链尾逆扫，遇到第一个"仍可见历史层"
+        // 就 break 并把更旧层一并裁掉 —— 当更旧层的 delete_ts 同样 > 水位（存在更老的
+        // 活跃读者，其快照先于该层的删除提交）时，该读者仍可见的版本被误删，沿链向下
+        // 找不到任何 create_ts <= start_ts 的版本 → 点查返回 0 行（云端 warmup NewOrder
+        // stock 点查"期望恰好 1 行"失败的根因）。修复为从链头向后扫描、逐层独立判断，
+        // 不因更近层的可见性而误删更旧层。
+        if (mvcc_debug_on() && (tab_name == "district" || tab_name == "stock")) {
+            std::cerr << "[MD-GC] tab=" << tab_name << " rid=(" << rid.page_no << "," << rid.slot_no
+                      << ") min_ts=" << min_ts << " in=[";
+            for (size_t di = 0; di < versions.size(); ++di) {
+                const auto& dv = versions[di];
+                std::cerr << (di ? "," : "") << "{ct=" << dv.create_ts << ",dt=" << dv.delete_ts << "}";
+            }
+            std::cerr << "]" << std::endl;
+        }
         int keep_from = (int)versions.size();  // 删除 [0, keep_from)
-        for (int i = (int)versions.size() - 1; i >= 0; --i) {
+        for (int i = 0; i < (int)versions.size(); ++i) {
             const auto& ver = versions[i];
-            if (ver.create_ts == INVALID_TS) { keep_from = i; break; }    // 未提交层：保留它及之前
-            if (ver.delete_ts == INVALID_TS) { keep_from = i; continue; } // 最新存活层：保留，继续向前检查历史
-            if (ver.delete_ts > min_ts) { keep_from = i; break; }         // 活跃读者仍可见：保留它及之前
-            // delete_ts <= min_ts：对所有活跃读者不可见，可删（keep_from 留给更前的保留层）
+            if (ver.create_ts == INVALID_TS) { keep_from = i; break; }    // 未提交层：保留它及之后
+            if (ver.delete_ts == INVALID_TS) { keep_from = i; break; }    // 最新存活层：保留它及之后
+            if (ver.delete_ts > min_ts) { keep_from = i; break; }         // 活跃读者仍可见：保留它及之后
+            // delete_ts <= min_ts：对所有活跃读者不可见，可删（继续向后检查更旧层）
         }
         if (keep_from > 0) {
             versions.erase(versions.begin(), versions.begin() + keep_from);
