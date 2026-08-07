@@ -76,6 +76,15 @@ class IndexScanExecutor : public AbstractExecutor {
     // 无兜底路径，无需维护。
     std::set<Rid, RidCompare> emitted_rids_;
     
+    // Part 4（对齐修复）：all_eq 点查的直接键探测模式。绕过范围扫描机制，
+    // 用 ih_->get_value 一次下探到叶并精确匹配（lower_bound + 全键相等校验），
+    // 候选 rid 直接作为索引流（唯一索引通常恰好 1 个；非唯一索引返回全部同键行）。
+    // 消除点查对"两次下探 + 叶链范围扫描 + 空叶/墓碑跳过 + end 钳制"的依赖，
+    // 对齐参考库 get_unique_value/get_value —— 云端 5M 行规模下点查 0 行的主要风险源。
+    bool point_mode_{false};
+    std::vector<Rid> point_rids_;
+    size_t point_idx_{0};
+    
     constexpr static int int_min_ = INT32_MIN;
     constexpr static int int_max_ = INT32_MAX;
     // 下界必须是最负的浮点值：FLT_MIN 是最小正规格化正数，会漏掉负值/0，需用 -FLT_MAX
@@ -321,8 +330,24 @@ class IndexScanExecutor : public AbstractExecutor {
     }
 
     // 把索引流推进到下一条满足谓词且可见的记录，缓存到 pend_idx_*。
+    // point_mode_（all_eq 点查直接键探测）时索引流来自 get_value 的候选 rid 列表；
+    // 否则来自 IxScan 范围扫描流。
     void load_pending_index() {
         pend_idx_valid_ = false;
+        if (point_mode_) {
+            while (point_idx_ < point_rids_.size()) {
+                Rid r = point_rids_[point_idx_++];
+                if (r.page_no < 1) continue;  // 跳过无效Rid
+                auto rec = get_mvcc_record(r);
+                if (rec == nullptr) continue;
+                if (!conds_.empty() && !cmp_conds(rec.get(), conds_)) continue;
+                pend_idx_rid_ = r;
+                pend_idx_rec_ = std::move(rec);
+                pend_idx_valid_ = true;
+                return;
+            }
+            return;
+        }
         while (scan_ != nullptr && !scan_->is_end()) {
             Rid r = scan_->rid();
             scan_->next();
@@ -488,6 +513,11 @@ class IndexScanExecutor : public AbstractExecutor {
         force_extra_scan_ = false;
         fast_path_skipped_ = false;
         emitted_rids_.clear();
+        is_end_ = false;
+        // Part 4：重置直接键探测状态（point mode 的候选列表随本次扫描重新探测）。
+        point_mode_ = false;
+        point_rids_.clear();
+        point_idx_ = 0;
         // SSI: 记录谓词读并检测读端依赖
         if (context_ != nullptr && context_->ssi_mgr_ != nullptr && context_->txn_ != nullptr &&
             is_ssi_level(context_->txn_->get_isolation_level()) && !context_->ssi_no_read_track_) {
@@ -510,6 +540,43 @@ class IndexScanExecutor : public AbstractExecutor {
                                                     AbortReason::SSI_DANGEROUS_STRUCTURE);
                 }
             }
+        }
+
+        // Part 4（对齐修复）：all_eq 点查改直接键探测（对齐参考库 get_unique_value/
+        // get_value）。构建完整索引键（all_eq_ 保证每列恰好一个 OP_EQ 常量条件），
+        // 用 ih_->get_value 一次下探到叶并精确匹配，候选 rid 直接作为索引流，
+        // 不再走"两次下探 + 叶链范围扫描"。键被并发移动/删除时 get_value 返回空 →
+        // 索引流 0 行 → 走 produce_merged 的 Part 3 兜底（重查登记集合 + 补充扫描）。
+        // 每次 beginTuple 重新探测（不做 already_begin_ 缓存），保证快照与索引状态一致。
+        if (all_eq_) {
+            build_extra_records();
+            std::unique_ptr<char[]> exact_key(new char[index_meta_.col_tot_len]);
+            memset(exact_key.get(), 0, index_meta_.col_tot_len);
+            bool complete = true;
+            int key_len = 0;
+            for (size_t i = 0; i < index_meta_.col_num; ++i) {
+                const auto& icol = index_meta_.cols[i];
+                const Condition* eq_cond = nullptr;
+                for (const auto& cond : conds_) {
+                    if (cond.op != OP_EQ || !cond.is_rhs_val) continue;
+                    if (cond.lhs_col.tab_name != tab_name_) continue;
+                    if (cond.lhs_col.col_name == icol.name) { eq_cond = &cond; break; }
+                }
+                if (eq_cond == nullptr || eq_cond->rhs_val.raw == nullptr) { complete = false; break; }
+                memcpy(exact_key.get() + key_len, eq_cond->rhs_val.raw->data, icol.len);
+                key_len += icol.len;
+            }
+            if (complete) {
+                point_mode_ = true;
+                ih_->get_value(exact_key.get(), &point_rids_, context_ ? context_->txn_ : nullptr);
+                already_begin_ = true;
+                // 归并索引流（get_value 候选）与补充记录，发射第一条
+                load_pending_index();
+                produce_merged();
+                return;
+            }
+            // 防御：all_eq_ 已保证键完整；若不完整则退回下方范围扫描路径
+            point_mode_ = false;
         }
 
         if (already_begin_) {

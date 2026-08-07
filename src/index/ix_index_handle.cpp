@@ -408,10 +408,18 @@ bool IxIndexHandle::get_value(const char *key, std::vector<Rid> *result, Transac
     if (!leaf) {
         return false;
     }
-    Rid value;
-    bool found = leaf->leaf_lookup(key, &value);
-    if (found) {
-        result->push_back(value);
+    // 收集目标叶中与该 key 精确相等的全部 rid（对齐参考库 get_value 语义：
+    // 支持非唯一索引下的多行点查；log_recovery 的 redo 循环同样受益）。
+    // 持叶级 Shared latch 期间叶内容稳定，lower_bound + 全键相等校验即可一次下探取全。
+    bool found = false;
+    int pos = leaf->lower_bound(key);
+    while (pos < leaf->get_size() &&
+           ix_compare(leaf->get_key(pos), key, file_hdr_->col_types_, file_hdr_->col_lens_) == 0) {
+        if (result != nullptr) {
+            result->push_back(leaf->get_rid(pos));
+        }
+        found = true;
+        ++pos;
     }
     return found;
 }
