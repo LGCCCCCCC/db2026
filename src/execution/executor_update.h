@@ -228,15 +228,6 @@ class UpdateExecutor : public AbstractExecutor {
                 }
             }
             
-            // MVCC: 先创建新版本（在物理更新与索引维护之前，避免并发读到脏数据）。
-            // 顺序约束：create_version 必须先于后续索引维护 —— 保证版本链尾键恒等于
-            // 索引中该 rid 的当前键（“链尾键比较 = 快照索引历史”的前提）。
-            if (context_ != nullptr && context_->mvcc_mgr_ != nullptr && context_->txn_ != nullptr &&
-                is_mvcc_level(context_->txn_->get_isolation_level())) {
-                context_->mvcc_mgr_->create_version(tab_name_, rid, new_rec,
-                                                     context_->txn_->get_transaction_id());
-            }
-
             // 计算各索引键是否变化：仅对键变化的索引做索引维护。
             // 键未变的索引（TPC-C 的 district/stock 更新只改非索引列）完全不动索引，
             // 避免“删除→插入”窗口（并发索引点查 / UPDATE rid 收集扫描漏行返回 0 行
@@ -252,6 +243,29 @@ class UpdateExecutor : public AbstractExecutor {
                 }
                 idx_changed[ki] = (memcmp(old_keys[ki].get(), new_key, index.col_tot_len) != 0) ? 1 : 0;
                 delete[] new_key;
+            }
+            // 【主修复】键不变的 UPDATE 不登记 dirty_rids_（register_dirty=false）。
+            // 补充扫描（get_visible_updated_records）只为“键被并发 UPDATE 移动”的行服务：
+            // 键不变的行索引条目未动，索引流用原键仍可定位该 rid 并还原快照版本，
+            // 补充扫描对它们永不产出结果（build_extra_records 的 key_differs 比较已证实）。
+            // 而 TPC-C 全部 UPDATE（stock/district/customer/warehouse/order_line）键均不变，
+            // 无条件登记会让 dirty 集合 = warmup 累计 UPDATE 行数、单调膨胀且 sweep 清不掉
+            // （chain_all_settled_before 判据在持续并发下永不满足），使每次 IndexScan（含
+            // ORDER BY/COUNT 等非 all_eq 查询）都做 O(全表 dirty 集合) 的补充扫描 ——
+            // 云端 Payment EXEC_BATCH 60s 超时的根因。键变化的 UPDATE 仍登记，语义不变。
+            bool any_idx_changed = false;
+            for (size_t ki = 0; ki < tab_.indexes.size(); ++ki) {
+                if (idx_changed[ki]) { any_idx_changed = true; break; }
+            }
+
+            // MVCC: 先创建新版本（在物理更新与索引维护之前，避免并发读到脏数据）。
+            // 顺序约束：create_version 必须先于后续索引维护 —— 保证版本链尾键恒等于
+            // 索引中该 rid 的当前键（“链尾键比较 = 快照索引历史”的前提）。
+            if (context_ != nullptr && context_->mvcc_mgr_ != nullptr && context_->txn_ != nullptr &&
+                is_mvcc_level(context_->txn_->get_isolation_level())) {
+                context_->mvcc_mgr_->create_version(tab_name_, rid, new_rec,
+                                                     context_->txn_->get_transaction_id(),
+                                                     any_idx_changed);
             }
 
             // 键变化索引维护采用“先插入新键 → 更新堆 → 删除旧键”（对齐参考实现）：
