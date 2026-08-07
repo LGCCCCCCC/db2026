@@ -336,10 +336,26 @@ public:
             std::cerr << "] old=" << (old_data != nullptr ? "Y" : "N") << std::endl;
         }
 
-        // 实时检查活跃性（排除正在 aborting 的事务）
+        // 活跃性判定（局部快照，延迟到第一次需要时在 latch_ 下取一次）：
+        // 链上存在"未提交创建/删除标记"时，作者活跃与否决定冲突/跳过。
+        // 一次 mark_delete 内至多取一次快照（O(活跃事务数) 拷贝），循环内 O(1) 判定，
+        // 把原"每层版本 × 2 次全局 latch_"降为常数次，消除热点长链下的全局锁竞争。
+        // 语义等价性：版本作者在创建版本前必已注册活跃（begin 先 add_active 后执行 SQL），
+        // 故快照拷贝时刻仍活跃/aborting 的作者必被快照包含；作者结束（commit 发布版本
+        // 时间戳 / abort 清理版本）后才从集合移除，此时其版本已带有效时间戳或已被清理，
+        // 不再走到活跃判定分支。快照只会比实时"更保守"（把已结束者视为活跃），
+        // 不会漏检仍在写入的活跃作者 → 写写冲突语义不变。
+        bool liveness_snapshot_taken = false;
+        std::set<txn_id_t> active_snapshot;
+        std::set<txn_id_t> aborting_snapshot;
         auto is_active_realtime = [&](txn_id_t tid) -> bool {
-            std::lock_guard<std::mutex> al(latch_);
-            return active_txns_.count(tid) > 0 && aborting_txns_.count(tid) == 0;
+            if (!liveness_snapshot_taken) {
+                std::lock_guard<std::mutex> al(latch_);
+                active_snapshot = active_txns_;
+                aborting_snapshot = aborting_txns_;
+                liveness_snapshot_taken = true;
+            }
+            return active_snapshot.count(tid) > 0 && aborting_snapshot.count(tid) == 0;
         };
 
         if (versions.empty()) {
@@ -464,13 +480,30 @@ public:
         if (versions.empty()) return true;
 
         // 检查版本链中是否有其他活跃事务的 DELETE 标记
+        // 活跃性判定用延迟局部快照（同 mark_delete）：循环内不再每层拿全局 latch_，
+        // 至多取一次快照。aborting_txns_.insert 是写操作，仍需在 latch_ 下执行。
+        bool liveness_snapshot_taken = false;
+        std::set<txn_id_t> active_snapshot;
+        std::set<txn_id_t> aborting_snapshot;
+        auto snapshot_active = [&](txn_id_t tid) -> bool {
+            if (!liveness_snapshot_taken) {
+                std::lock_guard<std::mutex> al(latch_);
+                active_snapshot = active_txns_;
+                aborting_snapshot = aborting_txns_;
+                liveness_snapshot_taken = true;
+            }
+            return active_snapshot.count(tid) > 0 && aborting_snapshot.count(tid) == 0;
+        };
+        auto mark_self_aborting = [&]() {
+            std::lock_guard<std::mutex> al(latch_);
+            aborting_txns_.insert(txn_id);
+        };
         for (int i = (int)versions.size() - 1; i >= 0; i--) {
             auto& ver = versions[i];
             if (ver.deleted_by != INVALID_TXN_ID && ver.deleted_by != txn_id) {
                 // 检查删除者是否仍活跃（排除正在 aborting 的事务）
-                std::lock_guard<std::mutex> al(latch_);
-                if (active_txns_.count(ver.deleted_by) && aborting_txns_.count(ver.deleted_by) == 0) {
-                    aborting_txns_.insert(txn_id);  // 立即标记自己 aborting，避免交叉冲突双 abort
+                if (snapshot_active(ver.deleted_by)) {
+                    mark_self_aborting();  // 立即标记自己 aborting，避免交叉冲突双 abort
                     return false;  // 其他活跃事务正在删除此位置 → 冲突
                 }
             }
@@ -478,9 +511,8 @@ public:
             if (ver.created_by != INVALID_TXN_ID && ver.created_by != txn_id) {
                 if (ver.create_ts == INVALID_TS) {
                     // 未提交的创建 → 检查是否活跃（排除正在 aborting 的事务）
-                    std::lock_guard<std::mutex> al(latch_);
-                    if (active_txns_.count(ver.created_by) && aborting_txns_.count(ver.created_by) == 0) {
-                        aborting_txns_.insert(txn_id);  // 立即标记自己 aborting，避免交叉冲突双 abort
+                    if (snapshot_active(ver.created_by)) {
+                        mark_self_aborting();  // 立即标记自己 aborting，避免交叉冲突双 abort
                         return false;  // 其他活跃事务在此位置有未提交写入 → 冲突
                     }
                 }
