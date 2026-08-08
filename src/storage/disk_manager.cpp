@@ -28,16 +28,21 @@ DiskManager::DiskManager() { memset(fd2pageno_, 0, MAX_FD * (sizeof(std::atomic<
  * @param {int} num_bytes 要写入磁盘的数据大小
  */
 void DiskManager::write_page(int fd, page_id_t page_no, const char *offset, int num_bytes) {
-    // Todo:
-    // 1.lseek()定位到文件头，通过(fd,page_no)可以定位指定页面及其在磁盘文件中的偏移量
-    // 2.调用write()函数
-    // 注意write返回值与num_bytes不等时 throw InternalError("DiskManager::write_page Error");
+    // 使用 pwrite 而非 lseek+write：偏移量作为参数由内核原子定位，
+    // 避免并发线程（BPM 不同帧驱逐/落盘）交错执行 lseek/write 导致
+    // 数据写入错误的页偏移（页面内容静默损坏 → 点查 0 行的候选根因）。
+    // 对齐参考库 rmdb-newwww 的 write_page 实现。
     off_t file_offset = static_cast<off_t>(page_no) * PAGE_SIZE;
-    if (lseek(fd, file_offset, SEEK_SET) == -1) {
-        throw UnixError();
-    }
-    ssize_t bytes_written = write(fd, offset, num_bytes);
-    if (bytes_written != num_bytes) {
+    int written = 0;
+    while (written < num_bytes) {
+        ssize_t bytes_written = pwrite(fd, offset + written, num_bytes - written, file_offset + written);
+        if (bytes_written > 0) {
+            written += static_cast<int>(bytes_written);
+            continue;
+        }
+        if (bytes_written < 0 && errno == EINTR) {
+            continue;
+        }
         throw InternalError("DiskManager::write_page Error");
     }
 }
@@ -50,29 +55,34 @@ void DiskManager::write_page(int fd, page_id_t page_no, const char *offset, int 
  * @param {int} num_bytes 读取的数据量大小
  */
 void DiskManager::read_page(int fd, page_id_t page_no, char *offset, int num_bytes) {
-    // Todo:
-    // 1.lseek()定位到文件头，通过(fd,page_no)可以定位指定页面及其在磁盘文件中的偏移量
-    // 2.调用read()函数
-    // 注意read返回值与num_bytes不等时，throw InternalError("DiskManager::read_page Error");
+    // 使用 pread 而非 lseek+read：偏移量作为参数由内核原子定位，
+    // 避免并发线程交错执行 lseek/read 读到错误的页偏移。对齐参考库。
     off_t file_offset = static_cast<off_t>(page_no) * PAGE_SIZE;
-    if (lseek(fd, file_offset, SEEK_SET) == -1) {
+    int total = 0;
+    while (total < num_bytes) {
+        ssize_t bytes_read = pread(fd, offset + total, num_bytes - total, file_offset + total);
+        if (bytes_read > 0) {
+            total += static_cast<int>(bytes_read);
+            continue;
+        }
+        if (bytes_read == 0) {
+            break;
+        }
+        if (bytes_read < 0 && errno == EINTR) {
+            continue;
+        }
         throw UnixError();
     }
-    ssize_t bytes_read = read(fd, offset, num_bytes);
-    if (bytes_read < 0) {
-        throw UnixError();
-    }
-    if (bytes_read < num_bytes) {
+    if (total < num_bytes) {
         // 两种情况：
-        //   1) bytes_read == 0：页面位于物理文件末尾之后（该页从未写入过数据）；
-        //   2) 0 < bytes_read < num_bytes：页面"部分存在"（文件大小恰好落在该页中间，
+        //   1) total == 0：页面位于物理文件末尾之后（该页从未写入过数据）；
+        //   2) 0 < total < num_bytes：页面"部分存在"（文件大小恰好落在该页中间，
         //      如整页写入只完成了一部分便崩溃）。
         // 二者都按稀疏文件语义把缺失部分补零返回，而不是抛异常。崩溃恢复时会遇到
         // "文件头声称页面存在、但数据未落盘"的页面（如崩溃前刚分配、尚未刷盘的新页），
         // 此时全零页是唯一合理的内容——redo 读取后按 bitmap 全空判断该 slot 空闲并
         // 重新插入记录（自愈），避免整条 INSERT 日志被外层 catch 吞掉导致已提交行永久丢失。
-        memset(offset + bytes_read, 0, num_bytes - bytes_read);
-        return;
+        memset(offset + total, 0, num_bytes - total);
     }
 }
 

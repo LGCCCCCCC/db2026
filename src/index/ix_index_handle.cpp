@@ -408,18 +408,43 @@ bool IxIndexHandle::get_value(const char *key, std::vector<Rid> *result, Transac
     if (!leaf) {
         return false;
     }
-    // 收集目标叶中与该 key 精确相等的全部 rid（对齐参考库 get_value 语义：
-    // 支持非唯一索引下的多行点查；log_recovery 的 redo 循环同样受益）。
-    // 持叶级 Shared latch 期间叶内容稳定，lower_bound + 全键相等校验即可一次下探取全。
+    // 收集目标叶及其右邻叶中与该 key 精确相等的全部 rid（对齐参考库 get_value
+    // 语义：非唯一索引下同一 key 可能因分裂/重分配分布在相邻两叶，只扫单叶会漏行）。
+    // 持叶级 Shared latch 期间叶内容稳定，lower_bound + 全键相等校验即可定位。
     bool found = false;
-    int pos = leaf->lower_bound(key);
-    while (pos < leaf->get_size() &&
-           ix_compare(leaf->get_key(pos), key, file_hdr_->col_types_, file_hdr_->col_lens_) == 0) {
-        if (result != nullptr) {
-            result->push_back(leaf->get_rid(pos));
+    while (true) {
+        // 跳过墓碑/空叶（防御：并发分裂留下的中间态）
+        while (leaf && (leaf->is_tombstone() || leaf->get_size() == 0)) {
+            page_id_t next_page_no = safe_next_leaf(leaf.get());
+            if (next_page_no == IX_NO_PAGE || next_page_no == IX_LEAF_HEADER_PAGE) {
+                return found;
+            }
+            leaf.reset();
+            leaf = fetch_node_guard(next_page_no, LatchMode::Shared);
         }
-        found = true;
-        ++pos;
+        if (!leaf) {
+            return found;
+        }
+        int pos = leaf->lower_bound(key);
+        while (pos < leaf->get_size() &&
+               ix_compare(leaf->get_key(pos), key, file_hdr_->col_types_, file_hdr_->col_lens_) == 0) {
+            if (result != nullptr) {
+                result->push_back(leaf->get_rid(pos));
+            }
+            found = true;
+            ++pos;
+        }
+        // 若本叶还有更大 key（pos 未到 size），则后续叶的 key 只会更大，无需继续
+        if (pos < leaf->get_size()) {
+            break;
+        }
+        // 本叶已扫到末尾：若同 key 条目可能延伸到右邻叶，则继续沿右链收集
+        page_id_t next_page_no = safe_next_leaf(leaf.get());
+        if (next_page_no == IX_NO_PAGE || next_page_no == IX_LEAF_HEADER_PAGE) {
+            break;
+        }
+        leaf.reset();
+        leaf = fetch_node_guard(next_page_no, LatchMode::Shared);
     }
     return found;
 }
@@ -581,13 +606,18 @@ page_id_t IxIndexHandle::insert_entry(const char *key, const Rid &value, Transac
     leaf->insert(key, value);
     leaf.mark_dirty();
     page_id_t target_page_no = leaf->get_page_no();
-    // 节点满则分裂并向上传播
+    // 节点满则分裂并向上传播；否则若新 key 插入叶首（成为该叶最小 key），
+    // 父节点中指向该叶的分隔键过时，需沿父链维护（对齐参考库 insert_entry 的
+    // else-if maintain_parent 分支）。缺此维护时从根导航 internal_lookup 会
+    // 进入错误子树 → 点查 miss 返回 0 行。
     if (leaf->get_size() >= leaf->get_max_size()) {
         IxNodeHandleGuard new_leaf = split(leaf);
         if (ix_compare(key, new_leaf->get_key(0), file_hdr_->col_types_, file_hdr_->col_lens_) >= 0) {
             target_page_no = new_leaf->get_page_no();
         }
         insert_into_parent(leaf, new_leaf->get_key(0), new_leaf, transaction, &ancestors);
+    } else if (leaf->lower_bound(key) == 0) {
+        maintain_parent(&leaf.get());
     }
     return target_page_no;
 }
@@ -1239,5 +1269,44 @@ void IxIndexHandle::maintain_child(IxNodeHandle *node, int child_idx) {
         IxNodeHandleGuard child = fetch_node_guard(child_page_no, LatchMode::None);
         child->set_parent_page_no(node->get_page_no());
         child.mark_dirty();
+    }
+}
+
+/**
+ * @brief 从 node 开始沿父链向上更新父节点的分隔键（对齐参考库 maintain_parent 语义）
+ *
+ * node 的首 key 发生变化（新键插入叶首 / 删除后叶首键变大）时，父节点中指向该
+ * child 的 key 必须同步更新，否则从根导航 internal_lookup 可能进入错误子树
+ * （父分隔键过时 → 点查 miss 返回 0 行）。逐层上抛直到根或 key 已一致。
+ * 调用方必须已持有树 unique_lock（写路径）。内部节点第 0 个 key 是占位符，
+ * 但其值仍代表首孩子的首 key，上抛时以此继续，保证链路完整。
+ */
+void IxIndexHandle::maintain_parent(IxNodeHandle *node) {
+    if (node->get_size() == 0) {
+        return;
+    }
+    page_id_t curr_page_no = node->get_page_no();
+    page_id_t parent_page_no = node->get_parent_page_no();
+    std::vector<char> first_key(file_hdr_->col_tot_len_);
+    memcpy(first_key.data(), node->get_key(0), file_hdr_->col_tot_len_);
+
+    while (parent_page_no != IX_NO_PAGE) {
+        IxNodeHandleGuard parent = fetch_node_guard(parent_page_no, LatchMode::Exclusive);
+        if (!parent) {
+            break;
+        }
+        int rank = parent->find_child_index(curr_page_no);
+        if (rank < 0) {
+            break;
+        }
+        char *parent_key = parent->get_key(rank);
+        if (memcmp(parent_key, first_key.data(), file_hdr_->col_tot_len_) == 0) {
+            break;
+        }
+        memcpy(parent_key, first_key.data(), file_hdr_->col_tot_len_);
+        parent.mark_dirty();
+        curr_page_no = parent->get_page_no();
+        parent_page_no = parent->get_parent_page_no();
+        memcpy(first_key.data(), parent->get_key(0), file_hdr_->col_tot_len_);
     }
 }

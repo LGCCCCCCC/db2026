@@ -442,4 +442,12 @@ class IxIndexHandle {
 
     // 将node的第child_idx个孩子结点的父节点置为node（内部节点分裂后维护）
     void maintain_child(IxNodeHandle *node, int child_idx);
+
+    // 从 node 开始沿父链向上更新父节点的分隔键（对齐参考库 maintain_parent 语义）：
+    // node 的首 key 发生变化（新键插入叶首 / 删除后叶首键变大）时，父节点中指向该
+    // child 的 key 必须同步更新，否则从根导航 internal_lookup 可能进入错误子树
+    // （父分隔键过时 → 点查 miss 返回 0 行）。逐层上抛直到根或 key 已一致。
+    // 调用方必须已持有树 unique_lock（写路径）。内部节点第 0 个 key 是占位符，
+    // 但其值仍代表首孩子的首 key，上抛时以此继续，保证链路完整。
+    void maintain_parent(IxNodeHandle *node);
 };
