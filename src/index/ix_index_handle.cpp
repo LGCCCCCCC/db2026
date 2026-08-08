@@ -783,6 +783,64 @@ bool IxIndexHandle::delete_entry(const char *key, Transaction *transaction) {
 }
 
 /**
+ * @brief 按 (key, rid) 精确删除B+树中的键值对（对齐参考库 rmdb-newwww）
+ * @param key 要删除的key值
+ * @param value 要删除条目的 rid（非唯一索引下同 key 有多条时必须精确匹配）
+ * @param transaction 事务指针（保留，未使用）
+ *
+ * 从 key 所在的叶开始沿右链扫描所有与 key 相等的条目，删除 rid 精确匹配者。
+ * 与 key-only delete_entry 的区别：回滚路径（abort INSERT/唯一冲突/键变化
+ * UPDATE 删旧键/DELETE）必须删除"本行自己的条目"——若只按 key 删会误删同
+ * key 的其他物理行条目（并发点查漏行 / 返回错误 rid 的根因）。B1b 语义一致：
+ * 只删叶内条目，不做节点合并/回收，空叶保留在链上。
+ */
+bool IxIndexHandle::delete_entry(const char *key, const Rid &value, Transaction *transaction) {
+    (void)transaction;
+    std::unique_lock<std::shared_mutex> guard(root_latch_);  // 写路径：排他，RAII 异常安全释放
+    std::vector<page_id_t> ancestors;
+    IxNodeHandleGuard leaf = find_leaf_page_for_write(key, &ancestors);
+    if (!leaf) {
+        return false;
+    }
+    assert(leaf.latch_mode() == LatchMode::Exclusive);
+    int chain_steps = 0;
+    while (true) {
+        if (++chain_steps > 4096) {
+            throw InternalError("IxIndexHandle::delete_entry(key,rid): leaf chain exceeded max steps (corrupted tree)");
+        }
+        int pos = leaf->lower_bound(key);
+        while (pos < leaf->get_size()) {
+            if (ix_compare(leaf->get_key(pos), key, file_hdr_->col_types_, file_hdr_->col_lens_) != 0) {
+                break;  // 本叶后续键均大于 key：需沿右链继续检查
+            }
+            Rid rid = leaf->get_rid(pos);
+            if (rid.page_no == value.page_no && rid.slot_no == value.slot_no) {
+                leaf->erase_pair(pos);
+                leaf.mark_dirty();
+                return true;
+            }
+            ++pos;
+        }
+        // 沿右链推进：跳过空叶/墓碑叶（与 IxScan 遍历语义一致）
+        page_id_t next = leaf->get_next_leaf();
+        if (next == IX_LEAF_HEADER_PAGE || next == IX_NO_PAGE) {
+            break;
+        }
+        IxNodeHandleGuard next_leaf = fetch_next_live_leaf(next, LatchMode::Exclusive);
+        if (!next_leaf) {
+            break;
+        }
+        // 右叶最小键已大于 key ⇒ 后续叶不可能再命中（叶链键单调不减）
+        if (next_leaf->get_size() > 0 &&
+            ix_compare(next_leaf->get_key(0), key, file_hdr_->col_types_, file_hdr_->col_lens_) > 0) {
+            break;
+        }
+        leaf = std::move(next_leaf);
+    }
+    return false;
+}
+
+/**
  * @brief 读取文件头 root_page_（读路径用，短暂持 shared_lock）
  */
 page_id_t IxIndexHandle::root_page_no() const {

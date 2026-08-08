@@ -366,7 +366,7 @@ void QlManager::run_load(std::shared_ptr<LoadPlan> plan, Context *context, txn_i
                         memcpy(rb_key + rb_offset, rec.data + rb_index->cols[m].offset, rb_index->cols[m].len);
                         rb_offset += rb_index->cols[m].len;
                     }
-                    rb_ih->delete_entry(rb_key, context->txn_);
+                    rb_ih->delete_entry(rb_key, rid, context->txn_);
                     delete[] rb_key;
                 }
                 throw InternalError("LOAD: duplicate key violates unique index constraint at line " +

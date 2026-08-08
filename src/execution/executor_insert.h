@@ -116,7 +116,7 @@ class InsertExecutor : public AbstractExecutor {
                         memcpy(rollback_key + rollback_offset, rec.data + rollback_index.cols[m].offset, rollback_index.cols[m].len);
                         rollback_offset += rollback_index.cols[m].len;
                     }
-                    rollback_ih->delete_entry(rollback_key, context_->txn_);
+                    rollback_ih->delete_entry(rollback_key, rid_, context_->txn_);
                     delete[] rollback_key;
                 }
                 throw InternalError("Duplicate key violates unique index constraint");
@@ -141,7 +141,7 @@ class InsertExecutor : public AbstractExecutor {
                         memcpy(key + offset, rec.data + index.cols[j].offset, index.cols[j].len);
                         offset += index.cols[j].len;
                     }
-                    ih->delete_entry(key, context_->txn_);
+                    ih->delete_entry(key, rid_, context_->txn_);
                     delete[] key;
                 }
                 fh_->delete_record(rid_, context_);

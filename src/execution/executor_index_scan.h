@@ -549,13 +549,17 @@ class IndexScanExecutor : public AbstractExecutor {
                     point_rows_.emplace_back(rid, std::move(rec));
                 }
 
-                // fallback：本表存在未稳定登记（并发删除/改键）时，按键级集合精确补漏。
+                // fallback：每次点查无条件执行键级补漏（对齐参考库 rmdb-newwww 的
+                // visible_index_records —— 每个查询无条件收集 deleted/changed 键）。
                 // 对应参考库 table_deleted_version_keys_ / table_changed_col_version_keys_
                 // 的 rid 级 fallback，消除"旧键已摘、get_value 0 命中"的漏读窗口；
                 // 同 rid 去重（seen）保证每个 rid 只发射一次，不破坏"点查恰好 1 行"。
+                // 不做 table_has_unsettled_entries 门控：门控依赖 sweep 的"稳定即清除"
+                // 判据，理论上存在"登记集合被提前清除但索引条目已缺失"的时序窗口，
+                // 无条件补漏让点查对索引/登记集合的任何不一致都自愈（TPC-C 下查询
+                // 引用的索引列从不被 UPDATE，各列集合为空，成本仅为 64 分片锁探测）。
                 if (context_ != nullptr && context_->mvcc_mgr_ != nullptr && context_->txn_ != nullptr &&
-                    is_mvcc_level(context_->txn_->get_isolation_level()) &&
-                    context_->mvcc_mgr_->table_has_unsettled_entries(tab_name_)) {
+                    is_mvcc_level(context_->txn_->get_isolation_level())) {
                     auto& cols_ref = cols_;
                     auto& conds_ref = conds_;
                     std::function<bool(const char*)> rec_matcher =

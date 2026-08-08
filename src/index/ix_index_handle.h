@@ -369,6 +369,13 @@ class IxIndexHandle {
     // for delete
     bool delete_entry(const char *key, Transaction *transaction);
 
+    // 按 (key, rid) 精确删除：非唯一索引下同 key 可能跨叶/叶内多处存在，
+    // 回滚（abort / 唯一冲突 / 键变化 UPDATE 删旧键）路径必须按 rid 精确恢复，
+    // 否则 key-only 删除会误删其他物理行的索引条目（对齐参考库 rmdb-newwww 的
+    // delete_entry(key, value, txn)）。TPC-C 虽全为数据内唯一键，但非唯一辅助索引
+    // （如 order 的 (o_w_id,o_d_id,o_c_id)）与一般场景依赖此语义。
+    bool delete_entry(const char *key, const Rid &value, Transaction *transaction);
+
     Iid lower_bound(const char *key);
 
     Iid upper_bound(const char *key);

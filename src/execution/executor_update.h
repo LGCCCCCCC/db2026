@@ -297,7 +297,7 @@ class UpdateExecutor : public AbstractExecutor {
                             memcpy(rb_key + rb_offset, new_rec.data + rollback_index.cols[m].offset, rollback_index.cols[m].len);
                             rb_offset += rollback_index.cols[m].len;
                         }
-                        r_ih->delete_entry(rb_key, context_->txn_);
+                        r_ih->delete_entry(rb_key, rid, context_->txn_);
                         delete[] rb_key;
                     }
                     throw InternalError("Duplicate key violates unique index constraint");
@@ -354,7 +354,7 @@ class UpdateExecutor : public AbstractExecutor {
                 if (!idx_changed[ki]) continue;
                 auto &index = tab_.indexes[ki];
                 auto ih = sm_manager_->ihs_.at(sm_manager_->get_ix_manager()->get_index_name(tab_name_, index.cols)).get();
-                ih->delete_entry(old_keys[ki].get(), context_->txn_);
+                ih->delete_entry(old_keys[ki].get(), rid, context_->txn_);
             }
             
             // WAL: 写UPDATE日志（commit时统一刷盘）

@@ -212,7 +212,7 @@ void TransactionManager::abort(Transaction * txn, LogManager *log_manager) {
                         memcpy(key + offset, rec->data + index.cols[i].offset, index.cols[i].len);
                         offset += index.cols[i].len;
                     }
-                    ih->delete_entry(key, nullptr);
+                    ih->delete_entry(key, rid, nullptr);
                     delete[] key;
                 }
                 
@@ -291,7 +291,7 @@ void TransactionManager::abort(Transaction * txn, LogManager *log_manager) {
                     if (idx_changed[ki]) {
                         auto ih = sm_manager_->ihs_.at(
                             sm_manager_->get_ix_manager()->get_index_name(tab_name, index.cols)).get();
-                        ih->delete_entry(cur_key, nullptr);
+                        ih->delete_entry(cur_key, rid, nullptr);
                     }
                     delete[] cur_key;
                     delete[] old_key;
