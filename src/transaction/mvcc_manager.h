@@ -840,8 +840,17 @@ public:
     }
 
     // 触发 GC（防重入，对齐参考 try_to_lock 语义）：
-    // 回收 commit_ts <= watermark 的退役批次，每条退役 rid 做单链截断。
-    // 只处理退役条目，不再全量扫描版本链 → 每次 commit 的 GC 代价 O(本事务版本数)。
+    // 回收退役条目，每条退役 rid 做单链截断。只处理退役条目，不再全量扫描版本链
+    // → 每次 commit 的 GC 代价 O(本事务版本数)。
+    //
+    // 【P1】不再按"批次 commit_ts <= watermark"门控出队。批次的 commit_ts 只是登记
+    // 顺序，是否可回收完全由 gc_one_rid 的逐层判定（delete_ts <= watermark）保守决定
+    // —— 仅删除"删除时间早于所有活跃读者快照"的历史层，可见性零变化。这样即使
+    // watermark 被长事务短暂钉死，删除时间已落定的历史层也能被持续回收，版本链长度
+    // 有界（≈ 自 watermark 以来仍存活的层数，而非登记以来全部写入层数）。
+    // 【P1】未删净（链上仍有 delete_ts > watermark 的已提交删除层）的条目放入
+    // retry_pending_，下次 GC 优先重试（对齐参考库 GarbageCollection 的候选重试语义：
+    // 候选保留在队列中，直至 prune_version_chain 返回"链已清理干净"才移除）。
     void gc_retired_versions() {
         bool expected = false;
         if (!gc_running_.compare_exchange_strong(expected, true)) return;
@@ -856,44 +865,66 @@ public:
             watermark = std::numeric_limits<timestamp_t>::max();
         }
 
-        // 取出 commit_ts <= watermark 的退役批次（只持队列锁，不嵌套分片锁）。
+        // 取出待处理的 rid（只持队列锁，不嵌套分片锁）。
         // 【单次回收上限】watermark 长期钉死时退役队列会积累数十万条目；若一次
         // 全部回收，触发本次 GC 的连接会长时间卡在链截断上 → 该连接 EXEC_BATCH
         // 60s 超时。按批限量（对齐参考实现 kRetiredTupleGcBatchLimit=4096 的节流
         // 语义），剩余条目留待后续 commit 继续回收，单次 GC 开销有限。
         constexpr size_t kMaxRidsPerGc = 2048;
-        std::vector<std::vector<std::pair<std::string, Rid>>> ready;
-        size_t total = 0;
+        std::vector<std::pair<std::string, Rid>> ready;
         {
             std::lock_guard<std::mutex> lock(retired_latch_);
+            size_t total = 0;
+            // 先处理上一轮未删净的重试条目（watermark 可能已推进，现在可回收）
+            while (!retry_pending_.empty() && total < kMaxRidsPerGc) {
+                ready.push_back(std::move(retry_pending_.back()));
+                retry_pending_.pop_back();
+                ++total;
+            }
             auto it = retired_versions_.begin();
-            while (it != retired_versions_.end() && it->first <= watermark) {
-                ready.push_back(std::move(it->second));
-                total += ready.back().size();
-                it = retired_versions_.erase(it);
+            while (it != retired_versions_.end()) {
+                auto& bucket = it->second;
+                while (!bucket.empty() && total < kMaxRidsPerGc) {
+                    ready.push_back(std::move(bucket.back()));
+                    bucket.pop_back();
+                    ++total;
+                }
+                if (bucket.empty()) {
+                    it = retired_versions_.erase(it);
+                } else {
+                    ++it;  // 本批次预算耗尽，其余条目留待下次
+                }
                 if (total >= kMaxRidsPerGc) break;
             }
         }
 
-        for (auto& rids : ready) {
-            for (const auto& entry : rids) {
-                gc_one_rid(entry.first, entry.second, watermark);
+        std::vector<std::pair<std::string, Rid>> retry;
+        for (const auto& entry : ready) {
+            if (!gc_one_rid(entry.first, entry.second, watermark)) {
+                retry.push_back(entry);
             }
+        }
+        if (!retry.empty()) {
+            std::lock_guard<std::mutex> lock(retired_latch_);
+            retry_pending_.insert(retry_pending_.end(), retry.begin(), retry.end());
         }
     }
 
-    // 单 rid 版本链截断（复用 gc_versions 的 keep_from 逻辑，仅处理目标 rid）
-    void gc_one_rid(const std::string& tab_name, const Rid& rid, timestamp_t min_ts) {
+    // 单 rid 版本链截断（复用 gc_versions 的 keep_from 逻辑，仅处理目标 rid）。
+    // 返回 true：链已清理干净 / 剩余层无需再试（未提交层、最新存活层在被删除时
+    // 会由删除事务重新登记退役）；返回 false：剩余链仍含"已提交删除但删除时间晚于
+    // min_ts"的历史层，watermark 推进后仍可回收 → 调用方应重新入队重试。
+    bool gc_one_rid(const std::string& tab_name, const Rid& rid, timestamp_t min_ts) {
         auto& shard = shards_[shard_for(tab_name, rid)];
         std::lock_guard<std::mutex> lock(shard.latch);
         auto tab_it = shard.store.find(tab_name);
-        if (tab_it == shard.store.end()) return;
+        if (tab_it == shard.store.end()) return true;
         auto rid_it = tab_it->second.find(rid);
-        if (rid_it == tab_it->second.end()) return;
+        if (rid_it == tab_it->second.end()) return true;
         auto& versions = rid_it->second;
         if (versions.empty()) {
             tab_it->second.erase(rid_it);
-            return;
+            return true;
         }
 
         // 【修复2+3】裁剪规则（对齐参考库 GarbageCollection / prune_version_chain_locked：
@@ -947,7 +978,19 @@ public:
         }
         if (versions.empty()) {
             tab_it->second.erase(rid_it);
+            return true;
         }
+
+        // 剩余链若仍含"已提交删除"的历史层（create_ts/delete_ts 均已落定，但删除
+        // 时间晚于 min_ts，watermark 推进后仍可回收）→ 返回 false 由调用方重试。
+        // 只剩"未提交层 / 最新存活层"时无需重试：它们被删除时，删除事务的 commit
+        // 会重新把该 rid 登记退役，届时自然进入 GC 处理。
+        for (const auto& ver : versions) {
+            if (ver.create_ts != INVALID_TS && ver.delete_ts != INVALID_TS) {
+                return false;
+            }
+        }
+        return true;
     }
 
     // ========== 未稳定登记集合的水位化收敛（Part 1，修复 A）==========
@@ -1724,6 +1767,10 @@ private:
     // retired_latch_ 只保护队列本身，与分片锁/反向索引锁从不嵌套。
     mutable std::mutex retired_latch_;
     std::map<timestamp_t, std::vector<std::pair<std::string, Rid>>> retired_versions_;
+    // P1：上一轮 GC 未删净（delete_ts > watermark）的退役 rid，下次 GC 优先重试。
+    // 受 retired_latch_ 保护；重试条目在 watermark 推进后即可回收，保证"批次出队即
+    // 消失"后链上已提交删除层仍能被后续 GC 覆盖（对齐参考库候选重试语义）。
+    std::vector<std::pair<std::string, Rid>> retry_pending_;
     std::atomic<bool> gc_running_{false};   // GC 防重入（对齐参考 try_to_lock）
 
     // ========== 未稳定登记集合的水位化收敛（Part 1/2，修复 A）==========
