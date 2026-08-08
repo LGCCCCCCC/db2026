@@ -34,10 +34,11 @@ namespace wire {
 static IntentManager g_intent_manager;
 
 // 写意向获取超时（真 No-Wait，对齐 rmdb-guan-final_2 的 try_acquire_write_intents：
-// 冲突立即抛 DEADLOCK_PREVENTION，零 SQL 执行代价）。意向随事务持有到
-// commit/abort 才释放，因此热点 key 的持有期 ≈ 单个事务的临界区（执行 + 组提交
-// 摊薄的 fdatasync）。后到者不做任何等待，超时=0 即"key 被他人持有 → 立即失败"，
-// tester 立即重试（重试走 P1 plan 缓存，零 parse 零 plan）。
+// 冲突立即抛 DEADLOCK_PREVENTION，零 SQL 执行代价）。意向自首个写 batch 获取后，
+// 事务收尾批内在最后一个写操作后提前释放（P2a），使热点 key 的持有期 ≈ 单个事务
+// 的"执行 + 组提交摊薄的 fdatasync"临界区；正确性由 MVCC mark_delete 兜底（未提交
+// 层仍在版本链上，后到者照样冲突）。后到者不做任何等待，超时=0 即"key 被他人持有
+// → 立即失败"，tester 立即重试（重试走 P1 plan 缓存，零 parse 零 plan）。
 // 为什么从 50ms 改为 0ms（第六轮，云端 Payment p50 = 33s 的根因）：
 //   - 50ms 死等 × 无限重试 = 每次成功累计 660 次 × 50ms ≈ 33s 级端到端延迟；
 //   - 0ms 把失败成本压到"一次 RTT + 零 SQL"，热点 key 高并发下与参考实现一致，
@@ -56,6 +57,17 @@ static bool g_wire_debug = []() {
 // 每次事务 abort 输出一行 [ABORT-STATS] reason=xxx，供并发回归定位写冲突热点。
 static bool g_abort_stats = []() {
     const char *e = std::getenv("RMDB_ABORT_STATS");
+    return e != nullptr && e[0] != '0';
+}();
+
+// P2b（对照测试开关，默认关）：RMDB_INTENT_BATCH_RELEASE=1 时，写意向在【每个
+// batch 的最后一个写操作】执行完立即释放（P2a 只在"事务收尾批"提前释放；本开关
+// 扩展到非收尾批）。TPC-C 五族无跨批同 key 写，批级释放使热点行只持有 ~1 个 RTT
+// （而非整个事务），服务率近翻倍；正确性由 MVCC mark_delete 兜底（未提交层仍在
+// 版本链上，后到者照样冲突）。代价：冲突者从"意向检查处零 SQL 失败"变为
+// "mark_delete 处带已执行 SQL 失败"（更贵）——用探针验证后再决定是否启用。
+static bool g_intent_batch_release = []() {
+    const char *e = std::getenv("RMDB_INTENT_BATCH_RELEASE");
     return e != nullptr && e[0] != '0';
 }();
 
@@ -129,6 +141,18 @@ static bool sql_is_readonly(const std::string &sql) {
     while (i < sql.size() && std::isspace((unsigned char)sql[i])) ++i;
     if (i == sql.size()) return false;
     return sql.compare(i, 6, "select") == 0 || sql.compare(i, 7, "explain") == 0;
+}
+
+// P2：判定 prepared 语句是否为事务结束语句（commit/abort/rollback）。
+// 用于"本批是否以事务收尾"的判定：收尾批内，写意向可在最后一个写操作后提前
+// 释放（缩短持有期到 COMMIT op + fsync + 响应编码之前）。
+static bool stmt_is_txn_end(const std::string &sql_template) {
+    size_t i = 0;
+    while (i < sql_template.size() && std::isspace((unsigned char)sql_template[i])) ++i;
+    if (i == sql_template.size()) return false;
+    return sql_template.compare(i, 6, "commit") == 0 ||
+           sql_template.compare(i, 5, "abort") == 0 ||
+           sql_template.compare(i, 8, "rollback") == 0;
 }
 // exec_should_parallel 定义在 WireSession 之后（见"连接会话状态"节）。
 
@@ -1640,14 +1664,16 @@ static bool handle_exec_batch(int fd, const std::string &payload, uint8_t flags,
     }
     LOG << "[BATCH] decoded " << ops.size() << " operations" << std::endl;
 
-    // ---- 写意向预留（真 No-Wait + 事务级持有，对齐 rmdb-guan-final_2）----
+    // ---- 写意向预留（真 No-Wait + 批内提前释放，对齐 rmdb-guan-final_2）----
     // 对本 batch 中"命中可写表且带 WHERE 等值 key"的写操作，按 (表名 + key 参数值)
     // 计算行级意向 key，在执行任何 operation 前（不持 g_execute_mutex）按全局序
-    // 尝试获取（kIntentWaitTimeoutMs=0：key 被他人持有立即失败，零等待）。意向随
-    // 事务持有：首个写 batch 获取后，跨 batch 事务（Payment 的 BEGIN 批与 COMMIT
-    // 批分属两个往返）一直持有到 commit/abort（见文件尾部释放点），避免同 key 写者
-    // 在事务中途被后来者抢占（逐 batch 释放会放大 mark_delete abort 风暴）。
-    // 事务结束后（或批内 op 失败已 abort）意向立即释放，不影响后续事务。
+    // 尝试获取（kIntentWaitTimeoutMs=0：key 被他人持有立即失败，零等待）。意向
+    // 跨 batch 事务累积持有（新批意向并入 held，避免同 key 写者在事务中途被抢占），
+    // 但按 P2 提前释放：事务收尾批内在最后一个写操作执行完立即释放（P2a，缩短
+    // 持有期到 "COMMIT op + fsync + 响应编码" 之前）；RMDB_INTENT_BATCH_RELEASE=1
+    // （P2b）时扩展到每批最后一个写操作后释放。释放后到事务结束之间后到者取到
+    // 同 key 意向只会走到 mark_delete 处冲突 abort（未提交层兜底），不会双写。
+    // 批内 op 失败时 execute_core 已 abort，意向随之释放。
     std::vector<intent_key_t> intents;
     for (const Op &op : ops) {
         const PreparedStatement *ps = op.ps;
@@ -1719,21 +1745,54 @@ static bool handle_exec_batch(int fd, const std::string &payload, uint8_t flags,
     uint16_t failed_op = 0xffff;  // 成功 batch 时 failed_operation 必须为 0xffff（附件A/参考实现 UINT16_MAX）
     std::string diagnostic;
 
+    // P2：预计算"本批最后一个写操作"下标与本批是否以事务收尾（commit/abort/
+    // rollback）语句结束。写意向的提前释放只发生在两类批次：
+    //   - P2a（默认）：本批内还有事务收尾语句（如 Payment batch#2 的 COMMIT），
+    //     在最后一个写操作执行完立即释放，持有期缩短掉 "COMMIT op + fsync + 响应
+    //     编码"；正确性由 MVCC mark_delete 兜底（未提交层仍在版本链上，后到者
+    //     照样在 mark_delete 处冲突 abort），WAL 顺序不受影响（fsync 由组提交负责）。
+    //   - P2b（RMDB_INTENT_BATCH_RELEASE=1）：扩展到非收尾批——每批最后一个写
+    //     操作后即释放，热点行只持有 ~1 个 RTT（TPC-C 五族无跨批同 key 写）。
+    int last_write_op_idx = -1;
+    bool batch_has_txn_end = false;
+    for (size_t j = 0; j < ops.size(); ++j) {
+        const PreparedStatement *jps = ops[j].ps;
+        if (jps != nullptr && jps->is_write && !jps->intent_table.empty()) {
+            last_write_op_idx = static_cast<int>(j);
+        }
+        if (jps != nullptr && stmt_is_txn_end(jps->sql_template)) {
+            batch_has_txn_end = true;
+        }
+    }
+
     for (uint16_t i = 0; i < ops.size(); ++i) {
         Op &op = ops[i];
         std::string one_result;   // 若为 query，收集本 op 的结果集
+        const auto t_op0 = std::chrono::steady_clock::now();
         LOG << "[BATCH][op-begin] fd=" << fd << " i=" << i
                   << " sid=" << op.statement_id << " elapsed_ms=" << batch_elapsed_ms()
                   << std::endl;
         ExecOutcome oc = execute_batch_op(op.bound_sql, op.is_query, op.ps, op.params,
                                           sess, deps, i, one_result, diagnostic);
         LOG << "[BATCH][op-end] fd=" << fd << " i=" << i
-                  << " oc=" << (int)oc << " elapsed_ms=" << batch_elapsed_ms() << std::endl;
+                  << " oc=" << (int)oc << " elapsed_ms=" << batch_elapsed_ms()
+                  << " op_ms=" << std::chrono::duration_cast<std::chrono::milliseconds>(
+                                     std::chrono::steady_clock::now() - t_op0).count()
+                  << std::endl;
         if (oc == ExecOutcome::OK) {
             executed++;
             if (op.is_query) {
                 results_body.append(one_result);
                 result_count++;
+            }
+            // P2：最后一个写操作执行完立即释放写意向（P2a 收尾批 / P2b 任何批次）。
+            // 释放后到 COMMIT/批尾之间，后到者可能取到同一 key 的意向，但 MVCC
+            // 版本链上的未提交层仍会令其在 mark_delete 处冲突 abort（兜底），
+            // 不会双写。批内后续 op 失败时 execute_core 已 abort（意向已空，幂等）。
+            if (!sess.held_intents.empty() &&
+                static_cast<int>(i) == last_write_op_idx &&
+                (batch_has_txn_end || g_intent_batch_release)) {
+                release_session_intents(sess);
             }
         } else {
             // 失败：活动事务已在 execute_core 内 ABORT 并清空 sess.txn_id。
@@ -1762,12 +1821,12 @@ static bool handle_exec_batch(int fd, const std::string &payload, uint8_t flags,
               << " result_count=" << result_count
               << " elapsed_ms=" << batch_elapsed_ms() << std::endl;
 
-    // 写意向释放（事务级持有，对齐 rmdb-guan-final_2）：意向从首个写 batch 获取后
-    // 随事务持有到 commit/abort（sess.txn_id 归 INVALID）才释放——避免同 key 写者
-    // 在事务中途被后来者抢占（逐 batch 释放会放大 mark_delete abort 风暴）；批次
-    // 末尾（COMMIT 的 fdatasync 已由组提交摊薄）立即释放，热点 key 持有期最短。
-    // 批内任一 op 失败时 execute_core 已 abort 并清空 txn_id，批末尾即满足释放
-    // 条件；未开启事务的只读批 held 为空。
+    // 写意向释放兜底（事务级持有 + P2 提前释放）：意向从首个写 batch 获取后，
+    // 事务收尾批内已在【最后一个写操作】后提前释放（P2a，见 op 循环），或按
+    // P2b 开关在每批最后一个写操作后释放；这里兜底剩余路径——批内 op 失败时
+    // execute_core 已 abort 并清空 txn_id，或收尾批未含写操作（COMMIT-only 批）
+    // 而在 COMMIT op 执行后 txn_id 归 INVALID——此时释放仍持有的一切意向。
+    // 未开启事务的只读批 held 为空。
     if (sess.txn_id == INVALID_TXN_ID) {
         release_session_intents(sess);
     }

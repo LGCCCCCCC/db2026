@@ -15,6 +15,9 @@ See the Mulan PSL v2 for more details. */
 #include <optional>
 #include <functional>
 #include <shared_mutex>
+#include <thread>
+#include <condition_variable>
+#include <chrono>
 
 #include "transaction.h"
 #include "watermark.h"
@@ -59,9 +62,17 @@ public:
         // 无活跃事务时 GetWatermark() 返回 INVALID_TS，与旧遍历语义一致。
         mvcc_manager_.set_min_active_ts_provider(
             [this]() { return running_txns_.GetWatermark(); });
+        // P3：启动后台维护线程（GC + 未稳定登记集合收敛）。重试风暴期间事务不
+        // 提交、watermark 被长事务钉死时，commit 路径不再有触发点——旧实现
+        // "无提交 → 无人 sweep"会让 abort 残留的失效登记无限堆积；后台线程每
+        // tick 用 force=true 按当前水位强制收敛（settle 判据保守，只剔除已稳定
+        // 登记），消除停摆窗口。线程只触碰 mvcc_manager_/running_txns_（本类
+        // 成员），析构时 stop+join 后才析构成员，生命周期安全。
+        maintenance_stop_ = false;
+        maintenance_thread_ = std::thread(&TransactionManager::maintenance_loop, this);
     }
     
-    ~TransactionManager() = default;
+    ~TransactionManager();
 
     Transaction* begin(Transaction* txn, LogManager* log_manager);
 
@@ -79,6 +90,10 @@ public:
     void set_next_txn_id(txn_id_t v) { next_txn_id_.store(v); }
 
     LockManager* get_lock_manager() { return lock_manager_; }
+
+    // P3：提交路径的轻量"维护唤醒"（commit 只做水位登记 + 唤醒后台线程，
+    // GC/sweep 的实际执行全部在 maintenance_loop 中，不阻塞提交线程）。
+    void notify_maintenance();
 
     // 语句级并发控制串行锁（仅 MVCC：SI/SER 使用）。
     // 用于把一条语句内“MVCC 写写冲突检测 + 版本创建 + SSI rw 依赖/危险结构检测 + 提交/回滚”
@@ -184,4 +199,12 @@ private:
     std::atomic<timestamp_t> last_commit_ts_{0};    // 最后提交的时间戳,仅用于MVCC
     Watermark running_txns_{0};             // 存储所有正在运行事务的读取时间戳，以便于垃圾回收，仅用于MVCC
     std::mutex stmt_cc_latch_;              // 语句级并发控制串行锁（仅 SI/SER 使用，见 get_stmt_cc_latch）
+
+    // ---- P3：后台维护线程（GC + 未稳定登记集合收敛）----
+    void maintenance_loop();                // 后台线程主循环
+    std::thread maintenance_thread_;
+    std::mutex maintenance_mutex_;          // 保护 maintenance_kick_ / maintenance_stop_
+    std::condition_variable maintenance_cv_;
+    bool maintenance_stop_{false};          // 析构时置位，通知线程退出
+    bool maintenance_kick_{false};          // commit 路径的非阻塞唤醒信号（与 5ms tick 合流）
 };

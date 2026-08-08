@@ -580,36 +580,41 @@ class IndexScanExecutor : public AbstractExecutor {
                     point_rows_.emplace_back(rid, std::move(rec));
                 }
 
-                // fallback：每次点查无条件执行键级补漏（对齐参考库 rmdb-newwww 的
-                // visible_index_records —— 每个查询无条件收集 deleted/changed 键）。
-                // 对应参考库 table_deleted_version_keys_ / table_changed_col_version_keys_
-                // 的 rid 级 fallback，消除"旧键已摘、get_value 0 命中"的漏读窗口；
-                // 同 rid 去重（seen）保证每个 rid 只发射一次，不破坏"点查恰好 1 行"。
-                // 不做 table_has_unsettled_entries 门控：门控依赖 sweep 的"稳定即清除"
-                // 判据，理论上存在"登记集合被提前清除但索引条目已缺失"的时序窗口，
-                // 无条件补漏让点查对索引/登记集合的任何不一致都自愈（TPC-C 下查询
-                // 引用的索引列从不被 UPDATE，各列集合为空，成本仅为 64 分片锁探测）。
-                // 唯一允许的短路：本表【无任何版本链】（table_has_version_chains）。
-                // 无链 ⇔ 该表从未被 mark_delete/UPDATE/DELETE 登记过 ⇒ deleted_rids /
-                // changed_col_rids 对所有分片必为空 ⇒ absent/changed 补漏结果恒为空集，
-                // 跳过不改变结果。与"有链时无条件补漏"（round-4 自愈语义）兼容：
-                // 链一旦建立（含并发未提交写者），本门控立即失效、补漏恢复无条件。
+                // P1 键级补漏 + O(1) 短路：all_eq 点查只对【目标索引键】做命中探测
+                // （has_key_unsettled_entries，单分片锁按键哈希路由），命中才扫该键
+                // 下的 rid 集合（probe_deleted_key_records / probe_moved_key_records）。
+                // 登记侧（对齐参考库 rmdb-newwww 的 table_deleted_version_keys_ /
+                // table_changed_col_version_keys_）在 DELETE（register_deleted_key）与
+                // 键变化 UPDATE（register_moved_key）摘除旧索引条目前，按 (表, 该索引
+                // 的键字节) 精确登记。
+                // 短路原理：行在索引中的位置只由索引键决定；目标键下无任何未稳定
+                // 登记 ⇒ 索引对当前快照权威 ⇒ 补漏恒为空集，直接跳过。TPC-C 下查询
+                // 引用的索引列从不被 UPDATE/DELETE（stock/district/customer 更新只改
+                // 非索引列；new_orders 的删除由 Delivery 按键精确执行并按键登记），
+                // 各键登记恒为空 → 每次点查在这里短路，成本从 round-4 的"64 分片锁 +
+                // 表级脏行遍历"压回真正的常数（一次哈希 + 一次单分片锁 + 一次 map 查）。
+                // 正确性：登记先于索引条目摘除 ⇒ 探测与索引读取看到一致的先后序
+                // （get_value 0 命中时登记必已可见；索引条目仍存时 get_value 命中，
+                // 由 seen 去重）；同 rid 去重保证不破坏"点查恰好 1 行"。
+                std::string key_str(exact_key.get(), index_meta_.col_tot_len);
                 if (context_ != nullptr && context_->mvcc_mgr_ != nullptr && context_->txn_ != nullptr &&
                     is_mvcc_level(context_->txn_->get_isolation_level()) &&
-                    context_->mvcc_mgr_->table_has_version_chains(tab_name_)) {
+                    context_->mvcc_mgr_->has_key_unsettled_entries(tab_name_, key_str)) {
                     auto& cols_ref = cols_;
                     auto& conds_ref = conds_;
                     std::function<bool(const char*)> rec_matcher =
                         [&cols_ref, &conds_ref](const char* data) {
                             return eval_conds_on_record(data, cols_ref, conds_ref);
                         };
-                    // 物理不存在但快照可见（并发 DELETE 提交后，旧快照仍应看到该键）
-                    auto absent_recs = context_->mvcc_mgr_->get_visible_absent_records(
-                        tab_name_,
+                    auto is_present = [this](const Rid& r) { return fh_->is_record(r); };
+                    // 物理不存在但快照可见（并发 DELETE 提交后，旧快照仍应看到该键）：
+                    // 只扫 deleted_key_rids[目标键] 下的 rid（键级单点，不做表级全扫）
+                    auto absent_recs = context_->mvcc_mgr_->probe_deleted_key_records(
+                        tab_name_, key_str,
                         context_->txn_->get_transaction_id(),
                         context_->txn_->get_start_ts(),
                         context_->txn_->get_active_at_begin(),
-                        [this](const Rid& r) { return fh_->is_record(r); },
+                        is_present,
                         rec_matcher);
                     for (auto& pr : absent_recs) {
                         if (!seen.insert(pr.first).second) continue;
@@ -617,44 +622,31 @@ class IndexScanExecutor : public AbstractExecutor {
                             point_rows_.emplace_back(pr.first, std::make_unique<RmRecord>(pr.second));
                         }
                     }
-                    // 物理存在但索引键被并发 UPDATE 移动（旧键已摘、新键插入）。
-                    // 仅补"本次扫描谓词引用的索引列"发生变化的行（键级精确，不做全表扫）。
-                    std::vector<std::string> query_index_cols;
-                    for (const auto& cond : conds_) {
-                        if (cond.lhs_col.tab_name != tab_name_) continue;
-                        if (std::find(index_col_names_.begin(), index_col_names_.end(),
-                                      cond.lhs_col.col_name) != index_col_names_.end()) {
-                            if (std::find(query_index_cols.begin(), query_index_cols.end(),
-                                          cond.lhs_col.col_name) == query_index_cols.end()) {
-                                query_index_cols.push_back(cond.lhs_col.col_name);
-                            }
+                    // 物理存在但索引键被并发 UPDATE 移动（旧键已摘、新键插入）：
+                    // 只扫 moved_key_rids[目标键] 下的 rid；key_differs 比较
+                    // "可见版本键 vs 链尾版本键"，键相同则索引流已覆盖，跳过
+                    auto key_differs_lambda = [this](const char* vis_data, const char* cur_data) -> bool {
+                        for (const auto& icol : index_meta_.cols) {
+                            const ColMeta* tc = nullptr;
+                            for (const auto& c : cols_) { if (c.name == icol.name) { tc = &c; break; } }
+                            if (tc == nullptr) continue;
+                            int cmp = ix_compare(vis_data + tc->offset, cur_data + tc->offset, tc->type, tc->len);
+                            if (cmp != 0) return true;
                         }
-                    }
-                    if (!query_index_cols.empty()) {
-                        auto key_differs_lambda = [this](const char* vis_data, const char* cur_data) -> bool {
-                            for (const auto& icol : index_meta_.cols) {
-                                const ColMeta* tc = nullptr;
-                                for (const auto& c : cols_) { if (c.name == icol.name) { tc = &c; break; } }
-                                if (tc == nullptr) continue;
-                                int cmp = ix_compare(vis_data + tc->offset, cur_data + tc->offset, tc->type, tc->len);
-                                if (cmp != 0) return true;
-                            }
-                            return false;
-                        };
-                        auto updated_recs = context_->mvcc_mgr_->get_visible_changed_key_records(
-                            tab_name_,
-                            context_->txn_->get_transaction_id(),
-                            context_->txn_->get_start_ts(),
-                            context_->txn_->get_active_at_begin(),
-                            query_index_cols,
-                            [this](const Rid& r) { return fh_->is_record(r); },
-                            rec_matcher,
-                            key_differs_lambda);
-                        for (auto& pr : updated_recs) {
-                            if (!seen.insert(pr.first).second) continue;
-                            if (conds_.empty() || cmp_conds(&pr.second, conds_)) {
-                                point_rows_.emplace_back(pr.first, std::make_unique<RmRecord>(pr.second));
-                            }
+                        return false;
+                    };
+                    auto updated_recs = context_->mvcc_mgr_->probe_moved_key_records(
+                        tab_name_, key_str,
+                        context_->txn_->get_transaction_id(),
+                        context_->txn_->get_start_ts(),
+                        context_->txn_->get_active_at_begin(),
+                        is_present,
+                        rec_matcher,
+                        key_differs_lambda);
+                    for (auto& pr : updated_recs) {
+                        if (!seen.insert(pr.first).second) continue;
+                        if (conds_.empty() || cmp_conds(&pr.second, conds_)) {
+                            point_rows_.emplace_back(pr.first, std::make_unique<RmRecord>(pr.second));
                         }
                     }
                 }

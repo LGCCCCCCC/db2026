@@ -354,6 +354,15 @@ class UpdateExecutor : public AbstractExecutor {
                 if (!idx_changed[ki]) continue;
                 auto &index = tab_.indexes[ki];
                 auto ih = sm_manager_->ihs_.at(sm_manager_->get_ix_manager()->get_index_name(tab_name_, index.cols)).get();
+                // P1：键级补漏登记（在摘除旧索引条目前调用）——按 (表, 该索引的旧键)
+                // 登记本 rid，供 all_eq 点查对该键做 O(1) 命中探测后精确补漏（旧键已摘、
+                // 新键已插，按旧键点查漏读，需补回对当前快照可见的旧版本）。键不变的索引
+                // 跳过（行仍在索引中，索引流按原键可定位，无漏读窗口）。
+                if (context_ != nullptr && context_->mvcc_mgr_ != nullptr && context_->txn_ != nullptr &&
+                    is_mvcc_level(context_->txn_->get_isolation_level())) {
+                    context_->mvcc_mgr_->register_moved_key(tab_name_,
+                                                            std::string(old_keys[ki].get(), index.col_tot_len), rid);
+                }
                 ih->delete_entry(old_keys[ki].get(), rid, context_->txn_);
             }
             

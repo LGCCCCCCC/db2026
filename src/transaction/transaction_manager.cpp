@@ -17,6 +17,59 @@ See the Mulan PSL v2 for more details. */
 
 std::unordered_map<txn_id_t, Transaction *> TransactionManager::txn_map = {};
 
+TransactionManager::~TransactionManager() {
+    // P3：后台维护线程收尾。置 stop 后 notify + join；线程只触碰 mvcc_manager_/
+    // running_txns_（本类成员，析构体执行期间仍存活），join 返回后成员才被析构。
+    {
+        std::lock_guard<std::mutex> lock(maintenance_mutex_);
+        maintenance_stop_ = true;
+    }
+    maintenance_cv_.notify_all();
+    if (maintenance_thread_.joinable()) {
+        maintenance_thread_.join();
+    }
+}
+
+// P3：提交路径的轻量维护唤醒。commit 只做水位登记（FinishTxn 已推进 watermark）
+// + 本信号；GC/sweep 的实际执行在 maintenance_loop，提交线程不阻塞。
+void TransactionManager::notify_maintenance() {
+    {
+        std::lock_guard<std::mutex> lock(maintenance_mutex_);
+        maintenance_kick_ = true;
+    }
+    maintenance_cv_.notify_one();
+}
+
+// P3：后台维护线程主循环（GC + 未稳定登记集合收敛）。
+// 与 5ms 周期 tick 合流（commit 唤醒 + 定时自醒），保证重试风暴期间（事务不
+// 提交）也有维护者。每 tick 最多接力 4 轮预算，直到本轮收敛（预算未耗尽）——
+// 批量出队/收敛有界，不独占 CPU。GC 与 sweep 各自带防重入原子标志，与任意
+// 提交线程并发触发安全。
+void TransactionManager::maintenance_loop() {
+    std::unique_lock<std::mutex> lock(maintenance_mutex_);
+    while (true) {
+        maintenance_kick_ = false;
+        maintenance_cv_.wait_for(lock, std::chrono::milliseconds(5), [this]() {
+            return maintenance_stop_ || maintenance_kick_;
+        });
+        if (maintenance_stop_) break;
+        lock.unlock();
+        for (int pass = 0; pass < 4; ++pass) {
+            mvcc_manager_.gc_retired_versions();
+            // force=true：绕过"watermark 未前进"门控——abort 清理过的失效登记
+            // （链上未提交标记已移除 → chain_all_settled 判据成立）即使水位冻结
+            // 也可安全剔除；settle 判据保守，不引入错误剔除。
+            if (mvcc_manager_.sweep_unsettled_sets(
+                    running_txns_.GetWatermark(),
+                    MvccManager::kSweepBudgetPerCall,
+                    /*force=*/true)) {
+                break;   // 预算未耗尽：本 tick 已完整收敛
+            }
+        }
+        lock.lock();
+    }
+}
+
 /**
  * @description: 事务的开始方法
  * @return {Transaction*} 开始事务的指针
@@ -133,21 +186,14 @@ void TransactionManager::commit(Transaction* txn, LogManager* log_manager) {
         last_commit_ts_.store(commit_ts, std::memory_order_release);
     }
 
-    // MVCC GC（锁外执行，不阻塞并发提交）：退役队列模型（对齐参考实现）——
-    // commit_versions 已把本事务版本按 commit_ts 登记退役，这里按当前 watermark
-    // 门控回收（只处理退役条目，不再每 N 次 commit 全量扫描版本链，消除版本越多
-    // 每次 commit 越慢的累积性开销）。GC 只回收 commit_ts <= watermark 的批次，
-    // watermark 由 Watermark 保守下界保证只增不减，锁外执行不会误收仍在快照期内的版本。
-    mvcc_manager_.gc_retired_versions();
-
-    // Part 1（修复 A）：水位化收敛 dirty/deleted 登记集合（预算制，锁外执行）。
-    // dirty_rids_/deleted_rids_ 的惰性剪枝只发生在"某次补充扫描恰好访问该行"时，
-    // 冷行更新后若不再被查询访问，登记永不收敛 → 集合膨胀到全表近期写入行数，
-    // 使每次 all_eq 点查的补充扫描退化为 O(全表脏行)（云端 500 万行 stock 瓶颈）。
-    // 这里按当前 watermark 批量剔除"已稳定"（settled）的登记；watermark 未前进时
-    // 函数内部门控跳过，预算耗尽时下个 commit 继续，单次 commit 开销有界。
-    mvcc_manager_.sweep_unsettled_sets(running_txns_.GetWatermark(),
-                                       MvccManager::kSweepBudgetPerCall);
+    // P3：sweep/GC 已移出 commit 路径（commit 只做水位登记 + 轻量唤醒后台维护线程）。
+    // 旧实现在此同步执行 gc_retired_versions + sweep_unsettled_sets，有两个问题：
+    //   1) 重试风暴期间事务不提交 → 无人跑 sweep → abort 残留的失效登记无限堆积；
+    //   2) 每次 commit 都做 O(预算) 的集合收敛，在 32 连接高提交率下叠加为明显开销。
+    // 后台线程（maintenance_loop）每 tick 用 force=true 按当前水位强制收敛，
+    // 消除"无提交 → 无人 sweep"的停摆窗口；settle 判据保守（只在链完全稳定时
+    // 剔除），force 不引入错误剔除。commit 侧只唤醒线程，不阻塞。
+    notify_maintenance();
     
     // 释放所有锁
     auto lock_set = txn->get_lock_set();

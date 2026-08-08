@@ -104,6 +104,25 @@ public:
         // O(全表脏行) 降到 O(与查询条件列相关的变化行)（对齐参考库
         // table_changed_col_version_keys_ 的列级精确补漏）。
         std::map<std::string, std::map<std::string, std::set<Rid, RidCompare>>> changed_col_rids;
+        // ---- P1：键级精确补漏登记侧（对齐参考库 rmdb-newwww 的
+        //      table_deleted_version_keys_ / table_changed_col_version_keys_，
+        //      但按【索引键字节】精确索引，而非 (表,rid) 字符串）----
+        // 设计动机：all_eq 点查的补漏只为"索引流漏掉的行"服务——行在索引中的位置
+        // 只由索引键决定。表级集合（deleted_rids/dirty_rids）在"千万行 churn"下会
+        // 膨胀到全表近期写入行数，使每次点查的补漏退化为 O(全表脏行)（云端最重
+        // CPU 来源之一）。键级集合按索引键字节登记，点查对【目标键】做 O(1) 命中
+        // 探测（has_key_unsettled_entries，按键哈希路由单分片），命中才扫该键的
+        // rid 集合——TPC-C 下查询引用的索引列从不被 UPDATE，各键登记恒为空，
+        // 探测即短路，补漏代价压回常数。
+        //   deleted_key_rids: 表 -> 索引键字节 -> 该键下发生过未稳定删除的 rid 集合
+        //                     （DELETE 时按 (表, 该索引的旧键) 登记）。
+        //   moved_key_rids:   表 -> 索引键字节 -> 该键下发生过未稳定"键移动"的 rid
+        //                     集合（键变化 UPDATE 时按 (表, 该索引的旧键) 登记）。
+        // 与 changed_col_rids_（按列登记，供范围扫描按条件列求交）互补：本结构供
+        // 点查 O(1) 短路。共享同一套 lazy 剪枝 + sweep 收敛（键分片按 key 哈希路由，
+        // 与版本链分片（按 rid）独立；sweep 持键分片锁 → 补取版本链分片锁，恒单向）。
+        std::map<std::string, std::map<std::string, std::set<Rid, RidCompare>>> deleted_key_rids;
+        std::map<std::string, std::map<std::string, std::set<Rid, RidCompare>>> moved_key_rids;
     };
 
     MvccManager() : next_ts_(1) {}
@@ -291,6 +310,8 @@ public:
             shard.deleted_rids.erase(tab_name);
             shard.dirty_rids.erase(tab_name);
             shard.changed_col_rids.erase(tab_name);
+            shard.deleted_key_rids.erase(tab_name);
+            shard.moved_key_rids.erase(tab_name);
         }
     }
 
@@ -335,6 +356,147 @@ public:
         auto& shard = shards_[shard_for(tab_name, rid)];
         std::lock_guard<std::mutex> lock(shard.latch);
         shard.changed_col_rids[tab_name][col_name].insert(rid);
+    }
+
+    // ---- P1：键级补漏登记侧（供 all_eq 点查 O(1) 短路）----
+    // 键字节为【该索引的完整键】（index.col_tot_len 字节，与 B+ 树中的键格式一致）。
+    // 路由分片与版本链分片独立（按键哈希），因此登记只取单分片锁、绝不与版本链锁
+    // 嵌套；stale 登记由 sweep（键分片锁 → 版本链分片锁，恒单向）与惰性剪枝收敛，
+    // 不在此做提交/回滚时的精确清理（避免引入"版本链分片 → 键分片"的反向锁序）。
+    // 调用方保证在旧索引条目被摘除之前调用（使"索引缺条目"窗口内键级登记已可见）。
+    void register_deleted_key(const std::string& tab_name, const std::string& key_bytes,
+                              const Rid& rid) {
+        auto& shard = shards_[shard_for_key(tab_name, key_bytes)];
+        std::lock_guard<std::mutex> lock(shard.latch);
+        shard.deleted_key_rids[tab_name][key_bytes].insert(rid);
+    }
+
+    void register_moved_key(const std::string& tab_name, const std::string& key_bytes,
+                            const Rid& rid) {
+        auto& shard = shards_[shard_for_key(tab_name, key_bytes)];
+        std::lock_guard<std::mutex> lock(shard.latch);
+        shard.moved_key_rids[tab_name][key_bytes].insert(rid);
+    }
+
+    // O(1) 命中探测（单分片，按键哈希路由）：目标键在键级补漏集合中是否有登记。
+    // 未命中 ⇒ 索引对当前快照权威（该键下无任何被并发删除/移动的行），点查可跳过
+    // 全部补漏扫描——TPC-C 下查询索引列从不被 UPDATE，每次点查都在这里短路，
+    // 消灭"千万行 churn 下表级全扫"（云端最重 CPU 来源之一）。
+    bool has_key_unsettled_entries(const std::string& tab_name, const std::string& key_bytes) {
+        auto& shard = shards_[shard_for_key(tab_name, key_bytes)];
+        std::lock_guard<std::mutex> lock(shard.latch);
+        auto dt = shard.deleted_key_rids.find(tab_name);
+        if (dt != shard.deleted_key_rids.end() && dt->second.count(key_bytes) > 0) return true;
+        auto mt = shard.moved_key_rids.find(tab_name);
+        if (mt != shard.moved_key_rids.end() && mt->second.count(key_bytes) > 0) return true;
+        return false;
+    }
+
+    // 点查 absent 补漏（键级单点版，语义 = get_visible_absent_records 的"单键"特化）：
+    // 只对目标键命中时扫描该键的 rid 集合——物理上不存在但对当前事务快照仍可见的
+    // 删除行（键级登记在 DELETE 摘除旧索引条目前按 (表, 旧键) 建立）。
+    // 两阶段：持键分片锁复制候选 rid → 逐 rid 持版本链分片锁算可见性 →
+    // 锁外 is_present 过滤（避免锁序反转：is_present 锁缓冲池，绝不能在持分片锁时调用）。
+    std::vector<std::pair<Rid, RmRecord>> probe_deleted_key_records(
+            const std::string& tab_name, const std::string& key_bytes,
+            txn_id_t txn_id, timestamp_t start_ts,
+            const std::set<txn_id_t>& active_at_begin,
+            const std::function<bool(const Rid&)>& is_present,
+            const std::function<bool(const char*)>& rec_matcher = {}) {
+        std::vector<Rid> probe_rids;
+        {
+            auto& shard = shards_[shard_for_key(tab_name, key_bytes)];
+            std::lock_guard<std::mutex> lock(shard.latch);
+            auto tit = shard.deleted_key_rids.find(tab_name);
+            if (tit == shard.deleted_key_rids.end()) return {};
+            auto kit = tit->second.find(key_bytes);
+            if (kit == tit->second.end()) return {};
+            for (const Rid& rid : kit->second) probe_rids.push_back(rid);
+        }
+        std::vector<std::pair<Rid, RmRecord>> candidates;
+        for (const Rid& rid : probe_rids) {
+            std::unique_ptr<RmRecord> rec;
+            int vis;
+            {
+                auto& vshard = shards_[shard_for(tab_name, rid)];
+                std::lock_guard<std::mutex> lock(vshard.latch);
+                auto tit = vshard.store.find(tab_name);
+                if (tit == vshard.store.end()) continue;
+                auto rit = tit->second.find(rid);
+                if (rit == tit->second.end() || rit->second.empty()) continue;
+                vis = compute_visible_nolock(rit->second, txn_id, start_ts, active_at_begin, rec);
+            }
+            if (vis != 1 || rec == nullptr) continue;
+            if (rec_matcher && !rec_matcher(rec->data)) continue;
+            candidates.emplace_back(rid, *rec);
+        }
+        std::vector<std::pair<Rid, RmRecord>> result;
+        for (auto& pr : candidates) {
+            if (is_present(pr.first)) continue;  // 物理存在，普通索引流已覆盖
+            result.emplace_back(pr.first, std::move(pr.second));
+        }
+        return result;
+    }
+
+    // 点查 moved-key 补漏（键级单点版，语义 = get_visible_changed_key_records 的
+    // "单键"特化）：目标键命中时扫描该键的 rid 集合——物理存在但索引键被并发 UPDATE
+    // 移动的行（旧键已摘、新键已插，按旧键点查漏读）。key_differs 比较"可见版本键 vs
+    // 链尾版本键"：键相同 → 行仍可经索引定位，索引流覆盖，跳过。
+    // 链尾为删除标记时不做 is_present 过滤（删除窗口内行可能已物理删除但旧快照仍
+    // 应看到它，交给本路径补发——该 rid 的键级删除登记在【删除时键】而非旧键，点查
+    // 旧键命中不了 deleted_key_rids，只能由本路径兜底）。
+    std::vector<std::pair<Rid, RmRecord>> probe_moved_key_records(
+            const std::string& tab_name, const std::string& key_bytes,
+            txn_id_t txn_id, timestamp_t start_ts,
+            const std::set<txn_id_t>& active_at_begin,
+            const std::function<bool(const Rid&)>& is_present,
+            const std::function<bool(const char*)>& rec_matcher = {},
+            const std::function<bool(const char*, const char*)>& key_differs = {}) {
+        std::vector<Rid> probe_rids;
+        {
+            auto& shard = shards_[shard_for_key(tab_name, key_bytes)];
+            std::lock_guard<std::mutex> lock(shard.latch);
+            auto tit = shard.moved_key_rids.find(tab_name);
+            if (tit == shard.moved_key_rids.end()) return {};
+            auto kit = tit->second.find(key_bytes);
+            if (kit == tit->second.end()) return {};
+            for (const Rid& rid : kit->second) probe_rids.push_back(rid);
+        }
+        struct MovedCandidate {
+            Rid rid;
+            RmRecord rec;
+            bool tail_deleted;
+        };
+        std::vector<MovedCandidate> candidates;
+        for (const Rid& rid : probe_rids) {
+            std::unique_ptr<RmRecord> rec;
+            int vis;
+            bool tail_deleted = false;
+            {
+                auto& vshard = shards_[shard_for(tab_name, rid)];
+                std::lock_guard<std::mutex> lock(vshard.latch);
+                auto tit = vshard.store.find(tab_name);
+                if (tit == vshard.store.end()) continue;
+                auto rit = tit->second.find(rid);
+                if (rit == tit->second.end() || rit->second.empty()) continue;
+                vis = compute_visible_nolock(rit->second, txn_id, start_ts, active_at_begin, rec);
+                const auto& latest = rit->second.back();
+                tail_deleted = (latest.deleted_by != INVALID_TXN_ID);
+                if (vis == 1 && rec != nullptr && !tail_deleted && key_differs &&
+                    !key_differs(rec->data, latest.data.data)) {
+                    continue;  // 键未移动：索引流按可见键仍可定位，无需补漏
+                }
+            }
+            if (vis != 1 || rec == nullptr) continue;
+            if (rec_matcher && !rec_matcher(rec->data)) continue;
+            candidates.push_back(MovedCandidate{rid, *rec, tail_deleted});
+        }
+        std::vector<std::pair<Rid, RmRecord>> result;
+        for (auto& mc : candidates) {
+            if (!mc.tail_deleted && !is_present(mc.rid)) continue;
+            result.emplace_back(mc.rid, std::move(mc.rec));
+        }
+        return result;
     }
 
     // 检测到写写冲突时调用：在仍持有分片锁的临界区内立即把当前事务
@@ -1003,13 +1165,22 @@ public:
     // 预算制（kSweepBudgetPerCall）限制单次开销；watermark 单调不减，未前进时
     // 无新增可收割行，函数内部门控跳过。全部处理完才推进 last_sweep_watermark_，
     // 预算耗尽时下个 commit 继续（ceil(脏行/预算) 次内收敛）。
-    void sweep_unsettled_sets(timestamp_t watermark, size_t budget) {
-        if (watermark == INVALID_TS) return;   // 无活跃事务：保守跳过（与惰性剪枝一致）
-        if (budget == 0) return;
-        timestamp_t last = last_sweep_watermark_.load(std::memory_order_acquire);
-        if (watermark <= last) return;         // watermark 未前进，无新增可收割行
+    // force=true（P3 后台 GC 线程）：绕过"watermark 未前进"门控。重试风暴期间
+    // watermark 被长事务钉死、又无提交推进时，abort 清理过的失效登记（链上未提交
+    // 标记已被移除 → chain_all_settled 判据成立）同样可安全剔除——settle 判据本身
+    // 已保守（只在链完全稳定时剔除），强制只消除"无人跑 sweep"的停摆窗口，不引入
+    // 错误剔除。预算制保证每次强制运行开销有界。
+    // 返回 true = 本轮预算未耗尽（已完整收敛）；false = 预算耗尽，仍有残留待下轮
+    // （P3 后台维护线程据此接力继续收敛）。
+    bool sweep_unsettled_sets(timestamp_t watermark, size_t budget, bool force = false) {
+        if (watermark == INVALID_TS) return true;   // 无活跃事务：保守跳过（与惰性剪枝一致）
+        if (budget == 0) return true;
+        if (!force) {
+            timestamp_t last = last_sweep_watermark_.load(std::memory_order_acquire);
+            if (watermark <= last) return true;     // watermark 未前进，无新增可收割行
+        }
         bool expected = false;
-        if (!sweep_running_.compare_exchange_strong(expected, true)) return;  // 防重入
+        if (!sweep_running_.compare_exchange_strong(expected, true)) return true;  // 防重入
         struct SweepFlagGuard {
             std::atomic<bool>* f;
             ~SweepFlagGuard() { f->store(false); }
@@ -1103,12 +1274,65 @@ public:
                 if (col_map.empty()) ctit = shard.changed_col_rids.erase(ctit);
                 else ++ctit;
             }
+            if (budget_exhausted) break;
+
+            // --- deleted_key_rids：剔除链为空/已稳定的登记（键分片 → 版本链分片）---
+            for (auto kit = shard.deleted_key_rids.begin(); kit != shard.deleted_key_rids.end(); ) {
+                auto& key_map = kit->second;
+                for (auto bit = key_map.begin(); bit != key_map.end(); ) {
+                    auto& rset = bit->second;
+                    for (auto rit = rset.begin(); rit != rset.end(); ) {
+                        if (visited >= budget) { budget_exhausted = true; break; }
+                        ++visited;
+                        const Rid& rid = *rit;
+                        if (key_entry_stale_locked(shard.latch, kit->first, rid, watermark)) {
+                            rit = rset.erase(rit);
+                            continue;
+                        }
+                        ++rit;
+                    }
+                    if (budget_exhausted) break;
+                    if (rset.empty()) bit = key_map.erase(bit);
+                    else ++bit;
+                }
+                if (budget_exhausted) break;
+                if (key_map.empty()) kit = shard.deleted_key_rids.erase(kit);
+                else ++kit;
+            }
+            if (budget_exhausted) break;
+
+            // --- moved_key_rids：同上 ---
+            for (auto kit = shard.moved_key_rids.begin(); kit != shard.moved_key_rids.end(); ) {
+                auto& key_map = kit->second;
+                for (auto bit = key_map.begin(); bit != key_map.end(); ) {
+                    auto& rset = bit->second;
+                    for (auto rit = rset.begin(); rit != rset.end(); ) {
+                        if (visited >= budget) { budget_exhausted = true; break; }
+                        ++visited;
+                        const Rid& rid = *rit;
+                        if (key_entry_stale_locked(shard.latch, kit->first, rid, watermark)) {
+                            rit = rset.erase(rit);
+                            continue;
+                        }
+                        ++rit;
+                    }
+                    if (budget_exhausted) break;
+                    if (rset.empty()) bit = key_map.erase(bit);
+                    else ++bit;
+                }
+                if (budget_exhausted) break;
+                if (key_map.empty()) kit = shard.moved_key_rids.erase(kit);
+                else ++kit;
+            }
         }
 
-        // 全部处理完（预算未耗尽）才推进水位标记；否则下个 commit 继续收割
+        // 返回 true = 本轮预算未耗尽（已完整收敛）；false = 预算耗尽，仍有残留待下轮
+        // 全部处理完（预算未耗尽）才推进水位标记；否则下轮继续收割
         if (!budget_exhausted) {
             last_sweep_watermark_.store(watermark, std::memory_order_release);
+            return true;
         }
+        return false;
     }
 
     // ========== 未稳定登记集合快速检查（Part 2，修复 A）==========
@@ -1741,6 +1965,32 @@ private:
         h ^= static_cast<size_t>(rid.page_no) * 0x9E3779B97F4A7C15ULL + 0x9E3779B97F4A7C15ULL
              + (h << 6) + (h >> 2);
         return h % kVersionShardCount;
+    }
+
+    // P1：键级补漏集合按 (表名, 索引键字节) 哈希路由分片（与版本链分片相互独立）。
+    // all_eq 点查对目标键的命中探测因此只需取【单分片】锁 —— 真正 O(1) 短路。
+    size_t shard_for_key(const std::string& tab_name, const std::string& key_bytes) const {
+        size_t h = std::hash<std::string>()(tab_name);
+        h ^= std::hash<std::string>()(key_bytes) * 0x9E3779B97F4A7C15ULL + 0x9E3779B97F4A7C15ULL
+             + (h << 6) + (h >> 2);
+        return h % kVersionShardCount;
+    }
+
+    // 键级补漏登记失效判定（sweep 用）：版本链不存在/已空/已稳定 → 登记可安全剔除。
+    // 调用前提：调用方已持有"键集合所在分片"的锁（held_shard_latch）；版本链分片与之
+    // 不同时在此补取（锁序：键分片 → 版本链分片）。无反向路径（登记/探测只取键分片，
+    // mark_delete/commit/abort 只取版本链分片，probe 两阶段各自持有后释放），恒无环。
+    bool key_entry_stale_locked(std::mutex& held_shard_latch, const std::string& tab_name,
+                                const Rid& rid, timestamp_t watermark) {
+        auto& vshard = shards_[shard_for(tab_name, rid)];
+        std::unique_lock<std::mutex> vlock(vshard.latch, std::defer_lock);
+        if (&vshard.latch != &held_shard_latch) vlock.lock();
+        auto tit = vshard.store.find(tab_name);
+        if (tit == vshard.store.end()) return true;
+        auto rit = tit->second.find(rid);
+        if (rit == tit->second.end() || rit->second.empty()) return true;
+        if (watermark != INVALID_TS && chain_all_settled_before(rit->second, watermark)) return true;
+        return false;
     }
 
     std::function<timestamp_t()> min_active_ts_provider_;   // B3-2：Watermark 支撑
