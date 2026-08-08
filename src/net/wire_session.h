@@ -26,8 +26,10 @@ See the Mulan PSL v2 for more details. */
 #include <unordered_set>
 #include "wire_protocol.h"
 #include "defs.h"
-#include "common/common.h"
-#include "optimizer/plan.h"
+
+class Plan;   // 前向声明：完整定义在 optimizer/plan.h（其依赖 SmManager 等头，
+              // 不宜在本头展开；PreparedStatement 仅持有 shared_ptr 与指针成员）
+struct Value; // 前向声明：完整定义在 common/common.h；PlanBindSlot 仅持有指针成员
 
 class Query;   // 前向声明：PreparedStatement 缓存分析后的 Query 模板
 
