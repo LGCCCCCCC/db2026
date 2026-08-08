@@ -296,8 +296,14 @@ std::shared_ptr<Query> Planner::logical_optimization(std::shared_ptr<Query> quer
 // 索引聚合改写：单表 MIN/MAX 且聚合列前所有索引列均有等值条件时，
 // 用 B+ 树前驱/首键 O(log N) 求解，避免全表哈希聚合。
 std::shared_ptr<Plan> Planner::try_minmax_index_aggregate(std::shared_ptr<Query> query, std::shared_ptr<Plan> scan_plan, Context *context) {
-    if (query == nullptr || context == nullptr || context->txn_ == nullptr ||
-        !is_mvcc_level(context->txn_->get_isolation_level())) {
+    if (query == nullptr || context == nullptr) {
+        return nullptr;
+    }
+    // 同 try_count_index_aggregate：规划期（PREPARE 模板缓存）用会话隔离级别判定。
+    const IsolationLevel level = (context->txn_ != nullptr)
+                                     ? context->txn_->get_isolation_level()
+                                     : context->session_isolation_level_;
+    if (!is_mvcc_level(level)) {
         return nullptr;
     }
     if (query->tables.size() != 1 || query->cols.size() != 1 ||
@@ -355,8 +361,17 @@ std::shared_ptr<Plan> Planner::try_minmax_index_aggregate(std::shared_ptr<Query>
 
 // 索引聚合改写：单表 COUNT 且索引首列有等值条件时，对索引条目计数，避免全表扫描。
 std::shared_ptr<Plan> Planner::try_count_index_aggregate(std::shared_ptr<Query> query, std::shared_ptr<Plan> scan_plan, Context *context) {
-    if (query == nullptr || context == nullptr || context->txn_ == nullptr ||
-        !is_mvcc_level(context->txn_->get_isolation_level())) {
+    if (query == nullptr || context == nullptr) {
+        return nullptr;
+    }
+    // 执行期（有 txn）按事务隔离级别；规划期（PREPARE 缓存模板，txn_ 为 nullptr）
+    // 按会话隔离级别。索引聚合改写形状纯静态（单表 COUNT + 索引首列等值），不依赖
+    // 事务数据，仅需确认 MVCC 级别下执行器可见性语义成立（CountIndexAggregateExecutor
+    // 对 txn_==nullptr / 非 MVCC 自动降级为物理读）。
+    const IsolationLevel level = (context->txn_ != nullptr)
+                                     ? context->txn_->get_isolation_level()
+                                     : context->session_isolation_level_;
+    if (!is_mvcc_level(level)) {
         return nullptr;
     }
     if (query->tables.size() != 1 || query->cols.size() != 1 ||

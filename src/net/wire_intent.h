@@ -23,11 +23,17 @@ See the Mulan PSL v2 for more details. */
 //   - 一个 key 同一时刻只能被一个事务持有；后到者【最多等待 timeout_ms】（默认
 //     50ms，近 No-Wait），等待预算用尽仍未获得时立即失败，调用方在 BEGIN 前中止
 //     本事务（零 SQL 执行代价），tester 重试该事务。
-//   - 意向在【包含写操作的每个 batch】执行前按全局序获取，batch 结束时无条件
-//     释放——不跨多个 EXEC_BATCH 的网络往返持有（避免"跨 RTT 持热点 key"导致同
-//     key 排队 + 15s 超时：云端 Payment p50 = 18.4s、NewOrder p99 = 41.5s 的根因）。
-//   - 跨 batch 的写写冲突由 MVCC mark_delete 链尾检测兜底（对齐 rmdb-newwww 的
+//   - 意向在【包含写操作的每个 batch】执行前按全局序获取，并【随事务持有】到
+//     commit/abort 才释放（对齐 rmdb-guan-final_2 的事务级 try_acquire_write_intents：
+//     BEGIN 时获取、commit/abort 时释放）；跨 batch 事务（Payment 的 BEGIN 批与
+//     COMMIT 批分属两个往返）期间同 key 写者始终被串行化，避免在事务中途被
+//     后来者抢占（逐 batch 释放会放大 mark_delete abort 风暴）。No-Wait 50ms 预算
+//     保证同 key 排队不产生 15s 级长阻塞（云端 Payment p50 = 18.4s 的根因）。
+//   - 跨 batch 的写写冲突仍由 MVCC mark_delete 链尾检测兜底（对齐 rmdb-newwww 的
 //     纯 MVCC 语义），正确性不依赖意向。
+//   - owner 语义：持有者用【连接级 session_owner】（跨 batch 统一归属），同一连接
+//     内事务串行、幂等重入；不同连接 = 不同 owner → 冲突判定正常。释放时按同一
+//     owner 精确匹配（IntentManager::release 校验 owner，混合 owner 会泄漏 key）。
 //
 // 为什么 50ms 短等待而非 15s 等待：
 //   - 15s 等待把同 key 排队放大成端到端 10-20s 延迟（Payment p50 = 18.4s、NewOrder

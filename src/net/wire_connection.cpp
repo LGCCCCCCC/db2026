@@ -20,6 +20,7 @@ See the Mulan PSL v2 for more details. */
 #include <iostream>
 #include <sstream>
 
+#include <algorithm>
 #include <mutex>
 #include <atomic>
 
@@ -671,10 +672,12 @@ struct WireSession {
     // 改为 SI 后 UPDATE 走 MVCC No-Wait（冲突即 abort 重试，绝不阻塞），从根本上消除死锁。
     IsolationLevel isolation_level = IsolationLevel::SNAPSHOT_ISOLATION;
     PreparedDict dict;
-    // 当前事务持有的写意向 key（路线 A）。在开启事务的 batch 里获取，
-    // 事务 commit/abort（sess.txn_id 归 INVALID）后释放。
+    // 当前事务持有的写意向 key（路线 A）。意向在首个写 batch 获取后【随事务持有】
+    // 到 commit/abort（sess.txn_id 归 INVALID）才释放（对齐 rmdb-guan-final_2 的
+    // 事务级 try_acquire_write_intents），后续写 batch 的新意向并入 held（去重）。
     std::vector<intent_key_t> held_intents;
-    uint64_t intent_owner = 0;   // 持有意向的事务 id（作为 owner 标识）
+    uint64_t intent_owner = 0;   // 持有意向的 owner（恒为 session_owner）
+    uint64_t session_owner = 0;  // 连接级唯一 owner（跨 batch 事务内意向统一归属）
 };
 
 // C1 并行判定：是否放开全局执行锁并行执行本条语句。
@@ -1141,7 +1144,8 @@ static ExecOutcome execute_batch_op(const std::string &sql, bool is_query,
 // 对 COMMAND 语句，parse/analyze 失败不拒绝（保持旧行为：慢路径执行时再报错），
 // 仅令 cacheable=false 跳过缓存。
 // ---------------------------------------------------------------------------
-static bool prepare_template_and_cache(PreparedStatement &ps, const WireDeps &deps) {
+static bool prepare_template_and_cache(PreparedStatement &ps, const WireDeps &deps,
+                                       IsolationLevel session_isolation_level) {
     std::vector<std::string> dummy(ps.param_types.size());
     for (size_t i = 0; i < ps.param_types.size(); ++i) {
         switch (ps.param_types[i]) {
@@ -1167,6 +1171,10 @@ static bool prepare_template_and_cache(PreparedStatement &ps, const WireDeps &de
     Context context(deps.txn_manager->get_lock_manager(), deps.log_manager, nullptr);
     context.mvcc_mgr_ = deps.txn_manager->get_mvcc_manager();
     context.ssi_mgr_ = deps.txn_manager->get_ssi_manager();
+    // 规划期（txn_ 为 nullptr）的隔离级别判定源：会话级别。规划器用它在
+    // try_count_index_aggregate / try_minmax_index_aggregate 处决定是否启用 MVCC
+    // 索引聚合改写（对齐参考库：规划不依赖事务数据，仅需 MVCC 级别确认）。
+    context.session_isolation_level_ = session_isolation_level;
 
     std::shared_ptr<Query> query;
     pthread_mutex_lock(deps.parser_mutex);
@@ -1501,7 +1509,7 @@ static bool handle_prepare_set(int fd, const std::string &payload, WireSession &
             analyze_write_intent(ps);
 
             // A3：解析模板并缓存（QUERY 同时提取 schema；COMMAND 可缓存但无 schema）
-            if (!prepare_template_and_cache(ps, deps)) {
+            if (!prepare_template_and_cache(ps, deps, sess.isolation_level)) {
                 LOG << "[PREPARE] REJECT: schema resolve failed for stmt_id="
                           << ps.statement_id << " tmpl=<" << ps.sql_template << ">"
                           << std::endl;
@@ -1628,15 +1636,15 @@ static bool handle_exec_batch(int fd, const std::string &payload, uint8_t flags,
     }
     LOG << "[BATCH] decoded " << ops.size() << " operations" << std::endl;
 
-    // ---- 写意向预留（No-Wait / 短超时，逐 batch 获取与释放）----
+    // ---- 写意向预留（No-Wait / 短超时 + 事务级持有，对齐 rmdb-guan-final_2）----
     // 对本 batch 中"命中可写表且带 WHERE 等值 key"的写操作，按 (表名 + key 参数值)
     // 计算行级意向 key，在执行任何 operation 前（不持 g_execute_mutex）按全局序
-    // 尝试获取（等待预算 kIntentWaitTimeoutMs=50ms，超时即失败）。意向只在【本
-    // batch】内有效：batch 结束时无条件释放（见文件尾部释放点），不跨多个
-    // EXEC_BATCH 的网络往返持有——避免"跨 RTT 持热点 key"造成同 key 排队 + 15s
-    // 超时（云端 Payment p50 = 18.4s / NewOrder p99 = 41.5s 的根因）。
-    // 跨 batch 的写写冲突仍由 mark_delete 链尾检测兜底（对齐 rmdb-newwww 纯 MVCC
-    // 语义），正确性不依赖意向。
+    // 尝试获取（等待预算 kIntentWaitTimeoutMs=50ms，超时即失败）。意向随事务持有：
+    // 首个写 batch 获取后，跨 batch 事务（Payment 的 BEGIN 批与 COMMIT 批分属两个
+    // 往返）一直持有到 commit/abort（见文件尾部释放点），避免同 key 写者在事务
+    // 中途被后来者抢占（逐 batch 释放会放大 mark_delete abort 风暴）；No-Wait 50ms
+    // 保证同 key 排队不产生 15s 级长阻塞（云端 Payment p50 = 18.4s 的根因）。
+    // 事务结束后（或批内 op 失败已 abort）意向立即释放，不影响后续事务。
     std::vector<intent_key_t> intents;
     for (const Op &op : ops) {
         const PreparedStatement *ps = op.ps;
@@ -1658,15 +1666,13 @@ static bool handle_exec_batch(int fd, const std::string &payload, uint8_t flags,
         if (ok) intents.push_back(h);
     }
     if (!intents.empty()) {
-        // owner：已开启事务的 batch 用 txn_id；开启事务的 batch（BEGIN 尚未执行、
-        // sess.txn_id 仍为 INVALID）用高位置 1 的单调序号，避免与 txn_id 撞 owner。
-        static std::atomic<uint64_t> s_owner_seq{1};
-        uint64_t owner = (sess.txn_id != INVALID_TXN_ID)
-                             ? static_cast<uint64_t>(sess.txn_id)
-                             : ((1ULL << 63) | s_owner_seq.fetch_add(1));
+        // owner：恒为连接级 session_owner。同一连接内事务串行（上一事务结束才
+        // 释放），同 owner 幂等重入不产生伪冲突；不同连接 = 不同 owner → 冲突判定
+        // 正常。跨 batch 事务内各批的意向统一归属同一 owner，释放时精确匹配。
+        const uint64_t owner = sess.session_owner;
         LOG << "[BATCH][intent-begin] fd=" << fd << " owner=" << owner
-                  << " nkeys=" << intents.size() << " elapsed_ms=" << batch_elapsed_ms()
-                  << std::endl;
+                  << " nkeys=" << intents.size() << " held=" << sess.held_intents.size()
+                  << " elapsed_ms=" << batch_elapsed_ms() << std::endl;
         // No-Wait / 短超时：等待不超过 kIntentWaitTimeoutMs，超时立即按事务中止
         // 处理（tester 重试该事务，重试走 P1 plan 缓存）；正常热点下等待 = 前驱
         // 本 batch 持锁时长（毫秒级），保住首试成功率，同时消除 15s 级长阻塞。
@@ -1676,10 +1682,18 @@ static bool handle_exec_batch(int fd, const std::string &payload, uint8_t flags,
                       << batch_elapsed_ms() << " ms" << std::endl;
             return send_batch_txn_abort(fd, "write intent conflict", sess, deps);
         }
-        LOG << "[BATCH][intent-done] fd=" << fd << " owner=" << owner
-                  << " elapsed_ms=" << batch_elapsed_ms() << std::endl;
-        sess.held_intents = std::move(intents);
+        // 事务级累积：新意向并入 held（去重）；与已持有 key 重叠时由 try_acquire
+        // 幂等重入保证不重复占用。释放统一按 owner 精确匹配。
+        for (intent_key_t k : intents) {
+            if (std::find(sess.held_intents.begin(), sess.held_intents.end(), k) ==
+                sess.held_intents.end()) {
+                sess.held_intents.push_back(k);
+            }
+        }
         sess.intent_owner = owner;
+        LOG << "[BATCH][intent-done] fd=" << fd << " owner=" << owner
+                  << " nkeys=" << sess.held_intents.size()
+                  << " elapsed_ms=" << batch_elapsed_ms() << std::endl;
     }
 
     // 事务生命周期由 batch 内的 prepared BEGIN/COMMIT operation 显式驱动，
@@ -1744,12 +1758,15 @@ static bool handle_exec_batch(int fd, const std::string &payload, uint8_t flags,
               << " result_count=" << result_count
               << " elapsed_ms=" << batch_elapsed_ms() << std::endl;
 
-    // 写意向释放（No-Wait / 短超时模式）：意向只在【本 batch】内有效，batch 结束
-    // 时无条件释放——不跨多个 EXEC_BATCH 的网络往返持有（事务仍活动时，如 Payment
-    // 的 BEGIN 批与 COMMIT 批分属两个 batch 往返，后续 batch 会在执行前重新为其写
-    // 操作获取意向）。跨 batch 的写写冲突由 MVCC mark_delete 链尾检测兜底（对齐
-    // rmdb-newwww 纯 MVCC 语义），正确性不依赖意向。
-    release_session_intents(sess);
+    // 写意向释放（事务级持有，对齐 rmdb-guan-final_2）：意向从首个写 batch 获取后
+    // 随事务持有到 commit/abort（sess.txn_id 归 INVALID）才释放——避免同 key 写者
+    // 在事务中途被后来者抢占（逐 batch 释放会放大 mark_delete abort 风暴，使只读
+    // 查询在共享 MVCC 结构上被拖慢）；No-Wait 50ms 保证同 key 排队不产生 15s 级
+    // 长阻塞（云端 Payment p50 = 18.4s 的根因）。批内任一 op 失败时 execute_core 已
+    // abort 并清空 txn_id，批末尾即满足释放条件；未开启事务的只读批 held 为空。
+    if (sess.txn_id == INVALID_TXN_ID) {
+        release_session_intents(sess);
+    }
 
     // 构造 BATCH_RESULT
     // 字段布局（参照附件A + 参考实现 EncodeBatchResult）：
@@ -1781,6 +1798,12 @@ static bool handle_exec_batch(int fd, const std::string &payload, uint8_t flags,
 // ---------------------------------------------------------------------------
 void handle_wire_connection(int fd, const WireDeps &deps) {
     WireSession sess;
+    // 连接级意向 owner：高位置 1 的单调序号（与 txn_id 空间隔离）。
+    // 同一连接跨多个 EXEC_BATCH 的意向统一归属该 id，使意向可从首个写 batch
+    // 持有到事务结束（对齐 rmdb-guan-final_2 的事务级写意向），释放时按同一
+    // owner 精确匹配（IntentManager::release 校验 owner，混合 owner 会泄漏）。
+    static std::atomic<uint64_t> s_session_owner_seq{1};
+    sess.session_owner = (1ULL << 63) | s_session_owner_seq.fetch_add(1);
 
     while (true) {
         FrameHeader header;

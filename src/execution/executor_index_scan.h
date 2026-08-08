@@ -589,8 +589,14 @@ class IndexScanExecutor : public AbstractExecutor {
                 // 判据，理论上存在"登记集合被提前清除但索引条目已缺失"的时序窗口，
                 // 无条件补漏让点查对索引/登记集合的任何不一致都自愈（TPC-C 下查询
                 // 引用的索引列从不被 UPDATE，各列集合为空，成本仅为 64 分片锁探测）。
+                // 唯一允许的短路：本表【无任何版本链】（table_has_version_chains）。
+                // 无链 ⇔ 该表从未被 mark_delete/UPDATE/DELETE 登记过 ⇒ deleted_rids /
+                // changed_col_rids 对所有分片必为空 ⇒ absent/changed 补漏结果恒为空集，
+                // 跳过不改变结果。与"有链时无条件补漏"（round-4 自愈语义）兼容：
+                // 链一旦建立（含并发未提交写者），本门控立即失效、补漏恢复无条件。
                 if (context_ != nullptr && context_->mvcc_mgr_ != nullptr && context_->txn_ != nullptr &&
-                    is_mvcc_level(context_->txn_->get_isolation_level())) {
+                    is_mvcc_level(context_->txn_->get_isolation_level()) &&
+                    context_->mvcc_mgr_->table_has_version_chains(tab_name_)) {
                     auto& cols_ref = cols_;
                     auto& conds_ref = conds_;
                     std::function<bool(const char*)> rec_matcher =
