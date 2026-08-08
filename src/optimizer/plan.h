@@ -88,7 +88,17 @@ class ScanPlan : public Plan
         size_t len_;                               
         std::vector<Condition> fed_conds_;
         std::vector<std::string> index_col_names_;
-    
+
+        // ORDER BY + LIMIT 下推到 IndexScan（对齐参考库 rmdb-newwww 的
+        // index_scan_satisfies_order + index_order_bys_/index_limit_）：单表索引
+        // 扫描且排序列是索引的一列、其前所有索引列均有等值条件时，索引序天然满足
+        // ORDER BY，executor 按正/逆序扫描并达到 index_limit_ 行提前短路，避免
+        // "全分区扫描 + 全排序"（TPC-C OrderStatus 的 orders 查询按 o_id DESC
+        // LIMIT 1 即依赖此优化，否则每笔事务扫 3 万行/仓区）。
+        bool index_ordered_ = false;
+        TabCol index_order_col_;
+        bool index_order_desc_ = false;
+        int index_limit_ = -1;   // LIMIT 行数（>0 时 executor 短路；-1 = 不限，仅有序输出）
 };
 
 class JoinPlan : public Plan

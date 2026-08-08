@@ -443,7 +443,15 @@ std::shared_ptr<Plan> Planner::physical_optimization(std::shared_ptr<Query> quer
     // 处理 LIMIT
     auto x_stmt = std::dynamic_pointer_cast<ast::SelectStmt>(query->parse);
     if (x_stmt && x_stmt->limit > 0) {
-        plan = std::make_shared<LimitPlan>(std::move(plan), x_stmt->limit);
+        // 若 ORDER BY+LIMIT 已下推到 IndexScan（索引有序 + 扫描短路），
+        // 顶层不再包 LimitPlan（generate_sort_plan 已把 limit 写入 scan）。
+        bool limit_pushed = false;
+        if (auto scan = std::dynamic_pointer_cast<ScanPlan>(plan)) {
+            limit_pushed = scan->index_ordered_ && scan->index_limit_ >= 0;
+        }
+        if (!limit_pushed) {
+            plan = std::make_shared<LimitPlan>(std::move(plan), x_stmt->limit);
+        }
     }
 
     return plan;
@@ -684,6 +692,49 @@ std::shared_ptr<Plan> Planner::generate_sort_plan(std::shared_ptr<Query> query, 
 
     if (sort_tab_cols.empty()) {
         return plan;
+    }
+
+    // ORDER BY + LIMIT 下推到 IndexScan（对齐参考库 rmdb-newwww 的
+    // index_scan_satisfies_order + index_order_bys_/index_limit_ 下推）：
+    // 单列排序 + 单表 IndexScan，且排序列是索引的一列、其前所有索引列均有等值
+    // 条件时，索引序天然满足 ORDER BY —— 省略 Sort 算子，扫描器正/逆序直接有序
+    // 输出；LIMIT 也一并下推（index_limit_ > 0 时扫描达到行数即短路）。
+    // 典型场景：TPC-C OrderStatus 的 orders 查询 WHERE o_w_id=? AND o_d_id=? AND
+    // o_c_id=? ORDER BY o_id DESC LIMIT 1 —— 索引 (o_w_id,o_d_id,o_id) 前缀等值、
+    // o_id 恰为排序列，下推后逆序扫描第一个匹配 o_c_id 的行即返回，成本
+    // O(该客户订单数) 而非 O(仓区订单数 ≈ 3 万行)。
+    if (!has_aggregate && sort_tab_cols.size() == 1) {
+        if (auto scan = std::dynamic_pointer_cast<ScanPlan>(plan)) {
+            if (scan->tag == T_IndexScan) {
+                const TabCol &oc = sort_tab_cols[0];
+                if (oc.tab_name == scan->tab_name_) {
+                    auto order_pos = std::find(scan->index_col_names_.begin(),
+                                               scan->index_col_names_.end(), oc.col_name);
+                    if (order_pos != scan->index_col_names_.end()) {
+                        bool prefix_eq = true;
+                        for (auto it = scan->index_col_names_.begin(); it != order_pos; ++it) {
+                            bool eq = false;
+                            for (const auto &cond : scan->conds_) {
+                                if (cond.op == OP_EQ && cond.is_rhs_val &&
+                                    cond.lhs_col.tab_name == scan->tab_name_ &&
+                                    cond.lhs_col.col_name == *it) {
+                                    eq = true;
+                                    break;
+                                }
+                            }
+                            if (!eq) { prefix_eq = false; break; }
+                        }
+                        if (prefix_eq) {
+                            scan->index_ordered_ = true;
+                            scan->index_order_col_ = oc;
+                            scan->index_order_desc_ = sort_is_descs[0];
+                            scan->index_limit_ = (x->limit > 0) ? x->limit : -1;
+                            return plan;  // 跳过 MultiSortPlan；LIMIT 由 executor 短路
+                        }
+                    }
+                }
+            }
+        }
     }
 
     return std::make_shared<MultiSortPlan>(std::move(plan), sort_tab_cols, sort_is_descs);

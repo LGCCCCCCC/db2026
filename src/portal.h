@@ -256,7 +256,13 @@ class Portal
                 return std::make_unique<SeqScanExecutor>(sm_manager_, x->tab_name_, x->conds_, context);
             }
             else {
-                return std::make_unique<IndexScanExecutor>(sm_manager_, x->tab_name_, x->conds_, x->index_col_names_, context);
+                // ORDER BY + LIMIT 下推：planner 在 generate_sort_plan 判定索引序天然
+                // 满足排序（排序列是索引列且其前索引列全等值）后设置下推字段；
+                // executor 据此走有序短路输出路径（IxReverseScan 逆序 / IxScan 正序）。
+                return std::make_unique<IndexScanExecutor>(sm_manager_, x->tab_name_, x->conds_,
+                                                           x->index_col_names_, x->index_ordered_,
+                                                           x->index_order_col_, x->index_order_desc_,
+                                                           x->index_limit_, context);
             } 
         } else if(auto x = std::dynamic_pointer_cast<JoinPlan>(plan)) {
             if (x->use_index_join_) {

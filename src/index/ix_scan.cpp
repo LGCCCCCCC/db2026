@@ -145,3 +145,154 @@ void IxScan::current_key(std::string *out) const {
     out->assign(current_guard_->get_key(iid_.slot_no),
                 static_cast<size_t>(ih_->file_hdr_->col_tot_len_));
 }
+
+// ---------------------------------------------------------------------------
+// IxReverseScan：从 upper 前一个元素逆序扫到 lower（含）。用于 ORDER BY 索引列
+// DESC 且 LIMIT 下推的查询（如 TPC-C OrderStatus 的 orders 查询按 o_id DESC LIMIT 1），
+// 让扫描器直接按索引逆序输出并提前短路，避免"全分区扫描 + 全排序"。
+// 与 IxScan 的锁序一致：任一时刻至多持一个叶的 Shared latch。
+// ---------------------------------------------------------------------------
+void IxReverseScan::pin_current_leaf() {
+    if (end_ || iid_.page_no == IX_LEAF_HEADER_PAGE || iid_.page_no == IX_NO_PAGE) {
+        return;
+    }
+    current_guard_ = ih_->fetch_node_guard(iid_.page_no, LatchMode::Shared);
+}
+
+bool IxReverseScan::move_prev_from(const Iid &from, Iid *out) {
+    if (from.page_no == IX_LEAF_HEADER_PAGE || from.page_no == IX_NO_PAGE) {
+        // 范围终点是文件尾哨兵（leaf_end）：从 last_leaf 的最后 slot 开始
+        std::shared_lock<std::shared_mutex> lock(ih_->root_latch_);
+        page_id_t last = ih_->file_hdr_->last_leaf_;
+        if (last == IX_LEAF_HEADER_PAGE || last == IX_NO_PAGE) {
+            return false;
+        }
+        IxNodeHandleGuard node = ih_->fetch_node_guard(last, LatchMode::Shared);
+        // 跳过墓碑/空叶：沿 prev_leaf 链回跳
+        while (node && (node->is_tombstone() || node->get_size() == 0)) {
+            page_id_t pp = node->get_prev_leaf();
+            if (pp == IX_LEAF_HEADER_PAGE || pp == IX_NO_PAGE) {
+                return false;
+            }
+            node.reset();
+            node = ih_->fetch_node_guard(pp, LatchMode::Shared);
+        }
+        if (!node || !node->is_leaf_page() || node->get_size() == 0) {
+            return false;
+        }
+        *out = {node->get_page_no(), node->get_size() - 1};
+        return true;
+    }
+
+    IxNodeHandleGuard node = ih_->fetch_node_guard(from.page_no, LatchMode::Shared);
+    if (!node || !node->is_leaf_page()) {
+        return false;
+    }
+    if (from.slot_no > 0) {
+        *out = {from.page_no, from.slot_no - 1};
+        return true;
+    }
+    // slot 0：沿 prev_leaf 链回跳到上一个 live 叶的最后 slot。
+    // 单锁纪律：先从当前叶读出 prev_page，reset 释放其 latch+pin 后再 fetch prev，
+    // 任一时刻至多持一个叶的 Shared latch（与 IxScan 一致）。否则逆序 reader
+    // "持叶 A shared 取 prev(A) shared" 与写路径 split "持叶 X exclusive 取
+    // right(X) exclusive"（更新右邻 prev 指针）成环死锁。
+    page_id_t prev_page = node->get_prev_leaf();
+    node.reset();
+    if (prev_page == IX_LEAF_HEADER_PAGE || prev_page == IX_NO_PAGE) {
+        return false;
+    }
+    IxNodeHandleGuard prev = ih_->fetch_node_guard(prev_page, LatchMode::Shared);
+    while (prev && (prev->is_tombstone() || prev->get_size() == 0)) {
+        page_id_t pp = prev->get_prev_leaf();
+        if (pp == IX_LEAF_HEADER_PAGE || pp == IX_NO_PAGE) {
+            return false;
+        }
+        prev.reset();
+        prev = ih_->fetch_node_guard(pp, LatchMode::Shared);
+    }
+    if (!prev || !prev->is_leaf_page() || prev->get_size() == 0) {
+        return false;
+    }
+    *out = {prev->get_page_no(), prev->get_size() - 1};
+    return true;
+}
+
+IxReverseScan::IxReverseScan(const IxIndexHandle *ih, const Iid &lower, const Iid &upper, BufferPoolManager *bpm)
+    : ih_(ih), begin_(lower) {
+    (void)bpm;
+    if (lower == upper) {
+        end_ = true;  // 空范围
+        return;
+    }
+    if (!move_prev_from(upper, &iid_)) {
+        end_ = true;
+        return;
+    }
+    pin_current_leaf();
+    // 起点落在墓碑/空叶：沿 prev 链回跳到 live 叶（单锁纪律：先释放当前叶锁再取前驱）
+    while (!end_ && current_guard_ &&
+           (current_guard_->is_tombstone() || current_guard_->get_size() == 0)) {
+        current_guard_.reset();
+        Iid next;
+        if (!move_prev_from(iid_, &next)) {
+            end_ = true;
+            return;
+        }
+        iid_ = next;
+        pin_current_leaf();
+    }
+    if (!end_ && (!current_guard_ || !current_guard_->is_leaf_page())) {
+        end_ = true;
+    }
+}
+
+void IxReverseScan::next() {
+    if (end_) return;
+    if (iid_ == begin_) {
+        end_ = true;
+        current_guard_.reset();
+        return;
+    }
+    // 防御：guard 状态异常时重新 pin
+    if (!current_guard_ || current_guard_.latch_mode() != LatchMode::Shared ||
+        !current_guard_->is_leaf_page() || iid_.slot_no >= current_guard_->get_size()) {
+        pin_current_leaf();
+    }
+    if (!current_guard_) {
+        end_ = true;
+        return;
+    }
+    if (iid_.slot_no > 0) {
+        iid_.slot_no--;
+        return;
+    }
+    // 跨叶：单锁纪律，先释放当前叶锁再取上一个 live 叶的最后 slot
+    current_guard_.reset();
+    Iid next;
+    if (!move_prev_from(iid_, &next)) {
+        end_ = true;
+        return;
+    }
+    iid_ = next;
+    pin_current_leaf();
+    // 跳过墓碑/空叶（每次 move_prev_from 前已释放当前叶锁）
+    while (!end_ && current_guard_ &&
+           (current_guard_->is_tombstone() || current_guard_->get_size() == 0)) {
+        current_guard_.reset();
+        Iid n2;
+        if (!move_prev_from(iid_, &n2)) {
+            end_ = true;
+            return;
+        }
+        iid_ = n2;
+        pin_current_leaf();
+    }
+}
+
+Rid IxReverseScan::rid() const {
+    if (end_ || !current_guard_ || iid_.slot_no >= current_guard_->get_size()) {
+        throw IndexEntryNotFoundError();
+    }
+    return current_guard_->get_rid(iid_.slot_no);
+}

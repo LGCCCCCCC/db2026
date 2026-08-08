@@ -63,3 +63,42 @@ class IxScan : public RecScan {
 
     const Iid &iid() const { return iid_; }
 };
+
+// 逆序遍历叶子结点（索引有序 + ORDER BY DESC + LIMIT 下推用）。
+// 语义与 IxScan 互补：IxScan 从 lower 正向扫到 upper；本类从 upper 的前一个元素
+// 逆序扫到 lower（含），即覆盖 [lower, upper) 的倒序。当前叶 guard 跨 next() 保持，
+// 沿 prev_leaf 链逆序推进（跳过墓碑/空叶），锁序与 IxScan 一致：任一时刻至多持
+// 一个叶的 Shared latch，跨叶先 reset 再 fetch，无两叶锁叠放 → 与写者无死锁。
+class IxReverseScan : public RecScan {
+    const IxIndexHandle *ih_;
+    Iid iid_;   // 当前元素
+    Iid begin_; // 逆序下界（含，等于 executor 的 lower_）；iid_ 递减至 begin_ 后结束
+    bool end_ = false;
+    // 当前叶 guard（Shared latch），跨 next() 保持，覆盖 iid_ 所在叶
+    IxNodeHandleGuard current_guard_;
+
+    // 给定 from（范围终点或当前元素），计算其前一个元素（逆序意义下）。
+    // from 落在墓碑/空叶时沿 prev_leaf 链回跳到上一个 live 叶。
+    // 返回 false 表示已越过链表头（无前驱）。
+    bool move_prev_from(const Iid &from, Iid *out);
+
+    // 以 iid_.page_no 重新 pin 当前叶（Shared latch）
+    void pin_current_leaf();
+
+   public:
+    // begin/end 语义与 IxScan 相同（[lower, upper)），只是方向为逆序。
+    // bpm 不再使用（节点获取经 ih_ 完成）。
+    IxReverseScan(const IxIndexHandle *ih, const Iid &lower, const Iid &upper, BufferPoolManager *bpm);
+
+    // 持有页级 latch（不可拷贝）
+    IxReverseScan(const IxReverseScan &) = delete;
+    IxReverseScan &operator=(const IxReverseScan &) = delete;
+
+    void next() override;
+
+    bool is_end() const override { return end_; }
+
+    Rid rid() const override;
+
+    const Iid &iid() const { return iid_; }
+};

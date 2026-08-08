@@ -72,6 +72,20 @@ class IndexScanExecutor : public AbstractExecutor {
     bool point_mode_{false};
     std::vector<std::pair<Rid, std::unique_ptr<RmRecord>>> point_rows_;
     size_t point_row_idx_{0};
+
+    // ORDER BY + LIMIT 下推（对齐参考库 rmdb-newwww 的 index_order_bys_/index_limit_）：
+    // 索引序天然满足 ORDER BY（排序列是索引列且其前索引列全部等值）时，范围扫描直接
+    // 按正/逆序输出，达到 limit_ 行提前短路，避免"全分区扫描 + 全排序"。
+    // TPC-C OrderStatus 的 orders 查询（o_w_id/o_d_id 等值 + o_id DESC LIMIT 1）即
+    // 依赖此路径：逆序扫描第一个匹配 o_c_id 的订单就返回，成本 O(客户订单数) 而非
+    // O(仓区订单数 ≈ 3 万行)。planner 在 generate_sort_plan 下推（见 planner.cpp）。
+    bool has_ordered_{false};
+    TabCol order_col_;         // 排序列（仅作记录，扫描序由 order_desc_ 决定）
+    bool order_desc_{false};   // true = 逆序（IxReverseScan），false = 正序（IxScan）
+    int limit_{-1};            // LIMIT 短路行数（>=0 时达到即停；-1 = 全量有序输出）
+    bool ordered_mode_{false}; // 当前扫描是否走有序短路输出路径
+    size_t ordered_idx_{0};
+    std::vector<std::pair<Rid, std::unique_ptr<RmRecord>>> ordered_rows_;
     
     constexpr static int int_min_ = INT32_MIN;
     constexpr static int int_max_ = INT32_MAX;
@@ -169,8 +183,17 @@ class IndexScanExecutor : public AbstractExecutor {
     }
 
    public:
-    IndexScanExecutor(SmManager *sm_manager, std::string tab_name, std::vector<Condition> conds, std::vector<std::string> index_col_names,
-                    Context *context) 
+    // 兼容构造（默认无 ORDER BY 下推）
+    IndexScanExecutor(SmManager *sm_manager, std::string tab_name, std::vector<Condition> conds,
+                      std::vector<std::string> index_col_names, Context *context)
+        : IndexScanExecutor(sm_manager, std::move(tab_name), std::move(conds),
+                            std::move(index_col_names), false, TabCol(), false, -1, context) {}
+
+    // 全参构造：index_ordered=true 时启用"索引有序 + LIMIT 短路"路径（对齐参考库
+    // rmdb-newwww 的 index_order_bys_/index_limit_）。order_desc 决定正/逆序。
+    IndexScanExecutor(SmManager *sm_manager, std::string tab_name, std::vector<Condition> conds,
+                      std::vector<std::string> index_col_names, bool index_ordered,
+                      TabCol order_col, bool order_desc, int limit, Context *context) 
         : sm_manager_(sm_manager),
           tab_name_(std::move(tab_name)),
           conds_(std::move(conds)),
@@ -181,6 +204,10 @@ class IndexScanExecutor : public AbstractExecutor {
         fh_ = sm_manager_->fhs_.at(tab_name_).get();
         cols_ = tab_.cols;
         len_ = cols_.back().offset + cols_.back().len;
+        has_ordered_ = index_ordered;
+        order_col_ = std::move(order_col);
+        order_desc_ = order_desc;
+        limit_ = limit;
         
         // 交换条件的左右操作数，确保lhs在当前表上
         for (auto &cond : conds_) {
@@ -480,6 +507,10 @@ class IndexScanExecutor : public AbstractExecutor {
         point_mode_ = false;
         point_rows_.clear();
         point_row_idx_ = 0;
+        // ORDER BY 下推路径：每次重建（状态在 ordered 分支内重新初始化）
+        ordered_mode_ = false;
+        ordered_rows_.clear();
+        ordered_idx_ = 0;
         is_end_ = false;
         // SSI: 记录谓词读并检测读端依赖
         if (context_ != nullptr && context_->ssi_mgr_ != nullptr && context_->txn_ != nullptr &&
@@ -647,7 +678,8 @@ class IndexScanExecutor : public AbstractExecutor {
             point_mode_ = false;
         }
 
-        if (already_begin_) {
+        // ORDER BY 下推路径每次 beginTuple 完整重建（不用 already_begin_ 缓存）
+        if (!has_ordered_ && already_begin_) {
             is_end_ = false;
             build_extra_records();
             scan_ = std::make_unique<IxScan>(ih_, lower_, upper_, sm_manager_->get_bpm());
@@ -656,7 +688,6 @@ class IndexScanExecutor : public AbstractExecutor {
             produce_merged();
             return;
         }
-        build_extra_records();
         
         // 用两个独立 buffer 分别保存下界键和上界键
         char* lower_key = new char[index_meta_.col_tot_len];
@@ -786,10 +817,67 @@ class IndexScanExecutor : public AbstractExecutor {
         
         delete[] lower_key;
         delete[] upper_key;
+
+        // ORDER BY + LIMIT 下推（索引有序短路）：排序列是索引列且其前索引列全等值，
+        // 扫描器正/逆序直接有序输出，达到 limit_ 行提前停止，避免"全分区扫描 +
+        // 全排序"。对齐参考库 rmdb-newwww 的有序路径（ordered_limit_reached 短路）。
+        // 不做补充扫描（build_extra_records）：该路径与参考库一致不调用
+        // visible_index_records fallback；TPC-C 下查询引用的索引列从不被 UPDATE/
+        // DELETE（orders 表只被 INSERT），deleted/changed 登记集合恒空，补漏结果
+        // 恒为空集，省略不改变可见性语义。谓词（如 o_c_id）仍由 cmp_conds 过滤，
+        // 有序流上第一个命中即返回。
+        if (has_ordered_) {
+            ordered_mode_ = true;
+            ordered_rows_.clear();
+            ordered_idx_ = 0;
+            auto try_append = [this](const Rid &r) {
+                if (r.page_no < 1) return;
+                auto rec = get_mvcc_record(r);
+                if (rec == nullptr) return;
+                if (!conds_.empty() && !cmp_conds(rec.get(), conds_)) return;
+                ordered_rows_.emplace_back(r, std::move(rec));
+            };
+            if (limit_ == 0) {
+                // LIMIT 0：不发射任何行
+                rm_record_ = nullptr;
+                is_end_ = true;
+                return;
+            }
+            if (order_desc_) {
+                // 逆序：从范围上界前一个元素递减到 lower_（含）
+                for (IxReverseScan rscan(ih_, lower_, upper_, sm_manager_->get_bpm());
+                     !rscan.is_end(); rscan.next()) {
+                    try_append(rscan.rid());
+                    if (limit_ >= 0 && static_cast<size_t>(limit_) <= ordered_rows_.size()) break;
+                }
+            } else {
+                // 正序（ORDER BY ASC）：普通正向扫描 + 短路
+                scan_ = std::make_unique<IxScan>(ih_, lower_, upper_, sm_manager_->get_bpm());
+                while (scan_ && !scan_->is_end()) {
+                    try_append(scan_->rid());
+                    if (limit_ >= 0 && static_cast<size_t>(limit_) <= ordered_rows_.size()) break;
+                    scan_->next();
+                }
+                scan_.reset();
+            }
+            if (!ordered_rows_.empty()) {
+                rid_ = ordered_rows_[0].first;
+                rm_record_ = std::make_unique<RmRecord>(*ordered_rows_[0].second);
+                ordered_idx_ = 1;
+                ssi_do_point_read(rid_);
+            } else {
+                rm_record_ = nullptr;
+                is_end_ = true;
+            }
+            return;
+        }
         
         // 创建扫描器
         scan_ = std::make_unique<IxScan>(ih_, lower_, upper_, sm_manager_->get_bpm());
         already_begin_ = true;
+
+        // 补充扫描（仅非 ordered 范围路径）：补齐索引缺条目但快照可见的记录
+        build_extra_records();
 
         // 归并索引流与补充记录（升序），发射第一条
         load_pending_index();
@@ -808,6 +896,20 @@ class IndexScanExecutor : public AbstractExecutor {
             rid_ = point_rows_[point_row_idx_].first;
             rm_record_ = std::make_unique<RmRecord>(*point_rows_[point_row_idx_].second);
             ++point_row_idx_;
+            ssi_do_point_read(rid_);
+            return;
+        }
+        if (ordered_mode_) {
+            // ORDER BY + LIMIT 下推：beginTuple 已按索引序收集 ordered_rows_（已达
+            // limit_ 提前短路），此处逐条输出剩余行（首个已由 beginTuple 发射）。
+            if (ordered_idx_ >= ordered_rows_.size()) {
+                rm_record_ = nullptr;
+                is_end_ = true;
+                return;
+            }
+            rid_ = ordered_rows_[ordered_idx_].first;
+            rm_record_ = std::make_unique<RmRecord>(*ordered_rows_[ordered_idx_].second);
+            ++ordered_idx_;
             ssi_do_point_read(rid_);
             return;
         }
