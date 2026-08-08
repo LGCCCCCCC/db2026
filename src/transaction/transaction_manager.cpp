@@ -339,11 +339,23 @@ void TransactionManager::abort(Transaction * txn, LogManager *log_manager) {
     }
     
     // 5. MVCC: 撤销所有版本修改
-    mvcc_manager_.abort_versions(txn->get_transaction_id());
-    mvcc_manager_.remove_active_txn(txn->get_transaction_id());
-    // B3-2：从 Watermark 中移除已结束事务（放 remove_active_txn 之后，
-    // 保持 current_reads_ 为活跃集合超集，水位保守下界不变）。
-    running_txns_.RemoveTxn(txn->get_start_ts());
+    // C1：与 begin/commit 共用 stmt_cc_latch_ 作为最外层锁。abort 的版本清理
+    // （abort_versions）与活跃事务移除（remove_active_txn）放进同一临界区，使
+    // "活跃集合读取"（mark_delete 的活跃性判定快照 / commit_versions 的
+    // no_concurrent_txns 裁剪判定）与"abort 清理版本链"互斥——对齐参考实现
+    // rmdb-newwww 的 abort 在 mvcc_latch_ 下完成整段 MVCC 清理的语义，消除
+    // "abort 清除删除标记/移除版本 与 并发 commit 内联裁剪判定"之间的竞态窗口
+    // （该窗口可能让提交者误判 no_concurrent_txns 而裁剪掉读者仍可见的层，
+    // 引发点查 0 行 → abort 风暴）。锁序：本锁恒为最外层，内部只取各分片锁/
+    // latch_，与 commit 路径同序，不会死锁。
+    {
+        std::lock_guard<std::mutex> cc(stmt_cc_latch_);
+        mvcc_manager_.abort_versions(txn->get_transaction_id());
+        mvcc_manager_.remove_active_txn(txn->get_transaction_id());
+        // B3-2：从 Watermark 中移除已结束事务（放 remove_active_txn 之后，
+        // 保持 current_reads_ 为活跃集合超集，水位保守下界不变）。
+        running_txns_.RemoveTxn(txn->get_start_ts());
+    }
     
     // 6. SSI: 清理事务的读写集和依赖关系
     ssi_manager_.cleanup_txn(txn->get_transaction_id());

@@ -60,30 +60,18 @@ class IndexScanExecutor : public AbstractExecutor {
     std::unique_ptr<RmRecord> pend_idx_rec_;
     Rid pend_idx_rid_;
     bool pend_idx_valid_{false};
-    // Part 3（修复 2）：all_eq 点查的防御性回退状态。
-    // force_extra_scan_ = true 时强制 build_extra_records 走完整补充扫描（绕过快速出口）；
-    // extra_fallback_done_ 保证每次 beginTuple 只兜底一次（避免索引流 0 行时无限重扫）。
-    // fast_path_skipped_ 记录本次 beginTuple 中 build_extra_records 是否走了快速出口
-    // （登记集合为空 → 跳过补充扫描）。兜底仅在快速路径真实发生时才允许触发：
-    // 若初始即为完整补充扫描，其候选已全部发射，扫描耗尽时再兜底重建会把同一 rid
-    // 重复发射（"2行"症状：同一条记录被输出两次，破坏"点查恰好 1 行"断言）。
-    bool force_extra_scan_{false};
-    bool extra_fallback_done_{false};
-    bool fast_path_skipped_{false};
-    // Part 3（修复 2）：本扫描已发射的 rid（仅 all_eq 点查维护，非 all_eq 为空集）。
-    // 兜底重建可能把"索引流已发射过的行"（快照下同一 rid 的可见版本）再次补进
-    // extra_recs_，发射前查重避免同一条记录被输出两次（"2行"）。非 all_eq 扫描
-    // 无兜底路径，无需维护。
-    std::set<Rid, RidCompare> emitted_rids_;
-    
-    // Part 4（对齐修复）：all_eq 点查的直接键探测模式。绕过范围扫描机制，
-    // 用 ih_->get_value 一次下探到叶并精确匹配（lower_bound + 全键相等校验），
-    // 候选 rid 直接作为索引流（唯一索引通常恰好 1 个；非唯一索引返回全部同键行）。
-    // 消除点查对"两次下探 + 叶链范围扫描 + 空叶/墓碑跳过 + end 钳制"的依赖，
-    // 对齐参考库 get_unique_value/get_value —— 云端 5M 行规模下点查 0 行的主要风险源。
+    // 方案 B（对齐参考库 visible_index_records）：all_eq 点查 = 逐候选重建版本链。
+    // beginTuple 一次性构建候选行 —— 主候选来自 ih_->get_value 的 rid 列表，逐候选
+    // 调用 get_mvcc_record 重建版本链（0=物理读 / 1=版本数据 / -1=纯读路径跳过）；
+    // fallback 来自本表未稳定登记集合（deleted_rids_ / changed_col_rids，对应参考库
+    // table_deleted_version_keys_ / table_changed_col_version_keys_），同样逐候选重建。
+    // 构建期完成谓词过滤与 rid 级去重，nextTuple 逐条输出。彻底移除 Part 3 的
+    // "索引流 0 行 → 重查登记集合 → 强制重扫"双检兜底状态机 —— 兜底依赖 beginTuple
+    // 时刻登记集合为空这一脆弱前提，重扫又会重复发射同一 rid（"2行"）；点查漏读
+    // 已由 fallback 精确补齐（对齐参考库），不再需要该窗口。
     bool point_mode_{false};
-    std::vector<Rid> point_rids_;
-    size_t point_idx_{0};
+    std::vector<std::pair<Rid, std::unique_ptr<RmRecord>>> point_rows_;
+    size_t point_row_idx_{0};
     
     constexpr static int int_min_ = INT32_MIN;
     constexpr static int int_max_ = INT32_MAX;
@@ -248,22 +236,16 @@ class IndexScanExecutor : public AbstractExecutor {
         if (context_ == nullptr || context_->mvcc_mgr_ == nullptr || context_->txn_ == nullptr) return;
         if (!is_mvcc_level(context_->txn_->get_isolation_level())) return;
 
-        // Part 2（修复 A）+ OrderStatus 修复：无未稳定集合 ⇒ 补充扫描必为空集。
-        // table_has_unsettled_entries 为 false 保证本表无"被并发删除/改键但对当前
-        // 快照仍可见"的行（dirty_rids_/deleted_rids_ 均为空）⇒ 索引对当前快照完全
-        // 权威，补充扫描必为空集，直接返回。对 all_eq 点查与范围扫描（OrderStatus 的
-        // ORDER BY 明细、COUNT 范围条件均在此列）都成立 —— 消除只读查询在 warmup
-        // 并发写大时每次 O(全表脏行集合) 的补充扫描（60s 超时的直接成因）。
+        // 无未稳定集合 ⇒ 补充扫描必为空集：table_has_unsettled_entries 为 false
+        // 保证本表无"被并发删除/改键但对当前快照仍可见"的行（dirty_rids_/
+        // deleted_rids_ 均为空）⇒ 索引对当前快照完全权威，补充扫描必为空集，直接
+        // 返回。对 all_eq 点查（其 fallback 在主候选路径内按键级精确补漏）与范围
+        // 扫描（OrderStatus 的 ORDER BY 明细、COUNT 范围条件均在此列）都成立 ——
+        // 消除只读查询在 warmup 并发写大时每次 O(全表脏行集合) 的补充扫描（60s
+        // 超时的直接成因）。
         // 语义等价性：beginTuple 时刻集合为空 ⇒ 此刻构建补充也必为空；与 beginTuple
         // 同时发生的并发删/改，无论是否走本门控都存在相同竞速窗口，行为等价。
-        // 保守性：存在未稳定登记 / force_extra_scan_（Part 3 防御性回退）/ 非 MVCC
-        // 路径均走原补充扫描，行为不变。
-        // 门控从 all_eq 扩展到所有查询：无未稳定集合时，补充扫描必为空集，直接跳过。
-        // 对 all_eq 点查保留 Part 3 双检兜底（fast_path_skipped_ 标记走快速出口，
-        // 供索引流 0 命中时重查 table_has_unsettled_entries 触发防御性重扫）。
-        if (!force_extra_scan_ &&
-            !context_->mvcc_mgr_->table_has_unsettled_entries(tab_name_)) {
-            if (all_eq_) fast_path_skipped_ = true;  // 仅 all_eq 有 Part 3 双检兜底
+        if (!context_->mvcc_mgr_->table_has_unsettled_entries(tab_name_)) {
             return;
         }
 
@@ -362,24 +344,9 @@ class IndexScanExecutor : public AbstractExecutor {
     }
 
     // 把索引流推进到下一条满足谓词且可见的记录，缓存到 pend_idx_*。
-    // point_mode_（all_eq 点查直接键探测）时索引流来自 get_value 的候选 rid 列表；
-    // 否则来自 IxScan 范围扫描流。
+    // 仅范围扫描（IxScan 流）使用；all_eq 点查走方案 B 的逐候选重建路径（见 beginTuple）。
     void load_pending_index() {
         pend_idx_valid_ = false;
-        if (point_mode_) {
-            while (point_idx_ < point_rids_.size()) {
-                Rid r = point_rids_[point_idx_++];
-                if (r.page_no < 1) continue;  // 跳过无效Rid
-                auto rec = get_mvcc_record(r);
-                if (rec == nullptr) continue;
-                if (!conds_.empty() && !cmp_conds(rec.get(), conds_)) continue;
-                pend_idx_rid_ = r;
-                pend_idx_rec_ = std::move(rec);
-                pend_idx_valid_ = true;
-                return;
-            }
-            return;
-        }
         while (scan_ != nullptr && !scan_->is_end()) {
             Rid r = scan_->rid();
             scan_->next();
@@ -400,25 +367,6 @@ class IndexScanExecutor : public AbstractExecutor {
         while (true) {
             bool have_extra = (extra_idx_ < extra_recs_.size());
             if (!pend_idx_valid_ && !have_extra) {
-                // Part 3（修复 2）：all_eq 点查的防御性回退（双检兜底）。
-                // 快速路径（build_extra_records 时登记集合为空 → 跳过补充扫描）成立的前提
-                // 是"索引流绝对权威"，但键变化 UPDATE 的索引维护窗口（mark_delete/create_version
-                // 登记先于 delete_entry 摘条目）可能破坏该前提：登记为空时跳过的补充扫描，
-                // 恰好落在"旧键已摘、索引流 0 行"的窗口。此时索引流已耗尽且 0 行命中，
-                // 重查登记集合，若已变非空则强制重跑一次完整补充扫描兜底。
-                // fast_path_skipped_ 门控：仅当本次扫描确实走了快速出口才允许兜底。
-                // 初始即为完整补充扫描时（登记集合本就非空），其候选已在首轮发射完毕，
-                // 耗尽时兜底重建会把同一 rid 重复发射（"2行"），故直接判结束。
-                if (all_eq_ && fast_path_skipped_ && !extra_fallback_done_ &&
-                    context_ != nullptr && context_->mvcc_mgr_ != nullptr && context_->txn_ != nullptr &&
-                    is_mvcc_level(context_->txn_->get_isolation_level()) &&
-                    context_->mvcc_mgr_->table_has_unsettled_entries(tab_name_)) {
-                    extra_fallback_done_ = true;
-                    force_extra_scan_ = true;
-                    build_extra_records();
-                    force_extra_scan_ = false;
-                    continue;  // 重新循环：此时 extra_recs_ 可能已含被移动键的可见旧版本
-                }
                 rm_record_ = nullptr;
                 is_end_ = true;
                 return;
@@ -454,17 +402,6 @@ class IndexScanExecutor : public AbstractExecutor {
                 }
             }
             if (take_extra) {
-                // 兜底重建后查重：该 rid 可能已在索引流或首轮补充流发射过（快照下
-                // 同一 rid 的可见版本唯一），跳过避免同一条记录被输出两次（"2行"）。
-                if (all_eq_ && emitted_rids_.count(extra_recs_[extra_idx_].first) > 0) {
-                    if (mvcc_debug_on() && context_ != nullptr && context_->txn_ != nullptr) {
-                        std::cerr << "[IDXSCAN] REDUP txn=" << context_->txn_->get_transaction_id()
-                                  << " skip re-emit rid=(" << extra_recs_[extra_idx_].first.page_no
-                                  << "," << extra_recs_[extra_idx_].first.slot_no << ")" << std::endl;
-                    }
-                    ++extra_idx_;
-                    continue;
-                }
                 if (mvcc_debug_on() && context_ != nullptr && context_->txn_ != nullptr) {
                     std::cerr << "[IDXSCAN] EMIT_EXTRA txn=" << context_->txn_->get_transaction_id()
                               << " rid=(" << extra_recs_[extra_idx_].first.page_no
@@ -481,7 +418,6 @@ class IndexScanExecutor : public AbstractExecutor {
                 pend_idx_valid_ = false;
                 load_pending_index();  // 补充索引流前瞻
             }
-            if (all_eq_) emitted_rids_.insert(rid_);
             ssi_do_point_read(rid_);
             return;
         }
@@ -540,16 +476,11 @@ class IndexScanExecutor : public AbstractExecutor {
 
 
     void beginTuple() override {
-        // Part 3（修复 2）：每次重新扫描前重置防御性回退状态（begin 可能被复用）。
-        extra_fallback_done_ = false;
-        force_extra_scan_ = false;
-        fast_path_skipped_ = false;
-        emitted_rids_.clear();
-        is_end_ = false;
-        // Part 4：重置直接键探测状态（point mode 的候选列表随本次扫描重新探测）。
+        // 方案 B：每次重新扫描前重置 all_eq 点查状态（begin 可能被复用）。
         point_mode_ = false;
-        point_rids_.clear();
-        point_idx_ = 0;
+        point_rows_.clear();
+        point_row_idx_ = 0;
+        is_end_ = false;
         // SSI: 记录谓词读并检测读端依赖
         if (context_ != nullptr && context_->ssi_mgr_ != nullptr && context_->txn_ != nullptr &&
             is_ssi_level(context_->txn_->get_isolation_level()) && !context_->ssi_no_read_track_) {
@@ -574,14 +505,13 @@ class IndexScanExecutor : public AbstractExecutor {
             }
         }
 
-        // Part 4（对齐修复）：all_eq 点查改直接键探测（对齐参考库 get_unique_value/
-        // get_value）。构建完整索引键（all_eq_ 保证每列恰好一个 OP_EQ 常量条件），
-        // 用 ih_->get_value 一次下探到叶并精确匹配，候选 rid 直接作为索引流，
-        // 不再走"两次下探 + 叶链范围扫描"。键被并发移动/删除时 get_value 返回空 →
-        // 索引流 0 行 → 走 produce_merged 的 Part 3 兜底（重查登记集合 + 补充扫描）。
+        // 方案 B（对齐修复）：all_eq 点查 = 逐候选重建版本链（对齐参考库
+        // get_unique_value/get_value + visible_index_records）。构建完整索引键
+        // （all_eq_ 保证每列恰好一个 OP_EQ 常量条件），ih_->get_value 一次下探到叶
+        // 精确匹配得候选 rid；逐候选重建版本链并按键级 fallback 补漏（见下），
+        // 消除"两次下探 + 叶链范围扫描"与 Part 3 双检兜底状态机。
         // 每次 beginTuple 重新探测（不做 already_begin_ 缓存），保证快照与索引状态一致。
         if (all_eq_) {
-            build_extra_records();
             std::unique_ptr<char[]> exact_key(new char[index_meta_.col_tot_len]);
             memset(exact_key.get(), 0, index_meta_.col_tot_len);
             bool complete = true;
@@ -599,12 +529,114 @@ class IndexScanExecutor : public AbstractExecutor {
                 key_len += icol.len;
             }
             if (complete) {
+                // 方案 B：all_eq 点查 = 逐候选重建版本链（对齐参考库 visible_index_records）。
                 point_mode_ = true;
-                ih_->get_value(exact_key.get(), &point_rids_, context_ ? context_->txn_ : nullptr);
                 already_begin_ = true;
-                // 归并索引流（get_value 候选）与补充记录，发射第一条
-                load_pending_index();
-                produce_merged();
+
+                // 主候选：get_value 一次下探到叶精确匹配，候选 rid 逐候选调用
+                // get_mvcc_record 重建版本链（0=物理读 / 1=版本数据 / -1=纯读路径跳过
+                // → nullptr），谓词复核通过才保留 —— 与参考库 visible_record + matches
+                // 语义等价。候选被并发删除/键移动时 get_value 自然 0 命中，由下方 fallback 补。
+                std::vector<Rid> candidates;
+                ih_->get_value(exact_key.get(), &candidates, context_ ? context_->txn_ : nullptr);
+                std::set<Rid, RidCompare> seen;
+                for (const auto& rid : candidates) {
+                    if (rid.page_no < 1) continue;  // 跳过无效Rid
+                    if (!seen.insert(rid).second) continue;  // rid 级去重
+                    auto rec = get_mvcc_record(rid);
+                    if (rec == nullptr) continue;   // 快照下不可见 → 跳过该候选
+                    if (!conds_.empty() && !cmp_conds(rec.get(), conds_)) continue;
+                    point_rows_.emplace_back(rid, std::move(rec));
+                }
+
+                // fallback：本表存在未稳定登记（并发删除/改键）时，按键级集合精确补漏。
+                // 对应参考库 table_deleted_version_keys_ / table_changed_col_version_keys_
+                // 的 rid 级 fallback，消除"旧键已摘、get_value 0 命中"的漏读窗口；
+                // 同 rid 去重（seen）保证每个 rid 只发射一次，不破坏"点查恰好 1 行"。
+                if (context_ != nullptr && context_->mvcc_mgr_ != nullptr && context_->txn_ != nullptr &&
+                    is_mvcc_level(context_->txn_->get_isolation_level()) &&
+                    context_->mvcc_mgr_->table_has_unsettled_entries(tab_name_)) {
+                    auto& cols_ref = cols_;
+                    auto& conds_ref = conds_;
+                    std::function<bool(const char*)> rec_matcher =
+                        [&cols_ref, &conds_ref](const char* data) {
+                            return eval_conds_on_record(data, cols_ref, conds_ref);
+                        };
+                    // 物理不存在但快照可见（并发 DELETE 提交后，旧快照仍应看到该键）
+                    auto absent_recs = context_->mvcc_mgr_->get_visible_absent_records(
+                        tab_name_,
+                        context_->txn_->get_transaction_id(),
+                        context_->txn_->get_start_ts(),
+                        context_->txn_->get_active_at_begin(),
+                        [this](const Rid& r) { return fh_->is_record(r); },
+                        rec_matcher);
+                    for (auto& pr : absent_recs) {
+                        if (!seen.insert(pr.first).second) continue;
+                        if (conds_.empty() || cmp_conds(&pr.second, conds_)) {
+                            point_rows_.emplace_back(pr.first, std::make_unique<RmRecord>(pr.second));
+                        }
+                    }
+                    // 物理存在但索引键被并发 UPDATE 移动（旧键已摘、新键插入）。
+                    // 仅补"本次扫描谓词引用的索引列"发生变化的行（键级精确，不做全表扫）。
+                    std::vector<std::string> query_index_cols;
+                    for (const auto& cond : conds_) {
+                        if (cond.lhs_col.tab_name != tab_name_) continue;
+                        if (std::find(index_col_names_.begin(), index_col_names_.end(),
+                                      cond.lhs_col.col_name) != index_col_names_.end()) {
+                            if (std::find(query_index_cols.begin(), query_index_cols.end(),
+                                          cond.lhs_col.col_name) == query_index_cols.end()) {
+                                query_index_cols.push_back(cond.lhs_col.col_name);
+                            }
+                        }
+                    }
+                    if (!query_index_cols.empty()) {
+                        auto key_differs_lambda = [this](const char* vis_data, const char* cur_data) -> bool {
+                            for (const auto& icol : index_meta_.cols) {
+                                const ColMeta* tc = nullptr;
+                                for (const auto& c : cols_) { if (c.name == icol.name) { tc = &c; break; } }
+                                if (tc == nullptr) continue;
+                                int cmp = ix_compare(vis_data + tc->offset, cur_data + tc->offset, tc->type, tc->len);
+                                if (cmp != 0) return true;
+                            }
+                            return false;
+                        };
+                        auto updated_recs = context_->mvcc_mgr_->get_visible_changed_key_records(
+                            tab_name_,
+                            context_->txn_->get_transaction_id(),
+                            context_->txn_->get_start_ts(),
+                            context_->txn_->get_active_at_begin(),
+                            query_index_cols,
+                            [this](const Rid& r) { return fh_->is_record(r); },
+                            rec_matcher,
+                            key_differs_lambda);
+                        for (auto& pr : updated_recs) {
+                            if (!seen.insert(pr.first).second) continue;
+                            if (conds_.empty() || cmp_conds(&pr.second, conds_)) {
+                                point_rows_.emplace_back(pr.first, std::make_unique<RmRecord>(pr.second));
+                            }
+                        }
+                    }
+                }
+
+                // 排序（对齐参考库 visible_index_records：按 rid 稳定输出；
+                // 点查候选键相同，排序不影响语义，只保证输出确定性）。
+                std::sort(point_rows_.begin(), point_rows_.end(),
+                          [](const std::pair<Rid, std::unique_ptr<RmRecord>>& a,
+                             const std::pair<Rid, std::unique_ptr<RmRecord>>& b) {
+                              if (a.first.page_no != b.first.page_no) return a.first.page_no < b.first.page_no;
+                              return a.first.slot_no < b.first.slot_no;
+                          });
+
+                // 发射第一条（若有候选行）
+                if (!point_rows_.empty()) {
+                    rid_ = point_rows_[0].first;
+                    rm_record_ = std::make_unique<RmRecord>(*point_rows_[0].second);
+                    point_row_idx_ = 1;
+                    ssi_do_point_read(rid_);
+                } else {
+                    rm_record_ = nullptr;
+                    is_end_ = true;
+                }
                 return;
             }
             // 防御：all_eq_ 已保证键完整；若不完整则退回下方范围扫描路径
@@ -762,6 +794,19 @@ class IndexScanExecutor : public AbstractExecutor {
 
 
     void nextTuple() override {
+        if (point_mode_) {
+            // 方案 B：all_eq 点查从 beginTuple 构建好的候选行列表逐条输出
+            if (point_row_idx_ >= point_rows_.size()) {
+                rm_record_ = nullptr;
+                is_end_ = true;
+                return;
+            }
+            rid_ = point_rows_[point_row_idx_].first;
+            rm_record_ = std::make_unique<RmRecord>(*point_rows_[point_row_idx_].second);
+            ++point_row_idx_;
+            ssi_do_point_read(rid_);
+            return;
+        }
         // 归并：继续从索引流前瞻与补充记录中取下一条
         produce_merged();
     }

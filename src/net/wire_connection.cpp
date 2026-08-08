@@ -1571,14 +1571,19 @@ static bool handle_exec_batch(int fd, const std::string &payload, uint8_t flags,
               << " result_count=" << result_count
               << " elapsed_ms=" << batch_elapsed_ms() << std::endl;
 
-    // 写意向释放（路线 A）：改为在 batch 结束时立即无条件释放，即使 BEGIN 后事务
-    // 仍活动、跨到下一个 batch（COMMIT 在后续 batch）也不再持有意向。
-    // 参考实现 rmdb-newwww 完全没有写意向机制——并发正确性完全由 MVCC mark_delete
-    // 的链尾写写冲突检测保证（冲突即 abort，零阻塞）。原"持有到事务结束"会让热点行
-    // （warehouse/district）意向被单事务占满整个 batch 往返周期，其他客户端在 BEGIN
-    // 前被 No-Wait 拒绝 → 热点区整笔串行化，放大 Payment 60s 超时。
-    // 释放后本事务后续 batch 的写不持意向，跨事务冲突由 mark_delete 兜底。
-    release_session_intents(sess);
+    // 写意向释放（路线 A，对齐参考实现 rmdb-guan-final_2 的事务级持有）：
+    // 意向在【开启事务的那个 batch】里获取，随事务保持（跨多个 EXEC_BATCH），
+    // 在事务 commit/abort（sess.txn_id 归 INVALID）后释放。本 batch 结束时仅当
+    // 事务已结束才释放；事务仍活动（如 Payment 的 BEGIN 批与 COMMIT 批分属两个
+    // batch 往返）时继续持有，使"并发热点行写"在事务启动前被 No-Wait 拒绝
+    // （零 SQL 执行代价），而不是在 MVCC 写写冲突处执行到一半才 abort（高代价
+    // abort 风暴 → 云端 Payment EXEC_BATCH 60s 超时的候选根因）。
+    // 与 rmdb-newwww（无意向，纯 MVCC mark_delete 链尾冲突检测兜底）语义等价：
+    // 真正写冲突的两个事务仍必有一个在 mark_delete 处 abort，意向只把失败代价
+    // 提前到 BEGIN 之前。
+    if (sess.txn_id == INVALID_TXN_ID) {
+        release_session_intents(sess);
+    }
 
     // 构造 BATCH_RESULT
     // 字段布局（参照附件A + 参考实现 EncodeBatchResult）：
