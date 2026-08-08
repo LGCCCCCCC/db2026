@@ -32,6 +32,11 @@ namespace wire {
 // 全局写意向锁表（路线 A）。所有连接共享，行级热点串行化。
 static IntentManager g_intent_manager;
 
+// 等待式写意向超时。同 key RMW 的持锁事务为毫秒级（TPC-C），32 客户端同 key 排队
+// 最坏约几百毫秒，远小于此值；超时兜底防"持锁事务异常长跑"造成无限阻塞，超时后
+// 返回 TRANSACTION_ABORT（tester 重试），始终远小于云端 60s 响应截止。
+static const std::chrono::milliseconds kIntentWaitTimeoutMs(15000);
+
 // 网络层调试日志开关：默认关闭（评测时 stderr 不产生批量日志 I/O）。
 // 置 1 可观察 batch/PREPARE/intent 时间线：RMDB_WIRE_DEBUG=1 ./bin/rmdb <db>
 static bool g_wire_debug = []() {
@@ -1454,16 +1459,17 @@ static bool handle_exec_batch(int fd, const std::string &payload, uint8_t flags,
     }
     LOG << "[BATCH] decoded " << ops.size() << " operations" << std::endl;
 
-    // ---- 写意向预留（路线 A，No-Wait）----
+    // ---- 写意向预留（路线 A，等待式）----
     // 仅在【本 batch 开启了新事务】时预留（sess.txn_id 进入本 batch 前为 INVALID）。
     // 对本 batch 中"命中可写表且带 WHERE 等值 key"的操作，按 (表名 + key 参数值) 算行级
-    // 意向 key，在【不持 g_execute_mutex】的情况下按全局序 No-Wait 抢占，然后才执行首个
-    // operation（含 BEGIN 取快照）。意向仅在本 batch 内持有，batch 结束时立即释放
-    // （见文件尾部释放点，不跨 batch 保留）。
-    // 任一 key 已被其他事务持有 → 立即在 BEGIN 前中止（零 SQL 执行代价），tester 重试；
-    // 对齐参考实现 rmdb-guan-final_2 的 try_acquire_write_intents。绝不阻塞——阻塞排队
-    // （10s × 多 key）在云端正式数据下会突破 60s 响应截止，且超时跳过意向会退化为
-    // MVCC 写写冲突 abort + 重试排队循环，导致 warmup 超时。
+    // 意向 key，在【不持 g_execute_mutex】的情况下按全局序【等待】获取，然后才执行首个
+    // operation（含 BEGIN 取快照）。意向随事务保持（跨多个 EXEC_BATCH），在事务
+    // commit/abort 后释放（见文件尾部释放点，跨 batch 保留）。
+    // 同 key 的 RMW 事务在 BEGIN 前串行化（对齐 rmdb-a2a07 的 lock_snapshot_read_keys
+    // 等待式预锁）：后到者等前驱 commit 后取新快照再执行，一次成功，零 abort 零重试。
+    // 等待不超过 kIntentWaitTimeoutMs，超时才在 BEGIN 前中止（零 SQL 执行代价），
+    // tester 重试该事务。真写冲突且未预登记意向的事务仍由 mark_delete 报
+    // TRANSACTION_ABORT，冲突检测不因预锁而省略。
     bool opens_new_txn = (sess.txn_id == INVALID_TXN_ID);
     if (opens_new_txn) {
         std::vector<intent_key_t> intents;
@@ -1494,13 +1500,16 @@ static bool handle_exec_batch(int fd, const std::string &payload, uint8_t flags,
             LOG << "[BATCH][intent-begin] fd=" << fd << " owner=" << owner
                       << " nkeys=" << intents.size() << " elapsed_ms=" << batch_elapsed_ms()
                       << std::endl;
-            // No-Wait：抢不到热点意向立刻按事务中止处理（对齐参考实现 try_acquire_write_intents）。
-            // 绝不阻塞——阻塞是云端 warmup 超时/卡顿的根因。tester 会重试该事务。
-            if (!g_intent_manager.acquire(intents, owner)) {
+            // 等待式：同 key 的 RMW 事务在 BEGIN 前串行化（对齐 rmdb-a2a07 的
+            // lock_snapshot_read_keys 等待式预锁）。等待不超过 kIntentWaitTimeoutMs，
+            // 超时才按事务中止处理（tester 重试该事务）；正常热点下等待 = 前驱持锁
+            // 时长（毫秒级），消除 No-Wait 的"abort → 整批重试"风暴（云端 Payment
+            // 失败时 CPU 平均 634%）。
+            if (!g_intent_manager.acquire_wait(intents, owner, kIntentWaitTimeoutMs)) {
                 // send_batch_txn_abort 内部已 abort_active_txn（清理事务+释放意向）
-                LOG << "[BATCH] write intent conflict (no-wait) after "
+                LOG << "[BATCH] write intent wait timeout after "
                           << batch_elapsed_ms() << " ms" << std::endl;
-                return send_batch_txn_abort(fd, "write intent conflict (no-wait)", sess, deps);
+                return send_batch_txn_abort(fd, "write intent wait timeout", sess, deps);
             }
             LOG << "[BATCH][intent-done] fd=" << fd << " owner=" << owner
                       << " elapsed_ms=" << batch_elapsed_ms() << std::endl;
