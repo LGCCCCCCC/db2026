@@ -26,6 +26,8 @@ See the Mulan PSL v2 for more details. */
 #include <unordered_set>
 #include "wire_protocol.h"
 #include "defs.h"
+#include "common/common.h"
+#include "optimizer/plan.h"
 
 class Query;   // 前向声明：PreparedStatement 缓存分析后的 Query 模板
 
@@ -74,6 +76,26 @@ struct PreparedStatement {
     std::shared_ptr<Query> cached_query;
     std::vector<PreparedBindTarget> bind_targets;
     bool cacheable = false;
+
+    // ---- P1：计划树缓存（真预编译第二步）----
+    // cached_plan：PREPARE 时对模板 Query 规划一次得到的执行计划树。EXEC_BATCH 快路径
+    // 只需按 plan_bind_slots 改写 plan 树内嵌 Value 后直接 portal->start(cached_plan)，
+    // 跳过每次执行的 clone_query_template + plan_query（TPC-C 每事务 3-9 op，每 op
+    // 省一次 parse 后的全量逻辑/物理规划，Payment/NewOrder 热点语句全部受益）。
+    //
+    // 绑定安全模型：executor 构建（convert_plan_executor）时浅拷贝 conds/values/set_clauses，
+    // Value.raw（shared_ptr）与 plan 树共享同一缓冲；rebind_value 就地重写标量 + raw 内容
+    // 且不替换 raw 指针，故绑定 plan 树槽位后 executor 读到的值自动生效。plan 树本身只读
+    // （portal->start 不消费/改写 plan），同一连接内串行执行无并发写。
+    //
+    // 约束：仅 cacheable 语句且 plan 树收集到的槽位与 bind_targets 一一对齐时填充；
+    // 数量不匹配（逻辑优化引入额外条件等）→ cacheable=false，退回旧快路径兜底。
+    struct PlanBindSlot {
+        Value *value = nullptr;   // plan 树内嵌可绑定 Value（conds.rhs_val / values / set_clauses.rhs / arith_steps.val）
+        int ordinal = 0;          // $n 序号（1-based；0 = 字面量槽位，不绑定）
+    };
+    std::shared_ptr<Plan> cached_plan;
+    std::vector<PlanBindSlot> plan_bind_slots;
 };
 
 // 连接级语句字典

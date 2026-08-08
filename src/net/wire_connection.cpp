@@ -461,8 +461,10 @@ static void compile_query_bind_targets(const Query &q,
                                        const std::vector<SqlType> &param_types,
                                        const std::string &sql_template,
                                        std::vector<PreparedBindTarget> &targets,
-                                       bool &ok) {
+                                       bool &ok,
+                                       std::vector<int> *all_slot_ordinals) {
     targets.clear();
+    if (all_slot_ordinals != nullptr) all_slot_ordinals->clear();
     ok = false;
 
     // 1) 按 analyze 遍历顺序收集候选槽位（ordinal 暂为 0，配对时再填）
@@ -543,6 +545,9 @@ static void compile_query_bind_targets(const Query &q,
     for (size_t i = 0; i < tokens.size(); ++i) {
         const Value *v = locate_query_slot_const(q, slots[i]);
         if (v == nullptr) return;
+        // P1：记录所有候选槽位（含字面量槽位）的 ordinal，供 plan 树槽位收集对齐。
+        // 顺序与 slots 收集顺序一致；ok=true 时该列表与 plan 树收集槽位一一对应。
+        if (all_slot_ordinals != nullptr) all_slot_ordinals->push_back(tokens[i].param_ordinal);
         if (tokens[i].param_ordinal > 0) {
             int ord = tokens[i].param_ordinal;
             if (ord < 1 || ord > (int)param_types.size()) return;
@@ -569,6 +574,83 @@ static void compile_query_bind_targets(const Query &q,
         }
     }
     ok = true;
+}
+
+// ---------------------------------------------------------------------------
+// P1 计划树绑定槽位收集
+// ---------------------------------------------------------------------------
+// 深度遍历 PREPARE 阶段规划出的缓存计划树，按文档序收集所有可绑定 Value 的
+// 指针，顺序与 compile_query_bind_targets 的槽位收集顺序一一对应：
+//   - INSERT：DMLPlan::values_（顺序）
+//   - UPDATE：DMLPlan::set_clauses_（self_ref → arith_steps[].val，否则 rhs）
+//             → 子树 ScanPlan/FilterPlan 的 conds_（is_rhs_val）
+//   - DELETE/SELECT：子树 ScanPlan/FilterPlan 的 conds_（is_rhs_val）
+// DMLPlan::conds_ 是 query->conds 的另一份浅拷贝，其 Value.raw 与 ScanPlan::conds_
+// 共享同一缓冲；rebind_value 就地改写 raw 内容时自动同步，无需重复收集。
+// 返回 false = 遇到顺序无法对齐的节点（Union 等），调用方应退回慢路径。
+static bool collect_plan_value_slots(const std::shared_ptr<Plan> &plan,
+                                     std::vector<Value*> &slots) {
+    if (!plan) return false;
+    if (auto dml = std::dynamic_pointer_cast<DMLPlan>(plan)) {
+        for (auto &v : dml->values_) slots.push_back(&v);
+        for (auto &sc : dml->set_clauses_) {
+            if (sc.is_self_ref) {
+                for (auto &step : sc.arith_steps) slots.push_back(&step.val);
+            } else {
+                slots.push_back(&sc.rhs);
+            }
+        }
+        return collect_plan_value_slots(dml->subplan_, slots);
+    }
+    if (auto scan = std::dynamic_pointer_cast<ScanPlan>(plan)) {
+        for (auto &c : scan->conds_) {
+            if (c.is_rhs_val) slots.push_back(&c.rhs_val);
+        }
+        return true;
+    }
+    if (auto filter = std::dynamic_pointer_cast<FilterPlan>(plan)) {
+        for (auto &c : filter->conds_) {
+            if (c.is_rhs_val) slots.push_back(&c.rhs_val);
+        }
+        return collect_plan_value_slots(filter->subplan_, slots);
+    }
+    if (auto join = std::dynamic_pointer_cast<JoinPlan>(plan)) {
+        for (auto &c : join->conds_) {
+            if (c.is_rhs_val) slots.push_back(&c.rhs_val);
+        }
+        return collect_plan_value_slots(join->left_, slots) &&
+               collect_plan_value_slots(join->right_, slots);
+    }
+    if (auto proj = std::dynamic_pointer_cast<ProjectionPlan>(plan)) {
+        return collect_plan_value_slots(proj->subplan_, slots);
+    }
+    if (auto sort = std::dynamic_pointer_cast<SortPlan>(plan)) {
+        return collect_plan_value_slots(sort->subplan_, slots);
+    }
+    if (auto msort = std::dynamic_pointer_cast<MultiSortPlan>(plan)) {
+        return collect_plan_value_slots(msort->subplan_, slots);
+    }
+    if (auto limit = std::dynamic_pointer_cast<LimitPlan>(plan)) {
+        return collect_plan_value_slots(limit->subplan_, slots);
+    }
+    if (auto agg = std::dynamic_pointer_cast<AggregatePlan>(plan)) {
+        // 带 HAVING 的语句 compile 已判不可缓存；聚合子树的谓词在子计划里。
+        return collect_plan_value_slots(agg->subplan_, slots);
+    }
+    if (auto minmax = std::dynamic_pointer_cast<MinMaxIndexAggregatePlan>(plan)) {
+        for (auto &c : minmax->conds_) {
+            if (c.is_rhs_val) slots.push_back(&c.rhs_val);
+        }
+        return true;
+    }
+    if (auto countagg = std::dynamic_pointer_cast<CountIndexAggregatePlan>(plan)) {
+        for (auto &c : countagg->conds_) {
+            if (c.is_rhs_val) slots.push_back(&c.rhs_val);
+        }
+        return true;
+    }
+    // Union / 未知节点：顺序无法与 compile 槽位对齐，退回慢路径
+    return false;
 }
 
 // ---------------------------------------------------------------------------
@@ -643,18 +725,27 @@ static void prepare_txn(WireSession &sess, Context *context, const WireDeps &dep
 // 统一处理异常（事务回滚/错误应答）、隐式事务自动提交与 COMMAND_OK 发送。
 // 调用前提：Context 已配置；事务已 prepare_txn。并行档位下可能未持 g_execute_mutex
 //（execute_core/execute_prepared_sql 已按 exec_should_parallel 决定是否持锁）。
-// query_factory：返回待执行 Query（慢路径=do_analyze 结果；快路径=克隆模板+绑参）。
+// query_factory：返回待执行 Query（慢路径=do_analyze 结果；旧快路径=克隆模板+绑参）。
+// prebuilt_plan：P1 计划树缓存——PREPARE 阶段已规划好的 plan，非空时跳过
+// query_factory 与 plan_query，绑定参数后直接 portal 执行（零 re-plan）。
 // ---------------------------------------------------------------------------
 static ExecOutcome execute_query_body(WireSession &sess, const WireDeps &deps,
                                       Context &context,
                                       const std::function<std::shared_ptr<Query>()> &query_factory,
                                       StreamResponse *stream, BatchResultCollector *batch,
-                                      bool send_command_ok, std::string *diagnostic) {
+                                      bool send_command_ok, std::string *diagnostic,
+                                      std::shared_ptr<Plan> prebuilt_plan = nullptr) {
     (void)batch;
     bool is_query = false;
     try {
-        std::shared_ptr<Query> query = query_factory();
-        std::shared_ptr<Plan> plan = deps.optimizer->plan_query(query, &context);
+        std::shared_ptr<Plan> plan;
+        if (prebuilt_plan != nullptr) {
+            // P1：复用 PREPARE 缓存计划树（portal->start 只读 plan，不消费/改写）。
+            plan = std::move(prebuilt_plan);
+        } else {
+            std::shared_ptr<Query> query = query_factory();
+            plan = deps.optimizer->plan_query(query, &context);
+        }
         // 判断是否 SELECT（查询）
         if (auto dml = std::dynamic_pointer_cast<DMLPlan>(plan)) {
             if (dml->tag == T_select) is_query = true;
@@ -754,9 +845,11 @@ static ExecOutcome execute_query_body(WireSession &sess, const WireDeps &deps,
 }
 
 // ---------------------------------------------------------------------------
-// A3 快路径：复用 PREPARE 阶段缓存的 Query 模板（跳过 parse+analyze）。
+// A3 快路径：复用 PREPARE 阶段缓存的计划（跳过 parse+analyze 与 re-plan）。
 // 仅当 ps.cacheable 且本 op 所有参数 present（非 NULL）时调用。
-// 语义与慢路径完全一致：克隆模板 → 绑定参数 → plan → portal → 执行。
+// P1：优先走缓存计划树（cached_plan）——只绑定 plan 树内嵌 Value 后直接执行，
+// 零 clone、零 re-plan（TPC-C 每 op 省一次全量规划）；cached_plan 缺失时回退到
+// 旧快路径（克隆模板 → 绑定 → plan）。
 // ---------------------------------------------------------------------------
 static ExecOutcome execute_prepared_sql(const PreparedStatement &ps,
                                         const std::vector<BoundParam> &params,
@@ -765,7 +858,8 @@ static ExecOutcome execute_prepared_sql(const PreparedStatement &ps,
                                         std::string *diagnostic) {
     // 调试日志：确认 A3 快路径命中（EXEC_BATCH 内每个可缓存 op 打印一次）。
     LOG << "[A3][exec] fast-path stmt_id=" << ps.statement_id
-              << " params=" << params.size() << std::endl;
+              << " params=" << params.size()
+              << " cached_plan=" << (ps.cached_plan != nullptr ? 1 : 0) << std::endl;
 
     // C1：DDL 用独立 catalog 锁串行（不再占全局执行锁）；其余语句按档位判定并行/串行。
     // 串行非 DDL（档位0 / 2PL）同时取 catalog 锁，保证与 DDL 互斥（档位0 基线语义不变）。
@@ -792,6 +886,24 @@ static ExecOutcome execute_prepared_sql(const PreparedStatement &ps,
 
     prepare_txn(sess, &context, deps);
 
+    // P1：缓存计划树路径（零 clone / 零 re-plan）。
+    if (ps.cached_plan != nullptr && ps.plan_bind_slots.size() == ps.bind_targets.size()) {
+        // 绑定：按槽位改写 plan 树内嵌 Value。rebind_value 就地重写标量 + raw 内容
+        // 且不替换 raw 指针；executor 构建时浅拷贝 conds/values/set_clauses，其
+        // Value.raw 与 plan 树共享同一缓冲 → 执行器读到的值即为新参数。ordinal=0
+        // 的字面量槽位不绑定（值不变）。nullptr / 越界防御跳过。
+        for (const auto &slot : ps.plan_bind_slots) {
+            if (slot.value == nullptr || slot.ordinal < 1 ||
+                slot.ordinal > (int)params.size()) continue;
+            rebind_value(*slot.value, params[(size_t)slot.ordinal - 1]);
+        }
+        return execute_query_body(sess, deps, context,
+                                  []() -> std::shared_ptr<Query> { return nullptr; },
+                                  nullptr /*stream*/, batch, /*send_command_ok=*/false,
+                                  diagnostic, ps.cached_plan);
+    }
+
+    // 旧快路径兜底：克隆模板 + 绑定参数 + plan（cached_plan 未填充时）。
     return execute_query_body(sess, deps, context,
                               [&]() {
                                   std::shared_ptr<Query> query = clone_query_template(*ps.cached_query);
@@ -1086,14 +1198,62 @@ static bool prepare_template_and_cache(PreparedStatement &ps, const WireDeps &de
     // 文档序对齐校验：判定可缓存性并收集绑定槽位
     bool cacheable = false;
     std::vector<PreparedBindTarget> targets;
-    compile_query_bind_targets(*query, ps.param_types, ps.sql_template, targets, cacheable);
+    std::vector<int> all_ordinals;   // P1：所有候选槽位（含字面量）的 ordinal，供 plan 树槽位对齐
+    compile_query_bind_targets(*query, ps.param_types, ps.sql_template, targets, cacheable,
+                               &all_ordinals);
 
-    // QUERY：提取输出 schema（plan 克隆模板，避免消费模板本身）
-    if (ps.result_kind == ResultKind::QUERY) {
+    // P1：可缓存语句（或 QUERY 需要 schema）提前规划一次，缓存计划树。
+    // 后续 EXEC_BATCH 只绑参直接执行，跳过每 op 的 clone + plan_query。
+    std::shared_ptr<Plan> cached_plan;
+    if (cacheable || ps.result_kind == ResultKind::QUERY) {
         try {
             std::shared_ptr<Query> clone = clone_query_template(*query);
-            std::shared_ptr<Plan> plan = deps.optimizer->plan_query(clone, &context);
-            auto dml = std::dynamic_pointer_cast<DMLPlan>(plan);
+            cached_plan = deps.optimizer->plan_query(clone, &context);
+            if (cacheable) {
+                // 收集 plan 树内嵌可绑定 Value 槽位（顺序与 compile 槽位收集一致），
+                // 与 all_ordinals 配对。数量不符（逻辑优化引入额外条件等）→ 退回慢路径。
+                std::vector<Value*> plan_slots;
+                if (!collect_plan_value_slots(cached_plan, plan_slots) ||
+                    plan_slots.size() != all_ordinals.size()) {
+                    LOG << "[A3][plan-cache] slot mismatch stmt_id=" << ps.statement_id
+                              << " plan_slots=" << plan_slots.size()
+                              << " compile_slots=" << all_ordinals.size()
+                              << " sql=<" << sql << ">" << std::endl;
+                    cacheable = false;
+                } else {
+                    ps.plan_bind_slots.clear();
+                    ps.plan_bind_slots.reserve(plan_slots.size());
+                    for (size_t k = 0; k < plan_slots.size(); ++k) {
+                        PreparedStatement::PlanBindSlot slot;
+                        slot.value = plan_slots[k];
+                        slot.ordinal = all_ordinals[k];
+                        ps.plan_bind_slots.push_back(slot);
+                    }
+                    LOG << "[A3][plan-cache] OK stmt_id=" << ps.statement_id
+                              << " slots=" << ps.plan_bind_slots.size()
+                              << " sql=<" << sql << ">" << std::endl;
+                }
+            }
+        } catch (std::exception &e) {
+            LOG << "[A3][plan-cache] EXCEPTION (" << e.what()
+                      << ") stmt_id=" << ps.statement_id << " sql=<" << sql << ">"
+                      << std::endl;
+            if (ps.result_kind == ResultKind::QUERY) return false;  // QUERY 必须出 schema
+            cacheable = false;    // COMMAND 规划失败：接受但不缓存
+            cached_plan.reset();
+        } catch (...) {
+            LOG << "[A3][plan-cache] UNKNOWN EXCEPTION stmt_id="
+                      << ps.statement_id << " sql=<" << sql << ">" << std::endl;
+            if (ps.result_kind == ResultKind::QUERY) return false;
+            cacheable = false;
+            cached_plan.reset();
+        }
+    }
+
+    // QUERY：提取输出 schema（复用上面已缓存的 plan，避免重复规划）
+    if (ps.result_kind == ResultKind::QUERY) {
+        try {
+            auto dml = std::dynamic_pointer_cast<DMLPlan>(cached_plan);
             if (!dml || dml->tag != T_select) {
                 LOG << "[PREPARE][schema] not a T_select plan stmt_id="
                           << ps.statement_id << " sql=<" << sql << "> dml="
@@ -1145,12 +1305,19 @@ static bool prepare_template_and_cache(PreparedStatement &ps, const WireDeps &de
     ps.cached_query = query;
     ps.bind_targets = std::move(targets);
     ps.cacheable = cacheable;
+    if (cacheable) {
+        ps.cached_plan = cached_plan;   // P1：仅可缓存语句保留计划树
+    } else {
+        ps.cached_plan.reset();         // 不可缓存：释放 plan（QUERY schema 已用完）
+        ps.plan_bind_slots.clear();
+    }
 
     LOG << "[A3][prepare] stmt_id=" << ps.statement_id
               << " kind=" << (ps.result_kind == ResultKind::QUERY ? "QUERY" : "COMMAND")
               << " params=" << ps.param_types.size()
               << " cacheable=" << (cacheable ? 1 : 0)
               << " bind_slots=" << ps.bind_targets.size()
+              << " plan_slots=" << ps.plan_bind_slots.size()
               << " sql=<" << sql << ">" << std::endl;
     return true;
 }
