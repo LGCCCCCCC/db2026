@@ -11,8 +11,8 @@ See the Mulan PSL v2 for more details. */
 #pragma once
 
 // ============================================================================
-// 写意向预留（write-intent reservation）—— No-Wait / 短超时模式（对齐
-// rmdb-guan-final_2 的 try_acquire_write_intents 与 rmdb-a2a07 的 write_owner_）
+// 写意向预留（write-intent reservation）—— 真 No-Wait（对齐
+// rmdb-guan-final_2 的 try_acquire_write_intents：冲突立即抛 DEADLOCK_PREVENTION）
 //
 // 目的：把"并发写同一热点行"的冲突检测提前到 batch 执行前，使冲突的失败代价降
 // 为零 SQL 执行（零 decode、零 parse、零 plan），而不是在 MVCC 写写冲突处执行到
@@ -20,37 +20,35 @@ See the Mulan PSL v2 for more details. */
 //
 // 语义：
 //   - 每个逻辑写热点由 key = hash(表名, WHERE等值参数值) 标识（行级粒度）。
-//   - 一个 key 同一时刻只能被一个事务持有；后到者【最多等待 timeout_ms】（默认
-//     50ms，近 No-Wait），等待预算用尽仍未获得时立即失败，调用方在 BEGIN 前中止
-//     本事务（零 SQL 执行代价），tester 重试该事务。
+//   - 一个 key 同一时刻只能被一个事务持有；后到者【不等待】（timeout=0，真
+//     No-Wait）：key 被其他 owner 持有立即失败，调用方在 BEGIN 前中止本事务
+//     （零 SQL 执行代价），tester 立即重试该事务。热点 key 的吞吐收敛到其
+//     串行化速率（1 / 单事务临界区），与参考实现一致。
 //   - 意向在【包含写操作的每个 batch】执行前按全局序获取，并【随事务持有】到
 //     commit/abort 才释放（对齐 rmdb-guan-final_2 的事务级 try_acquire_write_intents：
 //     BEGIN 时获取、commit/abort 时释放）；跨 batch 事务（Payment 的 BEGIN 批与
 //     COMMIT 批分属两个往返）期间同 key 写者始终被串行化，避免在事务中途被
-//     后来者抢占（逐 batch 释放会放大 mark_delete abort 风暴）。No-Wait 50ms 预算
-//     保证同 key 排队不产生 15s 级长阻塞（云端 Payment p50 = 18.4s 的根因）。
+//     后来者抢占（逐 batch 释放会放大 mark_delete abort 风暴）。
 //   - 跨 batch 的写写冲突仍由 MVCC mark_delete 链尾检测兜底（对齐 rmdb-newwww 的
 //     纯 MVCC 语义），正确性不依赖意向。
 //   - owner 语义：持有者用【连接级 session_owner】（跨 batch 统一归属），同一连接
 //     内事务串行、幂等重入；不同连接 = 不同 owner → 冲突判定正常。释放时按同一
 //     owner 精确匹配（IntentManager::release 校验 owner，混合 owner 会泄漏 key）。
 //
-// 为什么 50ms 短等待而非 15s 等待：
-//   - 15s 等待把同 key 排队放大成端到端 10-20s 延迟（Payment p50 = 18.4s、NewOrder
-//     p99 = 41.5s）；50ms 预算下热点 key 的前驱是 batch 级持锁（毫秒级），正常
-//     提交后后到者一次成功，最坏等待压到 50ms 量级，超时立即按 No-Wait 失败、
-//     tester 重试（重试走 P1 plan 缓存，零 parse 零 plan，代价可忽略）。
-//   - No-Wait（纯立即失败）在热点 key 高并发下退化为"abort → 重试整个 batch"的
-//     风暴（云端 Payment 失败时 CPU 平均 634%）；50ms 有界等待保住首试成功率，
-//     同时消除 15s 级长阻塞。
+// 为什么 0ms（真 No-Wait）而非 50ms 短等待（第六轮，云端 Payment p50 = 33s 的根因）：
+//   - 50ms 死等 × tester 无限重试 = 每次成功累计 ~660 次 × 50ms ≈ 33s 级端到端
+//     延迟（与云端 p50 实测吻合）；热点 key 排队被等待预算放大成 convoy。
+//   - 0ms 把失败成本压到"一次 RTT + 零 SQL"：热点 key 高并发下与参考实现一致，
+//     由 tester 立即重试自然收敛到 key 的串行化速率，不再有等待预算累积。
+//   - 持有期由 P0-2 组提交（后台 writer 线程 + 等待窗摊薄 fdatasync）缩短，
+//     而非靠后到者的等待预算。
 //
 // 无死锁：
 //   - 所有获取者按 (shard, key) 全局序获取（排序去重）。若持锁者已持有 key x 又
 //     等待 key y，则 x < y；欲持有更大的 y 必须先按序获得更小的 x——因此
 //     "某人持有 y 又等待 x(x<y)"不可能发生 → 等待图无环。
 //   - 获取意向【不持有 g_execute_mutex】，不会与执行路径形成环。
-//   - 超时兜底：任何等待不超过 timeout_ms，超时立即释放已获意向并返回失败，
-//     调用方 TRANSACTION_ABORT（tester 重试），不会无限阻塞。
+//   - timeout=0 不产生任何阻塞等待，天然无无限阻塞风险。
 // ============================================================================
 
 #include <algorithm>
@@ -70,14 +68,15 @@ class IntentManager {
 public:
     static constexpr size_t kShardCount = 64;
 
-    // 按全局序获取一组意向 key，归属 owner_id，总等待不超过 timeout（No-Wait
-    // 短超时模式：默认 50ms）。任一 key 被【其他 owner】持有则等待其释放（同 key
-    // 写者在本 batch 内串行化）；超时则释放本调用已获得的 key 并返回 false，
-    // 调用方应在执行任何 operation 前中止本事务（零 SQL 执行代价），tester 重试。
+    // 按全局序获取一组意向 key，归属 owner_id，总等待不超过 timeout（真 No-Wait
+    // 模式：默认 0ms，key 被其他 owner 持有立即失败）。任一 key 被【其他 owner】
+    // 持有则立即失败并释放本调用已获得的 key，调用方应在执行任何 operation 前
+    // 中止本事务（零 SQL 执行代价），tester 重试；timeout>0 时最多等待其释放
+    // （同 key 写者在本 batch 内串行化），超时同样按失败处理。
     //
     // 【无死锁】所有获取者都按 (shard, key) 全局序获取：持锁者等待的 key 恒大于
     // 其已持的 key，"等待一个已持更小 key 的事务"不可能发生 → 等待图无环；
-    // timeout 兜底防止持锁事务异常长跑造成无限阻塞。获取意向时【不持有
+    // timeout=0 不产生任何阻塞等待，天然无无限阻塞风险。获取意向时【不持有
     // g_execute_mutex】。
     //
     // keys 允许重复/乱序，内部会排序去重（按 shard 序）。

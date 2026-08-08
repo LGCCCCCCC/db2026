@@ -33,12 +33,16 @@ namespace wire {
 // 全局写意向锁表（路线 A）。所有连接共享，行级热点串行化。
 static IntentManager g_intent_manager;
 
-// 写意向获取超时（No-Wait / 短超时模式，对齐 rmdb-guan-final_2 的
-// try_acquire_write_intents）。意向只在本 batch 内持有（毫秒级），同 key 前驱正常
-// 提交后后到者即可一次成功；50ms 预算保证热点 key 排队不会退化成 10-20s 端到端
-// 延迟（云端 Payment p50 = 18.4s 的根因），超时立即按 No-Wait 失败返回
-// TRANSACTION_ABORT（tester 重试，重试走 P1 plan 缓存，代价可忽略）。
-static const std::chrono::milliseconds kIntentWaitTimeoutMs(50);
+// 写意向获取超时（真 No-Wait，对齐 rmdb-guan-final_2 的 try_acquire_write_intents：
+// 冲突立即抛 DEADLOCK_PREVENTION，零 SQL 执行代价）。意向随事务持有到
+// commit/abort 才释放，因此热点 key 的持有期 ≈ 单个事务的临界区（执行 + 组提交
+// 摊薄的 fdatasync）。后到者不做任何等待，超时=0 即"key 被他人持有 → 立即失败"，
+// tester 立即重试（重试走 P1 plan 缓存，零 parse 零 plan）。
+// 为什么从 50ms 改为 0ms（第六轮，云端 Payment p50 = 33s 的根因）：
+//   - 50ms 死等 × 无限重试 = 每次成功累计 660 次 × 50ms ≈ 33s 级端到端延迟；
+//   - 0ms 把失败成本压到"一次 RTT + 零 SQL"，热点 key 高并发下与参考实现一致，
+//     由"tester 立即重试"自然收敛到 key 的串行化速率，不再有等待预算累积。
+static const std::chrono::milliseconds kIntentWaitTimeoutMs(0);
 
 // 网络层调试日志开关：默认关闭（评测时 stderr 不产生批量日志 I/O）。
 // 置 1 可观察 batch/PREPARE/intent 时间线：RMDB_WIRE_DEBUG=1 ./bin/rmdb <db>
@@ -1636,14 +1640,13 @@ static bool handle_exec_batch(int fd, const std::string &payload, uint8_t flags,
     }
     LOG << "[BATCH] decoded " << ops.size() << " operations" << std::endl;
 
-    // ---- 写意向预留（No-Wait / 短超时 + 事务级持有，对齐 rmdb-guan-final_2）----
+    // ---- 写意向预留（真 No-Wait + 事务级持有，对齐 rmdb-guan-final_2）----
     // 对本 batch 中"命中可写表且带 WHERE 等值 key"的写操作，按 (表名 + key 参数值)
     // 计算行级意向 key，在执行任何 operation 前（不持 g_execute_mutex）按全局序
-    // 尝试获取（等待预算 kIntentWaitTimeoutMs=50ms，超时即失败）。意向随事务持有：
-    // 首个写 batch 获取后，跨 batch 事务（Payment 的 BEGIN 批与 COMMIT 批分属两个
-    // 往返）一直持有到 commit/abort（见文件尾部释放点），避免同 key 写者在事务
-    // 中途被后来者抢占（逐 batch 释放会放大 mark_delete abort 风暴）；No-Wait 50ms
-    // 保证同 key 排队不产生 15s 级长阻塞（云端 Payment p50 = 18.4s 的根因）。
+    // 尝试获取（kIntentWaitTimeoutMs=0：key 被他人持有立即失败，零等待）。意向随
+    // 事务持有：首个写 batch 获取后，跨 batch 事务（Payment 的 BEGIN 批与 COMMIT
+    // 批分属两个往返）一直持有到 commit/abort（见文件尾部释放点），避免同 key 写者
+    // 在事务中途被后来者抢占（逐 batch 释放会放大 mark_delete abort 风暴）。
     // 事务结束后（或批内 op 失败已 abort）意向立即释放，不影响后续事务。
     std::vector<intent_key_t> intents;
     for (const Op &op : ops) {
@@ -1673,9 +1676,10 @@ static bool handle_exec_batch(int fd, const std::string &payload, uint8_t flags,
         LOG << "[BATCH][intent-begin] fd=" << fd << " owner=" << owner
                   << " nkeys=" << intents.size() << " held=" << sess.held_intents.size()
                   << " elapsed_ms=" << batch_elapsed_ms() << std::endl;
-        // No-Wait / 短超时：等待不超过 kIntentWaitTimeoutMs，超时立即按事务中止
-        // 处理（tester 重试该事务，重试走 P1 plan 缓存）；正常热点下等待 = 前驱
-        // 本 batch 持锁时长（毫秒级），保住首试成功率，同时消除 15s 级长阻塞。
+        // 真 No-Wait：等待预算 kIntentWaitTimeoutMs=0，key 被他人持有立即按事务
+        // 中止处理（tester 重试该事务，重试走 P1 plan 缓存）；热点 key 高并发下
+        // 失败成本 = 一次 RTT + 零 SQL（对齐 guan try_acquire_write_intents 冲突
+        // 立即抛 DEADLOCK_PREVENTION），由 tester 无限重试自然收敛到串行化速率。
         if (!g_intent_manager.try_acquire(intents, owner, kIntentWaitTimeoutMs)) {
             // send_batch_txn_abort 内部已 abort_active_txn（清理事务+释放意向）
             LOG << "[BATCH] write intent conflict after "
@@ -1760,10 +1764,10 @@ static bool handle_exec_batch(int fd, const std::string &payload, uint8_t flags,
 
     // 写意向释放（事务级持有，对齐 rmdb-guan-final_2）：意向从首个写 batch 获取后
     // 随事务持有到 commit/abort（sess.txn_id 归 INVALID）才释放——避免同 key 写者
-    // 在事务中途被后来者抢占（逐 batch 释放会放大 mark_delete abort 风暴，使只读
-    // 查询在共享 MVCC 结构上被拖慢）；No-Wait 50ms 保证同 key 排队不产生 15s 级
-    // 长阻塞（云端 Payment p50 = 18.4s 的根因）。批内任一 op 失败时 execute_core 已
-    // abort 并清空 txn_id，批末尾即满足释放条件；未开启事务的只读批 held 为空。
+    // 在事务中途被后来者抢占（逐 batch 释放会放大 mark_delete abort 风暴）；批次
+    // 末尾（COMMIT 的 fdatasync 已由组提交摊薄）立即释放，热点 key 持有期最短。
+    // 批内任一 op 失败时 execute_core 已 abort 并清空 txn_id，批末尾即满足释放
+    // 条件；未开启事务的只读批 held 为空。
     if (sess.txn_id == INVALID_TXN_ID) {
         release_session_intents(sess);
     }

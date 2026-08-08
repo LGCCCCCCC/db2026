@@ -11,6 +11,7 @@ See the Mulan PSL v2 for more details. */
 #pragma once
 
 #include <mutex>
+#include <thread>
 #include <vector>
 #include <iostream>
 #include <atomic>
@@ -433,10 +434,9 @@ public:
 /* 日志管理器，负责把日志写入日志缓冲区，以及把日志缓冲区中的内容写入磁盘中 */
 class LogManager {
 public:
-    explicit LogManager(DiskManager* disk_manager) : disk_manager_(disk_manager) {
-        pending_buffer_.reserve(LOG_BUFFER_SIZE);
-        flush_buffer_.reserve(LOG_BUFFER_SIZE);
-    }
+    explicit LogManager(DiskManager* disk_manager);
+    // 停止并回收后台 writer 线程（先刷尽未落盘日志，再 join）。
+    ~LogManager();
 
     lsn_t add_log_to_buffer(LogRecord* log_record);
     void flush_log_to_disk();
@@ -456,13 +456,22 @@ public:
     int write_checkpoint_log();
     // 把日志缓冲区写出并对 WAL 执行 fdatasync（COMMIT 应答前必须调用）。
     // 决赛持久化审计契约：先正字节写入，再同步同一存储对象。
-    // 组提交：内部就是 flush_log_to_disk()（persist_lsn_ 早退 + leader/follower
-    // 共享同一次 fdatasync）。返回时本事务的 commit record（调用前刚 append）
-    // 必已稳定化：target=last_appended_lsn_ >= 本 commit lsn，且 flush 只在
-    // persist_lsn_ >= target 后返回。多笔并发提交共享 leader 的一次 write+fdatasync，
-    // 消除"每笔 commit 各自 fdatasync 持全局 latch_"的串行化（云端 32 连接
-    // 热点写放大下把单批 EXEC_BATCH 拖到 60s 的根因）。
+    // 后台 writer 组提交：内部即 request_flush_and_wait(last_appended_lsn_,
+    // group_commit=true)——向后台 writer 线程发出刷盘请求（含等待窗累积同批
+    // committer），本线程在 flush_cv_ 上等待 persist_lsn_ 越过目标后返回。
+    // 返回时本事务的 commit record（调用前刚 append）必已稳定化：多笔并发提交
+    // 共享 writer 的一次 write+fdatasync（默认凑 8 人 / 100us 等待窗），fdatasync
+    // 由后台线程执行，提交线程不再占用 leader 执行路径（云端慢盘上把单批
+    // EXEC_BATCH 拖到 60s 的根因）。
     void flush_and_sync();
+    // 后台 writer 组提交请求（核心接口）：
+    //   - target_lsn 已持久化（<= persist_lsn_）则立即返回（零同步）；
+    //   - 否则登记 requested_lsn_ = max(requested, target)，group_commit=true 时
+    //     计入 group_waiter_count_（writer 用其判断是否凑齐目标人数），
+    //     group_commit=false 时置 immediate_flush_requested_（绕过等待窗立即刷），
+    //     随后在 flush_cv_ 上等待 target 持久化（flush_error_ 时抛 I/O 异常）。
+    //   - 写盘 + fdatasync 一律由后台 writer 线程执行，本函数只做请求 + 等待。
+    void request_flush_and_wait(lsn_t target_lsn, bool group_commit);
     // 崩溃恢复完成后对齐 LSN 计数：global_lsn_ 从 max_lsn+1 起分配，
     // last_appended_lsn_/persist_lsn_ 置为 max_lsn，使重启后的 flush 早退判断
     // 与已持久化日志一致（对齐参考实现 initialize_after_recovery）。
@@ -472,6 +481,8 @@ public:
         global_lsn_.store(next);
         last_appended_lsn_ = max_lsn;
         persist_lsn_ = max_lsn;
+        requested_lsn_ = INVALID_LSN;
+        immediate_flush_requested_ = false;
     }
 
     // 返回当前日志文件已持久化的字节偏移（即下一条日志将写入的位置）
@@ -481,17 +492,33 @@ public:
     }
 
 private:
+    // 后台 writer 主循环：等待刷盘请求（含组提交等待窗），交换双缓冲后在【锁外】
+    // 执行 write_log + sync_log，更新 persist_lsn_ 并唤醒所有等待者（对齐
+    // rmdb-guan-final_2 的 writer_loop + group_waiter_count）。
+    void writer_loop() noexcept;
+    // 在持有 latch_ 时检查后台 writer 的 I/O 错误并重新抛出（writer 出错后所有
+    // 追加/等待路径都必须失败，避免丢失持久化保证）。
+    void rethrow_writer_error_unlocked() const;
+
     std::atomic<lsn_t> global_lsn_{0};  // 全局lsn，递增，用于为每条记录分发lsn
     std::mutex latch_;                  // 保护待刷日志与组提交状态
-    std::condition_variable flush_cv_;
+    std::condition_variable flush_cv_;  // 等待者（提交线程）就绪信号：persist 越过 target
     // 组提交双缓冲：add_log_to_buffer 只追加 pending_buffer_（不碰磁盘）；
-    // flush 时 leader 把 pending 换入 flush_buffer_ 后在锁外 write+fdatasync，
-    // follower 在 flush_cv_ 上等待共享同一次落盘。
+    // writer 把 pending 换入 flush_buffer_ 后在锁外 write+fdatasync，
+    // 提交线程在 flush_cv_ 上等待共享同一次落盘。
     std::vector<char> pending_buffer_;
     std::vector<char> flush_buffer_;
     lsn_t last_appended_lsn_ = INVALID_LSN;  // 已追加但可能未落盘的最后一条 LSN
     lsn_t persist_lsn_ = INVALID_LSN;        // 已稳定化到磁盘的最后一条 LSN
-    bool flush_in_progress_ = false;         // 是否有 leader 正在锁外写盘
-    std::exception_ptr flush_error_;         // leader 写盘失败时通知所有等待者
+    bool flush_in_progress_ = false;         // 是否有 writer 正在锁外写盘
+    std::exception_ptr flush_error_;         // writer 写盘失败时通知所有等待者
     DiskManager* disk_manager_;
+
+    // 后台 writer 组提交状态（对齐 rmdb-guan-final_2 writer_loop / group_waiter_count）
+    std::thread writer_thread_;              // 专职 WAL 落盘线程
+    std::atomic<bool> stop_writer_{false};   // 析构时置位，writer 排空后退出
+    std::condition_variable writer_cv_;      // 唤醒 writer 处理新请求
+    lsn_t requested_lsn_ = INVALID_LSN;      // 请求方要求持久化的最高 LSN（<= 则已满足）
+    size_t group_waiter_count_ = 0;          // 等待本次组提交的提交线程数（凑够即刷）
+    bool immediate_flush_requested_ = false; // WAL-before-page 等场景：绕过等待窗立即刷
 }; 
