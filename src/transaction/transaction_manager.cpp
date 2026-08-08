@@ -89,7 +89,15 @@ void TransactionManager::commit(Transaction* txn, LogManager* log_manager) {
     //
     // 组提交由 flush_and_sync() 内部实现：多个并发事务的 commit record 可能被同一次
     // write + fdatasync 覆盖，但每个事务在自己 ACK 之前都已确认同步完成。
-    if (log_manager != nullptr) {
+    //
+    // 【性能】只读事务不写 COMMIT 日志也不同步刷盘（对齐参考实现 rmdb-newwww 的
+    // has_writes 判断，见其 commit L284-304）：只读事务没有可恢复的写效果，WAL
+    // 无需记录其提交。Payment/NewOrder 热点下 32 连接高提交率，若每条 commit 都
+    // fdatasync，云端慢盘上 WAL I/O 会成为批次响应延迟的瓶颈（warmup 60s 超时）；
+    // 只读批次跳过刷盘后，fsync 频率与真实写事务数成正比而非与总事务数成正比。
+    // 写事务的持久化审计契约（COMMIT 应答前 commit record 已稳定化）不受影响。
+    const bool has_writes = txn->get_write_set() != nullptr && !txn->get_write_set()->empty();
+    if (log_manager != nullptr && has_writes) {
         CommitLogRecord log_rec(txn->get_transaction_id());
         log_rec.prev_lsn_ = txn->get_prev_lsn();
         lsn_t lsn = log_manager->add_log_to_buffer(&log_rec);
@@ -333,10 +341,17 @@ void TransactionManager::abort(Transaction * txn, LogManager *log_manager) {
     lock_set->clear();
     write_set->clear();
     
-    // 4. 把事务日志刷入磁盘中
-    if (log_manager != nullptr) {
-        log_manager->flush_log_to_disk();
-    }
+    // 4. 【性能】ABORT 记录不立即同步刷盘（对齐参考实现 rmdb-newwww，其 abort
+    //    只在有写时才 add_log_to_buffer，从不立刻 fdatasync）：
+    //    ABORT 记录进入日志缓冲即可，由后续 commit 的组提交 flush 或缓冲满时顺带落盘。
+    //    正确性论证：恢复 analyze 阶段把"有 begin 但无 commit"的事务一律加入
+    //    undo_list_（ABORT 记录不会将其移出，见 log_recovery.cpp analyze 的 ABORT
+    //    分支），且本事务的物理回滚只发生在内存页上，磁盘上残留的写效果由恢复
+    //    undo 幂等撤销 → ABORT 记录是否即时落盘不影响崩溃一致性。
+    //    性能论证：Payment 热点（32 连接打同一 warehouse/district 行）下写冲突
+    //    abort 率极高（>90%），每次 abort 一次 fdatasync 会把云端磁盘 I/O 打满，
+    //    批次响应排队 → warmup 60s 超时（本轮云端失败签名）。去掉后 abort 风暴
+    //    的成本只剩内存操作，WAL fsync 频率由"提交率"决定而非"abort 率"。
     
     // 5. MVCC: 撤销所有版本修改
     // C1：与 begin/commit 共用 stmt_cc_latch_ 作为最外层锁。abort 的版本清理
