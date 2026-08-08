@@ -510,6 +510,10 @@ public:
     // 冲突检测看到本事务即将回滚，从而只回滚"执行该冲突写语句的当前事务"，另一个事务成功。
     // 注意：调用点未持有 latch_（is_active_realtime lambda 已释放），可在此安全加锁。
     bool ww_conflict_abort(txn_id_t txn_id) {
+        // [MD-WW]：写写冲突计数（对齐参考库 write_owner_ 冲突抛 DEADLOCK_PREVENTION 的路径）。
+        if (mvcc_debug_on()) {
+            std::cerr << "[MD-WW] txn=" << txn_id << std::endl;
+        }
         std::lock_guard<std::mutex> al(latch_);
         aborting_txns_.insert(txn_id);
         return false;
@@ -533,10 +537,12 @@ public:
         auto& versions = shard.store[tab_name][rid];
 
         // ---- 调试日志：打印版本链输入（仅热点表，RMDB_MVCC_DEBUG=1 启用）----
-        if (mvcc_debug_on() && (tab_name == "district" || tab_name == "stock")) {
+        // warehouse/customer 为 Payment 热点（云端 99.6% abort 集中于此），纳入统计。
+        if (mvcc_debug_on() && (tab_name == "district" || tab_name == "stock" ||
+                                tab_name == "warehouse" || tab_name == "customer")) {
             std::cerr << "[MD] txn=" << txn_id << " start=" << start_ts
                       << " tab=" << tab_name << " rid=(" << rid.page_no << "," << rid.slot_no << ")"
-                      << " chain=[";
+                      << " len=" << versions.size() << " chain=[";
             for (size_t di = 0; di < versions.size(); ++di) {
                 const auto& dv = versions[di];
                 std::cerr << (di ? "," : "")
@@ -717,6 +723,11 @@ public:
 
         // 2) 自己创建后又自己删除（同一事务内多次改写的中间层）：回退全链
         if (tail_creator == txn_id && tail_deleter == txn_id) {
+            if (mvcc_debug_on()) {
+                std::cerr << "[MD-SCANALL] txn=" << txn_id << " tab=" << tab_name
+                          << " rid=(" << rid.page_no << "," << rid.slot_no
+                          << ") reason=self_created_self_deleted len=" << versions.size() << std::endl;
+            }
             return scan_all();
         }
 
@@ -728,6 +739,11 @@ public:
             }
             // 创建未提交但创建者已不活跃（abort 残留）→ 等价于不存在，回退全链
             if (tail.create_ts == INVALID_TS) {
+                if (mvcc_debug_on()) {
+                    std::cerr << "[MD-SCANALL] txn=" << txn_id << " tab=" << tab_name
+                              << " rid=(" << rid.page_no << "," << rid.slot_no
+                              << ") reason=creator_abort_leftover len=" << versions.size() << std::endl;
+                }
                 return scan_all();
             }
             // 创建提交于本事务快照之后 → 冲突（链尾对本快照不可见，不能覆写）
@@ -746,6 +762,11 @@ public:
 
         // 5) 自己已标记删除（罕见：DELETE 后同事务再写同一物理行）→ 回退全链
         if (tail_deleter == txn_id) {
+            if (mvcc_debug_on()) {
+                std::cerr << "[MD-SCANALL] txn=" << txn_id << " tab=" << tab_name
+                          << " rid=(" << rid.page_no << "," << rid.slot_no
+                          << ") reason=self_already_deleted len=" << versions.size() << std::endl;
+            }
             return scan_all();
         }
 
@@ -756,6 +777,11 @@ public:
         }
         //    删除未提交但删除者已不活跃（abort 残留）→ 回退全链（scan_all 清理残留标记）
         if (tail.delete_ts == INVALID_TS) {
+            if (mvcc_debug_on()) {
+                std::cerr << "[MD-SCANALL] txn=" << txn_id << " tab=" << tab_name
+                          << " rid=(" << rid.page_no << "," << rid.slot_no
+                          << ") reason=deleter_abort_leftover len=" << versions.size() << std::endl;
+            }
             return scan_all();
         }
         //    删除提交于本事务快照之后 → 冲突
@@ -763,6 +789,11 @@ public:
             return ww_conflict_abort(txn_id);
         }
         //    已提交且在本事务快照之前 → 当前行对本快照不可见，回退全链找更旧可见层
+        if (mvcc_debug_on()) {
+            std::cerr << "[MD-SCANALL] txn=" << txn_id << " tab=" << tab_name
+                      << " rid=(" << rid.page_no << "," << rid.slot_no
+                      << ") reason=tail_deleted_before_snapshot len=" << versions.size() << std::endl;
+        }
         return scan_all();
     }
 
@@ -997,8 +1028,16 @@ public:
                                   const std::vector<std::pair<std::string, Rid>>& my_versions) {
         if (my_versions.empty()) return;
         std::lock_guard<std::mutex> lock(retired_latch_);
+        // 【去重（对齐参考库 version_gc_queued_）】同一 (表,rid) 在退役队列中至多
+        // 一份：热点行被连续提交反复登记时不再堆积重复条目 —— 否则单 tick 的
+        // kMaxRidsPerGc 预算会被同一 rid 的重复项占满（重复扫同一条链）而饿死其它
+        // rid，链长随登记 backlog 无界增长。
         auto& bucket = retired_versions_[commit_ts];
-        bucket.insert(bucket.end(), my_versions.begin(), my_versions.end());
+        for (const auto& entry : my_versions) {
+            if (retired_seen_.insert(entry).second) {
+                bucket.push_back(entry);
+            }
+        }
     }
 
     // 触发 GC（防重入，对齐参考 try_to_lock 语义）：
@@ -1039,16 +1078,20 @@ public:
             size_t total = 0;
             // 先处理上一轮未删净的重试条目（watermark 可能已推进，现在可回收）
             while (!retry_pending_.empty() && total < kMaxRidsPerGc) {
-                ready.push_back(std::move(retry_pending_.back()));
+                auto entry = std::move(retry_pending_.back());
                 retry_pending_.pop_back();
+                retired_seen_.erase(entry);   // 出队即退出去重集（处理失败会重新登记）
+                ready.push_back(std::move(entry));
                 ++total;
             }
             auto it = retired_versions_.begin();
             while (it != retired_versions_.end()) {
                 auto& bucket = it->second;
                 while (!bucket.empty() && total < kMaxRidsPerGc) {
-                    ready.push_back(std::move(bucket.back()));
+                    auto entry = std::move(bucket.back());
                     bucket.pop_back();
+                    retired_seen_.erase(entry);   // 出队即退出去重集（处理失败会重新登记）
+                    ready.push_back(std::move(entry));
                     ++total;
                 }
                 if (bucket.empty()) {
@@ -1068,6 +1111,9 @@ public:
         }
         if (!retry.empty()) {
             std::lock_guard<std::mutex> lock(retired_latch_);
+            for (const auto& entry : retry) {
+                retired_seen_.insert(entry);   // 重试条目重新进入去重集，防并发入队重复
+            }
             retry_pending_.insert(retry_pending_.end(), retry.begin(), retry.end());
         }
     }
@@ -1141,6 +1187,47 @@ public:
         if (versions.empty()) {
             tab_it->second.erase(rid_it);
             return true;
+        }
+
+        // 【整链擦除（对齐参考库 prune_version_chain_locked 单版本分支）】链只剩
+        // 1 个"已提交、未被删除、创建时间早于水位"（对全部活跃快照可见）的存活版本：
+        // 后续读写的可见性完全由物理行承担，版本链无保留价值 → 整链擦除并清理登记。
+        // 旧代码缺此收尾：曾写过该行的每个 rid 都会在 version_store_ 永久残留一条
+        // 单版本链，store 随写入行数线性增长；同时 mark_delete 对"空链"已有完整的
+        // 占位重建路径（L577-594），擦除后与新写入行为完全一致，语义零变化。
+        if (versions.size() == 1) {
+            const auto& only = versions.front();
+            if (only.create_ts != INVALID_TS && only.delete_ts == INVALID_TS &&
+                only.deleted_by == INVALID_TXN_ID && only.create_ts <= min_ts) {
+                if (mvcc_debug_on() && (tab_name == "district" || tab_name == "stock" ||
+                                        tab_name == "warehouse" || tab_name == "customer")) {
+                    std::cerr << "[MD-GC-ERASE] tab=" << tab_name
+                              << " rid=(" << rid.page_no << "," << rid.slot_no << ")"
+                              << " min_ts=" << min_ts << " ct=" << only.create_ts << std::endl;
+                }
+                tab_it->second.erase(rid_it);
+                // 同分片登记一并清理（键级登记由 sweep 收敛，本函数不触碰）
+                auto di = shard.deleted_rids.find(tab_name);
+                if (di != shard.deleted_rids.end()) {
+                    di->second.erase(rid);
+                    if (di->second.empty()) shard.deleted_rids.erase(di);
+                }
+                auto dri = shard.dirty_rids.find(tab_name);
+                if (dri != shard.dirty_rids.end()) {
+                    dri->second.erase(rid);
+                    if (dri->second.empty()) shard.dirty_rids.erase(dri);
+                }
+                auto cci = shard.changed_col_rids.find(tab_name);
+                if (cci != shard.changed_col_rids.end()) {
+                    for (auto cmit = cci->second.begin(); cmit != cci->second.end(); ) {
+                        cmit->second.erase(rid);
+                        if (cmit->second.empty()) cmit = cci->second.erase(cmit);
+                        else ++cmit;
+                    }
+                    if (cci->second.empty()) shard.changed_col_rids.erase(cci);
+                }
+                return true;
+            }
         }
 
         // 剩余链若仍含"已提交删除"的历史层（create_ts/delete_ts 均已落定，但删除
@@ -2021,6 +2108,18 @@ private:
     // 受 retired_latch_ 保护；重试条目在 watermark 推进后即可回收，保证"批次出队即
     // 消失"后链上已提交删除层仍能被后续 GC 覆盖（对齐参考库候选重试语义）。
     std::vector<std::pair<std::string, Rid>> retry_pending_;
+    // 【去重集（对齐参考库 version_gc_queued_）】退役队列 + 重试列表中同一 (表,rid)
+    // 至多一份：入队插入、出队删除、重试重新插入，恒等于"队列中待处理条目"的集合。
+    // 受 retired_latch_ 保护，与 retired_versions_/retry_pending_ 一同变更。
+    struct RetiredKeyLess {
+        bool operator()(const std::pair<std::string, Rid>& a,
+                        const std::pair<std::string, Rid>& b) const {
+            int c = a.first.compare(b.first);
+            if (c != 0) return c < 0;
+            return RidCompare()(a.second, b.second);
+        }
+    };
+    std::set<std::pair<std::string, Rid>, RetiredKeyLess> retired_seen_;
     std::atomic<bool> gc_running_{false};   // GC 防重入（对齐参考 try_to_lock）
 
     // ========== 未稳定登记集合的水位化收敛（Part 1/2，修复 A）==========
