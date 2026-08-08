@@ -11,31 +11,32 @@ See the Mulan PSL v2 for more details. */
 #pragma once
 
 // ============================================================================
-// 写意向预留（write-intent reservation）—— 路线 A（等待式，对齐 rmdb-a2a07）
+// 写意向预留（write-intent reservation）—— No-Wait / 短超时模式（对齐
+// rmdb-guan-final_2 的 try_acquire_write_intents 与 rmdb-a2a07 的 write_owner_）
 //
-// 目的：把"并发写同一热点行"从"SI 写写冲突 → abort → 整批重试"的负反馈循环，
-// 改为"同 key 的 RMW（读改写）事务在 BEGIN 前串行化"：后到者等待前一事务
-// COMMIT/ABORT 释放后再获取，随后 BEGIN 取到包含该前驱提交的新快照，一次成功。
-// 对齐参考实现 rmdb-a2a07 的 wire_reserve_batch_snapshot_reads +
-// lock_snapshot_read_keys（16384 分片等待式预锁，事务级持锁到 commit/abort）。
+// 目的：把"并发写同一热点行"的冲突检测提前到 batch 执行前，使冲突的失败代价降
+// 为零 SQL 执行（零 decode、零 parse、零 plan），而不是在 MVCC 写写冲突处执行到
+// 一半才 abort。
 //
 // 语义：
 //   - 每个逻辑写热点由 key = hash(表名, WHERE等值参数值) 标识（行级粒度）。
-//   - 一个 key 同一时刻只能被一个事务持有；后到者【等待】至多 timeout_ms，
-//     超时仍未获得时由调用方在 BEGIN 前中止本事务（零 SQL 执行代价），
-//     tester 重试后成功。
-//   - 事务在【开启它的那个 batch】开始执行前，一次性按全局序等待获取本 batch
-//     全部意向，然后才 BEGIN 取 SI 快照（快照必晚于所有同 key 前驱的提交）。
-//   - 意向随事务保持（跨多个 EXEC_BATCH），在事务 commit/abort 后释放。
+//   - 一个 key 同一时刻只能被一个事务持有；后到者【最多等待 timeout_ms】（默认
+//     50ms，近 No-Wait），等待预算用尽仍未获得时立即失败，调用方在 BEGIN 前中止
+//     本事务（零 SQL 执行代价），tester 重试该事务。
+//   - 意向在【包含写操作的每个 batch】执行前按全局序获取，batch 结束时无条件
+//     释放——不跨多个 EXEC_BATCH 的网络往返持有（避免"跨 RTT 持热点 key"导致同
+//     key 排队 + 15s 超时：云端 Payment p50 = 18.4s、NewOrder p99 = 41.5s 的根因）。
+//   - 跨 batch 的写写冲突由 MVCC mark_delete 链尾检测兜底（对齐 rmdb-newwww 的
+//     纯 MVCC 语义），正确性不依赖意向。
 //
-// 为什么等待而非 No-Wait：
-//   - No-Wait 下热点 key 的并发写者大部分立即 TRANSACTION_ABORT，tester 重试整个
-//     批；重试要重新 decode + 拼 bound_sql + clone/plan → 服务线程被"注定失败的
-//     批"占满（云端 Payment 失败时 CPU 平均 634%），正常批响应被排队饿死 → 60s
-//     响应截止超时。
-//   - 等待式把同 key RMW 串行化：每个 Payment 在第一个尝试即成功（等前驱 commit
-//     后取新快照），零 abort、零重试、零浪费；等待时长 = 前驱事务持锁时长（TPC-C
-//     事务毫秒级，32 客户端同 key 队列最坏约几百毫秒），远小于 60s 响应截止。
+// 为什么 50ms 短等待而非 15s 等待：
+//   - 15s 等待把同 key 排队放大成端到端 10-20s 延迟（Payment p50 = 18.4s、NewOrder
+//     p99 = 41.5s）；50ms 预算下热点 key 的前驱是 batch 级持锁（毫秒级），正常
+//     提交后后到者一次成功，最坏等待压到 50ms 量级，超时立即按 No-Wait 失败、
+//     tester 重试（重试走 P1 plan 缓存，零 parse 零 plan，代价可忽略）。
+//   - No-Wait（纯立即失败）在热点 key 高并发下退化为"abort → 重试整个 batch"的
+//     风暴（云端 Payment 失败时 CPU 平均 634%）；50ms 有界等待保住首试成功率，
+//     同时消除 15s 级长阻塞。
 //
 // 无死锁：
 //   - 所有获取者按 (shard, key) 全局序获取（排序去重）。若持锁者已持有 key x 又
@@ -63,16 +64,10 @@ class IntentManager {
 public:
     static constexpr size_t kShardCount = 64;
 
-    // 按全局序【等待】获取一组意向 key，归属 owner_id，总等待不超过 timeout。
-    // 任一 key 被【其他 owner】持有则阻塞等待其释放（同 key RMW 事务在 BEGIN 前
-    // 串行化，取快照必晚于前驱提交）；超时则释放本调用已获得的 key 并返回 false，
+    // 按全局序获取一组意向 key，归属 owner_id，总等待不超过 timeout（No-Wait
+    // 短超时模式：默认 50ms）。任一 key 被【其他 owner】持有则等待其释放（同 key
+    // 写者在本 batch 内串行化）；超时则释放本调用已获得的 key 并返回 false，
     // 调用方应在执行任何 operation 前中止本事务（零 SQL 执行代价），tester 重试。
-    //
-    // 【为什么等待而非 No-Wait】No-Wait 下热点 key 的并发写者大部分立即 abort，
-    // 重试整个批（decode + 拼 bound_sql + clone/plan）把服务线程占满（云端 Payment
-    // 失败时 CPU 634%），正常批响应被排队饿死 → 60s 响应截止超时；等待式让每个
-    // RMW 事务一次成功，零 abort、零重试、零浪费（对齐 rmdb-a2a07 的
-    // lock_snapshot_read_keys 等待式预锁）。
     //
     // 【无死锁】所有获取者都按 (shard, key) 全局序获取：持锁者等待的 key 恒大于
     // 其已持的 key，"等待一个已持更小 key 的事务"不可能发生 → 等待图无环；
@@ -80,8 +75,8 @@ public:
     // g_execute_mutex】。
     //
     // keys 允许重复/乱序，内部会排序去重（按 shard 序）。
-    bool acquire_wait(const std::vector<intent_key_t> &keys, uint64_t owner_id,
-                      std::chrono::milliseconds timeout) {
+    bool try_acquire(const std::vector<intent_key_t> &keys, uint64_t owner_id,
+                     std::chrono::milliseconds timeout) {
         if (keys.empty()) return true;
         std::vector<intent_key_t> ordered = keys;
         std::sort(ordered.begin(), ordered.end(), [](intent_key_t a, intent_key_t b) {

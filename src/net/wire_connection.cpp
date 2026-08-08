@@ -32,10 +32,12 @@ namespace wire {
 // 全局写意向锁表（路线 A）。所有连接共享，行级热点串行化。
 static IntentManager g_intent_manager;
 
-// 等待式写意向超时。同 key RMW 的持锁事务为毫秒级（TPC-C），32 客户端同 key 排队
-// 最坏约几百毫秒，远小于此值；超时兜底防"持锁事务异常长跑"造成无限阻塞，超时后
-// 返回 TRANSACTION_ABORT（tester 重试），始终远小于云端 60s 响应截止。
-static const std::chrono::milliseconds kIntentWaitTimeoutMs(15000);
+// 写意向获取超时（No-Wait / 短超时模式，对齐 rmdb-guan-final_2 的
+// try_acquire_write_intents）。意向只在本 batch 内持有（毫秒级），同 key 前驱正常
+// 提交后后到者即可一次成功；50ms 预算保证热点 key 排队不会退化成 10-20s 端到端
+// 延迟（云端 Payment p50 = 18.4s 的根因），超时立即按 No-Wait 失败返回
+// TRANSACTION_ABORT（tester 重试，重试走 P1 plan 缓存，代价可忽略）。
+static const std::chrono::milliseconds kIntentWaitTimeoutMs(50);
 
 // 网络层调试日志开关：默认关闭（评测时 stderr 不产生批量日志 I/O）。
 // 置 1 可观察 batch/PREPARE/intent 时间线：RMDB_WIRE_DEBUG=1 ./bin/rmdb <db>
@@ -1626,63 +1628,58 @@ static bool handle_exec_batch(int fd, const std::string &payload, uint8_t flags,
     }
     LOG << "[BATCH] decoded " << ops.size() << " operations" << std::endl;
 
-    // ---- 写意向预留（路线 A，等待式）----
-    // 仅在【本 batch 开启了新事务】时预留（sess.txn_id 进入本 batch 前为 INVALID）。
-    // 对本 batch 中"命中可写表且带 WHERE 等值 key"的操作，按 (表名 + key 参数值) 算行级
-    // 意向 key，在【不持 g_execute_mutex】的情况下按全局序【等待】获取，然后才执行首个
-    // operation（含 BEGIN 取快照）。意向随事务保持（跨多个 EXEC_BATCH），在事务
-    // commit/abort 后释放（见文件尾部释放点，跨 batch 保留）。
-    // 同 key 的 RMW 事务在 BEGIN 前串行化（对齐 rmdb-a2a07 的 lock_snapshot_read_keys
-    // 等待式预锁）：后到者等前驱 commit 后取新快照再执行，一次成功，零 abort 零重试。
-    // 等待不超过 kIntentWaitTimeoutMs，超时才在 BEGIN 前中止（零 SQL 执行代价），
-    // tester 重试该事务。真写冲突且未预登记意向的事务仍由 mark_delete 报
-    // TRANSACTION_ABORT，冲突检测不因预锁而省略。
-    bool opens_new_txn = (sess.txn_id == INVALID_TXN_ID);
-    if (opens_new_txn) {
-        std::vector<intent_key_t> intents;
-        for (const Op &op : ops) {
-            const PreparedStatement *ps = op.ps;
-            if (ps == nullptr || ps->intent_table.empty()) continue;
-            if (!ps->is_write) continue;                            // 只读语句不预留写意向（关键：
-                                                                    // NewOrder/Payment 开头的 SELECT district/warehouse
-                                                                    // 曾误占写意向并持有整个事务，制造热点排队）
-            if (ps->intent_key_ordinals.empty()) continue;          // 无 WHERE 等值 key，跳过
-            if (!sess.dict.is_writable_table(ps->intent_table)) continue;  // 只锁可写表
-            intent_key_t h = intent_hash_init();
-            h = intent_hash_str(h, ps->intent_table);
-            bool ok = true;
-            for (uint16_t ord : ps->intent_key_ordinals) {
-                if (ord < 1 || ord > op.literals.size()) { ok = false; break; }
-                // 分隔符防止 ("1","23") 与 ("12","3") 撞 key
-                h = intent_hash_bytes(h, "\x1f", 1);
-                h = intent_hash_str(h, op.literals[ord - 1]);
-            }
-            if (ok) intents.push_back(h);
+    // ---- 写意向预留（No-Wait / 短超时，逐 batch 获取与释放）----
+    // 对本 batch 中"命中可写表且带 WHERE 等值 key"的写操作，按 (表名 + key 参数值)
+    // 计算行级意向 key，在执行任何 operation 前（不持 g_execute_mutex）按全局序
+    // 尝试获取（等待预算 kIntentWaitTimeoutMs=50ms，超时即失败）。意向只在【本
+    // batch】内有效：batch 结束时无条件释放（见文件尾部释放点），不跨多个
+    // EXEC_BATCH 的网络往返持有——避免"跨 RTT 持热点 key"造成同 key 排队 + 15s
+    // 超时（云端 Payment p50 = 18.4s / NewOrder p99 = 41.5s 的根因）。
+    // 跨 batch 的写写冲突仍由 mark_delete 链尾检测兜底（对齐 rmdb-newwww 纯 MVCC
+    // 语义），正确性不依赖意向。
+    std::vector<intent_key_t> intents;
+    for (const Op &op : ops) {
+        const PreparedStatement *ps = op.ps;
+        if (ps == nullptr || ps->intent_table.empty()) continue;
+        if (!ps->is_write) continue;                            // 只读语句不预留写意向（关键：
+                                                                // NewOrder/Payment 开头的 SELECT district/warehouse
+                                                                // 曾误占写意向并持有整个事务，制造热点排队）
+        if (ps->intent_key_ordinals.empty()) continue;          // 无 WHERE 等值 key，跳过
+        if (!sess.dict.is_writable_table(ps->intent_table)) continue;  // 只锁可写表
+        intent_key_t h = intent_hash_init();
+        h = intent_hash_str(h, ps->intent_table);
+        bool ok = true;
+        for (uint16_t ord : ps->intent_key_ordinals) {
+            if (ord < 1 || ord > op.literals.size()) { ok = false; break; }
+            // 分隔符防止 ("1","23") 与 ("12","3") 撞 key
+            h = intent_hash_bytes(h, "\x1f", 1);
+            h = intent_hash_str(h, op.literals[ord - 1]);
         }
-        if (!intents.empty()) {
-            // owner 用一个本 batch 稳定且唯一的 id：复用即将开启事务的占位。
-            // 这里用线程地址 + 单调计数保证唯一；事务开启后 held 与 sess 生命周期绑定。
-            static std::atomic<uint64_t> s_owner_seq{1};
-            uint64_t owner = s_owner_seq.fetch_add(1);
-            LOG << "[BATCH][intent-begin] fd=" << fd << " owner=" << owner
-                      << " nkeys=" << intents.size() << " elapsed_ms=" << batch_elapsed_ms()
-                      << std::endl;
-            // 等待式：同 key 的 RMW 事务在 BEGIN 前串行化（对齐 rmdb-a2a07 的
-            // lock_snapshot_read_keys 等待式预锁）。等待不超过 kIntentWaitTimeoutMs，
-            // 超时才按事务中止处理（tester 重试该事务）；正常热点下等待 = 前驱持锁
-            // 时长（毫秒级），消除 No-Wait 的"abort → 整批重试"风暴（云端 Payment
-            // 失败时 CPU 平均 634%）。
-            if (!g_intent_manager.acquire_wait(intents, owner, kIntentWaitTimeoutMs)) {
-                // send_batch_txn_abort 内部已 abort_active_txn（清理事务+释放意向）
-                LOG << "[BATCH] write intent wait timeout after "
-                          << batch_elapsed_ms() << " ms" << std::endl;
-                return send_batch_txn_abort(fd, "write intent wait timeout", sess, deps);
-            }
-            LOG << "[BATCH][intent-done] fd=" << fd << " owner=" << owner
-                      << " elapsed_ms=" << batch_elapsed_ms() << std::endl;
-            sess.held_intents = std::move(intents);
-            sess.intent_owner = owner;
+        if (ok) intents.push_back(h);
+    }
+    if (!intents.empty()) {
+        // owner：已开启事务的 batch 用 txn_id；开启事务的 batch（BEGIN 尚未执行、
+        // sess.txn_id 仍为 INVALID）用高位置 1 的单调序号，避免与 txn_id 撞 owner。
+        static std::atomic<uint64_t> s_owner_seq{1};
+        uint64_t owner = (sess.txn_id != INVALID_TXN_ID)
+                             ? static_cast<uint64_t>(sess.txn_id)
+                             : ((1ULL << 63) | s_owner_seq.fetch_add(1));
+        LOG << "[BATCH][intent-begin] fd=" << fd << " owner=" << owner
+                  << " nkeys=" << intents.size() << " elapsed_ms=" << batch_elapsed_ms()
+                  << std::endl;
+        // No-Wait / 短超时：等待不超过 kIntentWaitTimeoutMs，超时立即按事务中止
+        // 处理（tester 重试该事务，重试走 P1 plan 缓存）；正常热点下等待 = 前驱
+        // 本 batch 持锁时长（毫秒级），保住首试成功率，同时消除 15s 级长阻塞。
+        if (!g_intent_manager.try_acquire(intents, owner, kIntentWaitTimeoutMs)) {
+            // send_batch_txn_abort 内部已 abort_active_txn（清理事务+释放意向）
+            LOG << "[BATCH] write intent conflict after "
+                      << batch_elapsed_ms() << " ms" << std::endl;
+            return send_batch_txn_abort(fd, "write intent conflict", sess, deps);
         }
+        LOG << "[BATCH][intent-done] fd=" << fd << " owner=" << owner
+                  << " elapsed_ms=" << batch_elapsed_ms() << std::endl;
+        sess.held_intents = std::move(intents);
+        sess.intent_owner = owner;
     }
 
     // 事务生命周期由 batch 内的 prepared BEGIN/COMMIT operation 显式驱动，
@@ -1747,19 +1744,12 @@ static bool handle_exec_batch(int fd, const std::string &payload, uint8_t flags,
               << " result_count=" << result_count
               << " elapsed_ms=" << batch_elapsed_ms() << std::endl;
 
-    // 写意向释放（路线 A，对齐参考实现 rmdb-guan-final_2 的事务级持有）：
-    // 意向在【开启事务的那个 batch】里获取，随事务保持（跨多个 EXEC_BATCH），
-    // 在事务 commit/abort（sess.txn_id 归 INVALID）后释放。本 batch 结束时仅当
-    // 事务已结束才释放；事务仍活动（如 Payment 的 BEGIN 批与 COMMIT 批分属两个
-    // batch 往返）时继续持有，使"并发热点行写"在事务启动前被 No-Wait 拒绝
-    // （零 SQL 执行代价），而不是在 MVCC 写写冲突处执行到一半才 abort（高代价
-    // abort 风暴 → 云端 Payment EXEC_BATCH 60s 超时的候选根因）。
-    // 与 rmdb-newwww（无意向，纯 MVCC mark_delete 链尾冲突检测兜底）语义等价：
-    // 真正写冲突的两个事务仍必有一个在 mark_delete 处 abort，意向只把失败代价
-    // 提前到 BEGIN 之前。
-    if (sess.txn_id == INVALID_TXN_ID) {
-        release_session_intents(sess);
-    }
+    // 写意向释放（No-Wait / 短超时模式）：意向只在【本 batch】内有效，batch 结束
+    // 时无条件释放——不跨多个 EXEC_BATCH 的网络往返持有（事务仍活动时，如 Payment
+    // 的 BEGIN 批与 COMMIT 批分属两个 batch 往返，后续 batch 会在执行前重新为其写
+    // 操作获取意向）。跨 batch 的写写冲突由 MVCC mark_delete 链尾检测兜底（对齐
+    // rmdb-newwww 纯 MVCC 语义），正确性不依赖意向。
+    release_session_intents(sess);
 
     // 构造 BATCH_RESULT
     // 字段布局（参照附件A + 参考实现 EncodeBatchResult）：
