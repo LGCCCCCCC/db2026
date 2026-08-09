@@ -81,6 +81,19 @@ class InsertExecutor : public AbstractExecutor {
         // get_visible_version 返回 0（无版本链）而回退读物理文件，脏读到未提交插入。
         rid_ = fh_->insert_record(rec.data, context_, reuse_check_ptr, mvcc_mode);
 
+        // WAL: 物理修改后立即写 INSERT 日志 + 设置页 LSN（WAL-before-page）。
+        // 必须在索引插入/MVCC 检测之前：此后页已 unpin，若被 CHECKPOINT 的
+        // flush_all_pages 或页驱逐落盘，而日志尚未写入 WAL，恢复时该行无日志可
+        // 撤销（COUNT 多行，云端 post-crash +14/+11 签名）。提前写日志后，索引/
+        // MVCC 失败导致的行回滚由事务级 undo 幂等兜底。
+        if (context_->log_mgr_ != nullptr && context_->txn_ != nullptr) {
+            InsertLogRecord log_rec(context_->txn_->get_transaction_id(), rec, rid_, tab_name_);
+            log_rec.prev_lsn_ = context_->txn_->get_prev_lsn();
+            lsn_t lsn = context_->log_mgr_->add_log_to_buffer(&log_rec);
+            context_->txn_->set_prev_lsn(lsn);
+            sm_manager_->get_bpm()->set_page_lsn(PageId{fh_->GetFd(), rid_.page_no}, lsn);
+        }
+
         // RAII：无论正常返回还是任意路径抛异常，都会发布（对已回滚的 rid 是无害的空操作），
         // 保证不会有 rid 永久滞留在「待发布」集合里而变成不可见的僵尸行。
         struct PublishGuard {
@@ -186,16 +199,8 @@ class InsertExecutor : public AbstractExecutor {
             }
         }
         
-        // WAL: 写INSERT日志（commit时统一刷盘）
-        if (context_->log_mgr_ != nullptr && context_->txn_ != nullptr) {
-            InsertLogRecord log_rec(context_->txn_->get_transaction_id(), rec, rid_, tab_name_);
-            log_rec.prev_lsn_ = context_->txn_->get_prev_lsn();
-            lsn_t lsn = context_->log_mgr_->add_log_to_buffer(&log_rec);
-            context_->txn_->set_prev_lsn(lsn);
-            // B2-2：记录页最近修改的 WAL LSN，驱逐该脏页时按页精确刷日志段
-            sm_manager_->get_bpm()->set_page_lsn(PageId{fh_->GetFd(), rid_.page_no}, lsn);
-        }
-        
+        // WAL: 已提前到物理插入之后立即写入（见上方），此处不再重复写日志
+
         return nullptr;
     }
     Rid &rid() override { return rid_; }
