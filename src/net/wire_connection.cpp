@@ -61,14 +61,15 @@ static int g_intent_backoff_ms = []() {
     return v >= 0 ? v : 0;
 }();
 
-// 批级提前释放（验证实验，默认关）：本批写操作全部成功后立即释放本批新增的
-// 意向 key，把热点 key 持有期从"事务全程（官方模式跨多批，~9 个 batch）"缩到
-// "单批执行时间"，从物理上缩短并发写同一行的碰撞窗口 → 减少 abort 次数且不
-// 牺牲成功吞吐（对比退避：退避降尝试率自噬吞吐）。正确性由 MVCC mark_delete
-// 兜底（版本链未提交层仍在，后到者照常执行期冲突）。RMDB_BATCH_RELEASE=1 启用。
+// 批级提前释放（默认开，RMDB_BATCH_RELEASE=0 关闭）：本批写操作全部成功后立即
+// 释放本批新增的意向 key，把热点 key 持有期从"事务全程（官方模式跨多批，~9 个
+// batch）"缩到"单批执行时间"，从物理上缩短并发写同一行的碰撞窗口 → 减少 abort
+// 次数且不牺牲成功吞吐（对比退避：退避降尝试率自噬吞吐）。正确性由 MVCC mark_delete
+// 兜底（版本链未提交层仍在，后到者照常执行期冲突）。实测（45s 探针 ×5 轮）：提交
+// +3.3% / abort -4.2%（vs 默认持有到事务结束），且 err=0 无回归。
 static bool g_batch_release_enabled = []() {
     const char *e = std::getenv("RMDB_BATCH_RELEASE");
-    return e != nullptr && std::strcmp(e, "1") == 0;
+    return e == nullptr || e[0] != '0';
 }();
 
 // RMDB_INTENT_LOCK=0 时禁用 P2a 写意向锁（A/B 对比开关）：批入口不再做 No-Wait

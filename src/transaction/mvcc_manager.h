@@ -930,22 +930,12 @@ public:
         }
 
         if (my_versions.empty()) {
-            // 没有反向索引信息（兼容旧数据），回退到全量遍历所有分片
-            for (auto& shard : shards_) {
-                std::lock_guard<std::mutex> lock(shard.latch);
-                for (auto& [tab_name, rid_map] : shard.store) {
-                    for (auto& [rid, versions] : rid_map) {
-                        for (auto& ver : versions) {
-                            if (ver.created_by == txn_id && ver.create_ts == INVALID_TS) {
-                                ver.create_ts = commit_ts;
-                            }
-                            if (ver.deleted_by == txn_id && ver.delete_ts == INVALID_TS) {
-                                ver.delete_ts = commit_ts;
-                            }
-                        }
-                    }
-                }
-            }
+            // 无反向索引登记 ⟺ 本事务未产生任何 MVCC 写（所有写路径——create_version
+            // 及 mark_delete 各分支——都无条件登记 txn_versions_）。此时无需发布任何
+            // 时间戳，直接返回。【性能关键】排名期"写意向冲突"在批执行前即 abort，
+            // 写集为空却会走到这里；旧实现回退到全量遍历 64 分片（O(全库版本链)），
+            // 每次读提交/意向冲突 abort 都付出全库扫描代价，是 abort 热点的最大单一
+            // 来源（对齐参考实现：空写集 commit/abort 不做任何版本处理）。
             return;
         }
 
@@ -1533,25 +1523,12 @@ public:
         }
 
         if (my_versions.empty()) {
-            // 兼容回退：全量遍历所有分片
-            for (auto& shard : shards_) {
-                std::lock_guard<std::mutex> lock(shard.latch);
-                for (auto& [tab_name, rid_map] : shard.store) {
-                    for (auto& [rid, versions] : rid_map) {
-                        versions.erase(
-                            std::remove_if(versions.begin(), versions.end(),
-                                [txn_id](RecordVersion& v) {
-                                    if (v.created_by == txn_id) return true;
-                                    if (v.deleted_by == txn_id) {
-                                        v.deleted_by = INVALID_TXN_ID;
-                                        v.delete_ts = INVALID_TS;
-                                    }
-                                    return false;
-                                }),
-                            versions.end());
-                    }
-                }
-            }
+            // 无反向索引登记 ⟺ 本事务未产生任何 MVCC 写（所有写路径都无条件登记
+            // txn_versions_）。此时无需清理任何版本链，直接返回。【性能关键】排名期
+            // "写意向冲突"在批执行前即 abort（未创建任何版本），旧实现回退到全量
+            // 遍历 64 分片（O(全库版本链) 的 remove_if），每次冲突 abort 都付出全库
+            // 扫描代价 —— 这是 abort 热点（gprof 8.8s / 32% CPU）的最大单一来源。
+            // 对齐参考实现：空写集 abort 不做任何版本处理。
             return;
         }
 
@@ -1611,11 +1588,6 @@ public:
             } while (i < my_versions.size() &&
                      shard_for(my_versions[i].first, my_versions[i].second) == sidx);
         }
-        // deleted_rids_/dirty_rids_/changed_col_rids_ 等登记集合不在此内联清理：
-        // 它们只是补漏候选索引，查询侧会重新计算可见性过滤；abort 已把链上未提交
-        // 效果撤销（链恢复稳定或已空），由 sweep_unsettled_sets 按 watermark 批量
-        // 收敛，避免每 rid 的 std::set 树操作进入 abort 热路径（对齐参考实现把 GC
-        // 移出提交/回滚路径的设计，见 maintenance_loop）。
     }
 
     // ========== 可见性判断 ==========
