@@ -63,6 +63,7 @@ class IndexNestedLoopJoinExecutor : public AbstractExecutor {
     std::vector<bool> fill_mask_;     // 复用的索引列填充标记
     static constexpr size_t kMaxLeftRows = 256u * 1024u;         // 物化左表行数上限
     static constexpr size_t kMaxLeftBytes = 64u * 1024u * 1024u; // 物化左表字节上限
+    static constexpr size_t kHashMaxRightFactor = 4;             // R ≤ 4·L 才哈希（R 过小时哈希更优）
 
    public:
     IndexNestedLoopJoinExecutor(std::unique_ptr<AbstractExecutor> left,
@@ -458,8 +459,72 @@ class IndexNestedLoopJoinExecutor : public AbstractExecutor {
         return key_prefix_len;
     }
 
-    // 哈希连接快速路径：物化左表可见行，全索引扫描右表并计数。
-    // 决策：右表可见行数 ≤ 左表行数 → 建哈希（hash_），返回 true；
+    // 仅用右表等值常量填充索引键前缀列（不含连接键），返回连续常量前缀长度。
+    // 用于把哈希构建期的右表扫描限定到常量前缀范围（如 s_w_id=$1 → 只扫该仓）。
+    size_t fill_const_columns(char* key) {
+        memset(key, 0, index_meta_.col_tot_len);
+        std::fill(fill_mask_.begin(), fill_mask_.end(), false);
+        for (const auto& cond : right_conds_) {
+            if (!cond.is_rhs_val || cond.op != OP_EQ) continue;
+            if (cond.lhs_col.tab_name != right_tab_name_) continue;
+            int len = 0;
+            int off = index_key_offset(cond.lhs_col.col_name, len);
+            if (off < 0) continue;
+            size_t idx_pos = 0; int acc = 0;
+            for (size_t i = 0; i < index_meta_.cols.size(); ++i) {
+                if (acc == off) { idx_pos = i; break; }
+                acc += index_meta_.cols[i].len;
+            }
+            const Value& v = cond.rhs_val;
+            if (index_meta_.cols[idx_pos].type == TYPE_INT && v.type == TYPE_INT) {
+                int iv = v.int_val; memcpy(key + off, &iv, sizeof(int));
+            } else if (index_meta_.cols[idx_pos].type == TYPE_FLOAT) {
+                float fv = (v.type == TYPE_INT) ? (float)v.int_val : v.float_val;
+                memcpy(key + off, &fv, sizeof(float));
+            } else if (index_meta_.cols[idx_pos].type == TYPE_STRING) {
+                size_t n = std::min((size_t)len, v.str_val.size());
+                memcpy(key + off, v.str_val.data(), n);
+            } else {
+                continue;
+            }
+            fill_mask_[idx_pos] = true;
+        }
+        size_t prefix_len = 0;
+        for (size_t i = 0; i < fill_mask_.size(); ++i) {
+            if (fill_mask_[i]) prefix_len++;
+            else break;
+        }
+        return prefix_len;
+    }
+
+    // 构造哈希构建期的右表扫描范围：常量前缀限定（前缀 + 尾列最小填充 → lower_bound），
+    // 无常量前缀则全索引扫描；上界靠循环中的前缀字节比较停止。
+    std::unique_ptr<IxScan> make_right_range_scan(size_t const_prefix, int const_prefix_bytes) {
+        if (const_prefix == 0) {
+            return std::make_unique<IxScan>(right_ih_, right_ih_->leaf_begin(),
+                                            right_ih_->leaf_end(), sm_manager_->get_bpm());
+        }
+        std::unique_ptr<char[]> lo_key(new char[index_meta_.col_tot_len]);
+        memcpy(lo_key.get(), probe_key_.data(), index_meta_.col_tot_len);
+        size_t koff = (size_t)const_prefix_bytes;
+        for (size_t i = const_prefix; i < index_meta_.cols.size(); ++i) {
+            if (index_meta_.cols[i].type == TYPE_INT) {
+                int v = std::numeric_limits<int>::min();
+                memcpy(lo_key.get() + koff, &v, sizeof(int));
+            } else if (index_meta_.cols[i].type == TYPE_FLOAT) {
+                float v = -std::numeric_limits<float>::max();
+                memcpy(lo_key.get() + koff, &v, sizeof(float));
+            } else {  // TYPE_STRING：全 0 字节即最小
+                memset(lo_key.get() + koff, 0, index_meta_.cols[i].len);
+            }
+            koff += index_meta_.cols[i].len;
+        }
+        Iid lower = right_ih_->lower_bound(lo_key.get());
+        return std::make_unique<IxScan>(right_ih_, lower, right_ih_->leaf_end(), sm_manager_->get_bpm());
+    }
+
+    // 哈希连接快速路径：物化左表可见行，常量前缀限定范围内扫描右表并计数。
+    // 决策：可见右行数 ≤ 4·左行数 → 建哈希（hash_），返回 true；
     // 否则右表过大（INLJ 的 O(L·log R) 更优）或左表过大（内存保护）→ 回退 INLJ，返回 false。
     bool try_hash_build() {
         // 1) 物化左表可见行（哈希模式下逐左行探针）。
@@ -481,19 +546,30 @@ class IndexNestedLoopJoinExecutor : public AbstractExecutor {
             return true;  // 空输入：哈希模式直接输出空结果
         }
 
-        // 2) 全索引扫描右表：收集「可见且过残余过滤」的行，至多 L+1 行。
-        //    一旦可见行数超过 L（即 R > L），INLJ 更优，立即回退（此时右表未物化，代价低）。
+        // 2) 常量前缀限定扫描范围（前缀键复用 probe_key_，与探针键首部一致）。
+        size_t const_prefix = fill_const_columns(probe_key_.data());
+        int const_prefix_bytes = 0;
+        for (size_t i = 0; i < const_prefix; ++i) const_prefix_bytes += index_meta_.cols[i].len;
+
+        // 3) 限定范围内扫描右表：收集「可见且过残余过滤」的行，至多 4·L+1 行。
+        //    一旦可见行数超过 4·L（R 过大），INLJ 更优，立即回退（右表未物化，代价低）。
         right_rows_.clear();
         right_rids_.clear();
         hash_.clear();
         size_t count = 0;
-        auto scan = std::make_unique<IxScan>(right_ih_, right_ih_->leaf_begin(),
-                                             right_ih_->leaf_end(), sm_manager_->get_bpm());
+        const size_t right_cap = kHashMaxRightFactor * L;
+        auto scan = make_right_range_scan(const_prefix, const_prefix_bytes);
         while (!scan->is_end()) {
+            if (const_prefix > 0) {
+                std::string cur_key;
+                scan->current_key(&cur_key);
+                // 已越过常量前缀区间 → 停止（上界等效）
+                if (memcmp(cur_key.data(), probe_key_.data(), (size_t)const_prefix_bytes) != 0) break;
+            }
             const Rid rid = scan->rid();
             auto rec = get_mvcc_record(rid);
             if (rec && right_residual_pass(rec.get(), index_meta_.cols.size())) {
-                if (count > L) {
+                if (count > right_cap) {
                     right_rows_.clear();
                     right_rids_.clear();
                     hash_.clear();
