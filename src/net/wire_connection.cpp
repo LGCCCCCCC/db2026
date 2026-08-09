@@ -123,6 +123,7 @@ static const char *abort_reason_name(AbortReason r) {
         case AbortReason::UPGRADE_CONFLICT: return "UPGRADE_CONFLICT";
         case AbortReason::DEADLOCK_PREVENTION: return "DEADLOCK_PREVENTION";
         case AbortReason::WRITE_WRITE_CONFLICT: return "WRITE_WRITE_CONFLICT";
+        case AbortReason::UNIQUE_KEY_CONFLICT: return "UNIQUE_KEY_CONFLICT";
         case AbortReason::TARGET_NOT_VISIBLE: return "TARGET_NOT_VISIBLE";
         case AbortReason::SSI_DANGEROUS_STRUCTURE: return "SSI_DANGEROUS_STRUCTURE";
     }

@@ -116,7 +116,13 @@ class InsertExecutor : public AbstractExecutor {
             page_id_t insert_result = ih->insert_entry(key, rid_, context_->txn_);
             delete[] key;
             if (insert_result == IX_NO_PAGE) {
-                // 唯一性约束冲突，回滚已插入的记录
+                // 唯一性约束冲突：这是并发事务之间的正常写写冲突（典型如 NewOrder
+                // 并发读到相同 d_next_o_id 撞同一 (o_w_id,o_d_id,o_id)），必须返回
+                // 可重试的 TransactionAbortException，让上层（tester 的 AUTO_ABORT）
+                // 重试整个事务后重新读到已递增的序号。若抛 InternalError 会被 tester
+                // 判为不可重试 ERROR，32 客户端高并发下 NewOrder 撞车概率不低，
+                // 排名期必 FAIL。
+                // 回滚已插入的记录
                 fh_->delete_record(rid_, context_);
                 // 回滚已成功插入的前面几个索引
                 for (size_t k = 0; k < i; ++k) {
@@ -132,7 +138,8 @@ class InsertExecutor : public AbstractExecutor {
                     rollback_ih->delete_entry(rollback_key, rid_, context_->txn_);
                     delete[] rollback_key;
                 }
-                throw InternalError("Duplicate key violates unique index constraint");
+                throw TransactionAbortException(context_->txn_->get_transaction_id(),
+                                                AbortReason::UNIQUE_KEY_CONFLICT);
             }
         }
         
