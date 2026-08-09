@@ -10,6 +10,8 @@ See the Mulan PSL v2 for more details. */
 
 #include "rm_file_handle.h"
 
+#include "common/diag.h"
+
 /**
  * @description: 全表扫描，对每个有效槽位调用 fn(slot_data, rid)。
  * 每页只 fetch/unpin 一次，槽位数据直接取自页缓冲，避免逐条 get_record 的
@@ -39,7 +41,9 @@ std::unique_ptr<RmRecord> RmFileHandle::get_record(const Rid& rid, Context* cont
     // 2. 初始化一个指向RmRecord的指针（赋值其内部的data和size）
     // 共享锁：同一张表的并发点查并行执行（对齐参考实现 get_record 的 shared_lock）。
     // 只读操作（is_pending_nolock 的 empty/count、fetch+bitmap+memcpy）对并发读者安全。
+    diag_stamp("RG1 get fd=%d rid=(%d,%d)", fd_, rid.page_no, rid.slot_no);
     std::shared_lock<WriterPreferredSharedMutex> guard(latch_);
+    diag_stamp("RG2 get-latch fd=%d rid=(%d,%d)", fd_, rid.page_no, rid.slot_no);
     
     // 版本链尚未建立的插入：对外视作不存在，避免并发扫描脏读未提交插入
     if (is_pending_nolock(rid)) {
@@ -94,7 +98,9 @@ Rid RmFileHandle::insert_record(char* buf, Context* context,
     // 【MVCC 延迟槽位回收】can_reuse 非空时，跳过那些"物理已空闲但版本链仍被活跃快照需要"
     // 的 slot。这类阻塞是暂时的（水位推进后即可复用），因此只跳过、不把所在页从空闲链摘除，
     // 保证这些空间稍后仍会被重新利用，不会永久泄漏。
+    diag_stamp("IR1 enter fd=%d", fd_);
     std::lock_guard<WriterPreferredSharedMutex> guard(latch_);
+    diag_stamp("IR2 latch-ok fd=%d", fd_);
 
     // 将记录写入指定 slot，并在页满时把该页从空闲链摘除；返回 Rid
     auto finalize = [&](RmPageHandle& page_handle, int page_no, int slot_no,
@@ -124,12 +130,27 @@ Rid RmFileHandle::insert_record(char* buf, Context* context,
         }
 
         buffer_pool_manager_->unpin_page(PageId{fd_, page_no}, true);
+        diag_stamp("IR5 done fd=%d rid=(%d,%d) first_free=%d", fd_, page_no, slot_no,
+                   file_hdr_.first_free_page_no);
         return Rid{page_no, slot_no};
     };
 
     int prev_page_no = RM_NO_PAGE;
     int page_no = file_hdr_.first_free_page_no;
+    int page_visits = 0;
+    // 防御：无环链中每页至多被访问一次，超过 num_pages 次访问必为环/坏链，
+    // 直接放弃遍历、走新建页路径，避免死循环永久持有表 latch_。
+    int max_chain_visits = file_hdr_.num_pages + 1;
     while (page_no != RM_NO_PAGE) {
+        if (page_visits >= max_chain_visits) {
+            diag_stamp("IR6 chain-loop-break fd=%d visits=%d", fd_, page_visits);
+            break;
+        }
+        if (page_visits % 20 == 0 || page_visits < 3) {
+            diag_stamp("IR3 page=%d visits=%d first_free=%d fd=%d", page_no, page_visits,
+                       file_hdr_.first_free_page_no, fd_);
+        }
+        ++page_visits;
         RmPageHandle page_handle = fetch_page_handle(page_no);
 
         int slot_no = Bitmap::first_bit(false, page_handle.bitmap, file_hdr_.num_records_per_page);
@@ -155,6 +176,7 @@ Rid RmFileHandle::insert_record(char* buf, Context* context,
     }
 
     // 空闲链上没有任何可复用 slot → 新建页（会被挂到空闲链头部）
+    diag_stamp("IR4 new-page fd=%d visits=%d", fd_, page_visits);
     RmPageHandle new_handle = create_new_page_handle();
     int new_page_no = new_handle.page->get_page_id().page_no;
     int slot_no = Bitmap::first_bit(false, new_handle.bitmap, file_hdr_.num_records_per_page);
@@ -185,8 +207,56 @@ void RmFileHandle::insert_record(const Rid& rid, char* buf) {
     Bitmap::set(page_handle.bitmap, rid.slot_no);
     page_handle.page_hdr->num_records++;
     
+    // 页面已满 → 从空闲链中摘除，维护"链中页必有空闲槽"的不变量。
+    // 若不摘除：页满仍留链 → 后续 delete_record 因 was_full=true 调用
+    // release_page_handle 把它再次头插 → 空闲链成环 → insert_record 主遍历
+    // 死循环并永久持有表 latch_（32 客户端下 new_orders 全表冻结的根因）。
+    if (page_handle.page_hdr->num_records == file_hdr_.num_records_per_page) {
+        unlink_free_page(rid.page_no);
+    }
+    
     // 标记为脏页并unpin
     buffer_pool_manager_->unpin_page(PageId{fd_, rid.page_no}, true);
+}
+
+/**
+ * @description: 将 page_no 从空闲页链中摘除。调用方须持 latch_。
+ * 遍历链找到目标页的前驱并改写其 next 指针；目标为链头时直接更新 file_hdr_。
+ * 遍历带步数上限（> num_pages 必为环/坏链），防御历史坏链导致本函数自身死循环。
+ */
+void RmFileHandle::unlink_free_page(int page_no) {
+    if (file_hdr_.first_free_page_no == RM_NO_PAGE) return;
+
+    if (file_hdr_.first_free_page_no == page_no) {
+        RmPageHandle head = fetch_page_handle(page_no);
+        file_hdr_.first_free_page_no = head.page_hdr->next_free_page_no;
+        head.page_hdr->next_free_page_no = RM_NO_PAGE;
+        buffer_pool_manager_->unpin_page(PageId{fd_, page_no}, true);
+        return;
+    }
+
+    int max_steps = file_hdr_.num_pages + 1;
+    int prev = file_hdr_.first_free_page_no;
+    for (int steps = 0; steps < max_steps; ++steps) {
+        RmPageHandle hp = fetch_page_handle(prev);
+        int next = hp.page_hdr->next_free_page_no;
+        // 链尾 / 自环 / 越界指针：目标页不在链中，放弃（防御坏链）
+        if (next == RM_NO_PAGE || next == prev || next < RM_FIRST_RECORD_PAGE ||
+            next >= file_hdr_.num_pages) {
+            buffer_pool_manager_->unpin_page(PageId{fd_, prev}, false);
+            return;
+        }
+        if (next == page_no) {
+            RmPageHandle target = fetch_page_handle(page_no);
+            hp.page_hdr->next_free_page_no = target.page_hdr->next_free_page_no;
+            target.page_hdr->next_free_page_no = RM_NO_PAGE;
+            buffer_pool_manager_->unpin_page(PageId{fd_, prev}, true);
+            buffer_pool_manager_->unpin_page(PageId{fd_, page_no}, true);
+            return;
+        }
+        buffer_pool_manager_->unpin_page(PageId{fd_, prev}, false);
+        prev = next;
+    }
 }
 
 /**
@@ -199,7 +269,9 @@ void RmFileHandle::delete_record(const Rid& rid, Context* context) {
     // 1. 获取指定记录所在的page handle
     // 2. 更新page_handle.page_hdr中的数据结构
     // 注意考虑删除一条记录后页面未满的情况，需要调用release_page_handle()
+    diag_stamp("RD1 del fd=%d rid=(%d,%d)", fd_, rid.page_no, rid.slot_no);
     std::lock_guard<WriterPreferredSharedMutex> guard(latch_);
+    diag_stamp("RD2 del-latch fd=%d rid=(%d,%d)", fd_, rid.page_no, rid.slot_no);
 
     // 未发布的插入被回滚（唯一键冲突/写写冲突）时会走到这里：一并清除待发布登记
     pending_inserts_.erase(pending_key(rid));

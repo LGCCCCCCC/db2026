@@ -159,4 +159,10 @@ class RmFileHandle {
     RmPageHandle create_page_handle();
 
     void release_page_handle(RmPageHandle &page_handle);
+
+    // 将 page_no 从空闲页链中摘除（调用方须持 latch_）。页不在链中时为无害空操作。
+    // 用于维护"链中页必有空闲槽"的不变量：insert_record(rid, buf) 填满最后一槽时必须摘链，
+    // 否则页满仍留链 → 后续 delete_record 的 release_page_handle 会把它再次头插 → 链成环 →
+    // insert_record 主遍历死循环（32 客户端 TPC-C 全表冻结根因）。
+    void unlink_free_page(int page_no);
 };

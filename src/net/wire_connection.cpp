@@ -88,6 +88,24 @@ static bool g_wire_debug = []() {
 }();
 #define LOG if (g_wire_debug) std::cerr
 
+// 慢路径诊断（RMDB_SLOW_DIAG=1）：单 op/单批执行超阈值（RMDB_SLOW_MS，默认 5000ms）
+// 时打印现场信息，用于定位 32 客户端下"单语句 >60s 无响应"的卡点。
+static bool g_slow_diag = []() {
+    const char *e = std::getenv("RMDB_SLOW_DIAG");
+    return e != nullptr && e[0] != '0';
+}();
+static int g_slow_ms = []() {
+    const char *e = std::getenv("RMDB_SLOW_MS");
+    return e != nullptr ? std::max(1, std::atoi(e)) : 5000;
+}();
+
+// 相对启动时间的毫秒时钟（诊断打印用）。
+static long long wire_now_ms() {
+    static const auto t0 = std::chrono::steady_clock::now();
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now() - t0).count();
+}
+
 // 诊断：abort 原因统计（RMDB_ABORT_STATS=1 时启用，默认关闭不影响评测）。
 // 每次事务 abort 输出一行 [ABORT-STATS] reason=xxx，供并发回归定位写冲突热点。
 static bool g_abort_stats = []() {
@@ -1631,6 +1649,11 @@ static bool handle_exec_batch(int fd, const std::string &payload, uint8_t flags,
     };
     LOG << "[BATCH][enter] fd=" << fd << " payload_size=" << payload.size()
               << " flags=0x" << std::hex << (int)flags << std::dec << std::endl;
+    if (g_slow_diag) {
+        fprintf(stderr, "[EXEC-BATCH] t=%lld fd=%d stage=enter nops=%u payload=%zu\n",
+                wire_now_ms(), fd, (unsigned)(payload.size() >= 2 ? ((payload[0] << 8) | (uint8_t)payload[1]) : 0),
+                payload.size());
+    }
     // 附件 A §6：EXEC_BATCH 的 flags 必须为 0x01(AUTO_ABORT)。未设置时必须返回
     // 顶层 ERROR，并在返回前清理任何活动事务（AUTO_ABORT 语义）。
     if ((flags & FLAG_AUTO_ABORT) == 0) {
@@ -1694,6 +1717,10 @@ static bool handle_exec_batch(int fd, const std::string &payload, uint8_t flags,
                                 sess, deps);
     }
     LOG << "[BATCH] decoded " << ops.size() << " operations" << std::endl;
+    if (g_slow_diag) {
+        fprintf(stderr, "[EXEC-BATCH] t=%lld fd=%d stage=decoded nops=%zu\n",
+                wire_now_ms(), fd, ops.size());
+    }
 
     // ---- P3-方向3配套：事务收尾批（含 COMMIT/ABORT/ROLLBACK）在批入口释放全部写意向 ----
     // 官方模式（每句一批）下 COMMIT 单独成批、批内无写操作，P2a 的"最后一个写操作后
@@ -1790,6 +1817,10 @@ static bool handle_exec_batch(int fd, const std::string &payload, uint8_t flags,
         LOG << "[BATCH][intent-done] fd=" << fd << " owner=" << owner
                   << " nkeys=" << sess.held_intents.size()
                   << " elapsed_ms=" << batch_elapsed_ms() << std::endl;
+        if (g_slow_diag) {
+            fprintf(stderr, "[EXEC-BATCH] t=%lld fd=%d stage=intent-done nkeys=%zu\n",
+                    wire_now_ms(), fd, sess.held_intents.size());
+        }
     }
 
     // 事务生命周期由 batch 内的 prepared BEGIN/COMMIT operation 显式驱动，
@@ -1835,13 +1866,26 @@ static bool handle_exec_batch(int fd, const std::string &payload, uint8_t flags,
         LOG << "[BATCH][op-begin] fd=" << fd << " i=" << i
                   << " sid=" << op.statement_id << " elapsed_ms=" << batch_elapsed_ms()
                   << std::endl;
+        if (g_slow_diag) {
+            fprintf(stderr, "[EXEC-BATCH] t=%lld fd=%d stage=op-begin i=%u sid=%u is_query=%d\n",
+                    wire_now_ms(), fd, (unsigned)i, (unsigned)op.statement_id, (int)op.is_query);
+        }
         ExecOutcome oc = execute_batch_op(op.bound_sql, op.is_query, op.ps, op.params,
                                           sess, deps, i, one_result, diagnostic);
+        const long long op_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                    std::chrono::steady_clock::now() - t_op0).count();
+        if (g_slow_diag) {
+            fprintf(stderr, "[EXEC-BATCH] t=%lld fd=%d stage=op-end i=%u sid=%u oc=%d op_ms=%lld\n",
+                    wire_now_ms(), fd, (unsigned)i, (unsigned)op.statement_id, (int)oc, op_ms);
+        }
         LOG << "[BATCH][op-end] fd=" << fd << " i=" << i
                   << " oc=" << (int)oc << " elapsed_ms=" << batch_elapsed_ms()
-                  << " op_ms=" << std::chrono::duration_cast<std::chrono::milliseconds>(
-                                     std::chrono::steady_clock::now() - t_op0).count()
-                  << std::endl;
+                  << " op_ms=" << op_ms << std::endl;
+        if (g_slow_diag && op_ms >= g_slow_ms) {
+            fprintf(stderr, "[SLOW-OP] fd=%d i=%u stmt_id=%u is_query=%d took_ms=%lld sql=<%s>\n",
+                    fd, (unsigned)i, (unsigned)op.statement_id, (int)op.is_query,
+                    op_ms, op.bound_sql.c_str());
+        }
         if (oc == ExecOutcome::OK) {
             executed++;
             if (op.is_query) {
@@ -1904,6 +1948,11 @@ static bool handle_exec_batch(int fd, const std::string &payload, uint8_t flags,
               << " failed_op=" << (int)failed_op
               << " result_count=" << result_count
               << " elapsed_ms=" << batch_elapsed_ms() << std::endl;
+    if (g_slow_diag) {
+        fprintf(stderr, "[EXEC-BATCH] t=%lld fd=%d stage=result status=%d executed=%u body=%zu\n",
+                wire_now_ms(), fd, (int)status, (unsigned)executed,
+                results_body.size() + 11 + diagnostic.size());
+    }
 
     // 写意向释放兜底（事务级持有 + P2a 提前释放）：意向从首个写 batch 获取后，
     // 事务收尾批内已在【最后一个写操作】后提前释放（见 op 循环）；这里兜底剩余
@@ -1936,6 +1985,15 @@ static bool handle_exec_batch(int fd, const std::string &payload, uint8_t flags,
     encode_frame_header(frame, static_cast<uint8_t>(RespTag::BATCH_RESULT),
                         static_cast<uint32_t>(body.size()), 0);
     frame.append(body);
+    if (g_slow_diag) {
+        const long long batch_ms = batch_elapsed_ms();
+        if (batch_ms >= g_slow_ms) {
+            fprintf(stderr, "[SLOW-BATCH] fd=%d nops=%u took_ms=%lld body=%zu\n",
+                    fd, (unsigned)ops.size(), batch_ms, frame.size());
+        }
+        fprintf(stderr, "[EXEC-BATCH] t=%lld fd=%d stage=write body=%zu\n",
+                wire_now_ms(), fd, frame.size());
+    }
     return write_all(fd, frame);
 }
 
@@ -1964,6 +2022,10 @@ void handle_wire_connection(int fd, const WireDeps &deps) {
             StreamResponse resp(fd);
             resp.send_error(std::string("protocol error: ") + e.what());
             break;
+        }
+        if (g_slow_diag) {
+            fprintf(stderr, "[FRAME] t=%lld fd=%d tag=%u payload=%zu\n",
+                    wire_now_ms(), fd, (unsigned)header.tag, payload.size());
         }
 
         // 请求 flags：只有 EXEC_BATCH 允许使用 flag，其余必须为 0
@@ -1996,6 +2058,10 @@ void handle_wire_connection(int fd, const WireDeps &deps) {
             StreamResponse resp(fd);
             resp.send_error("internal error");
             ok = false;
+        }
+        if (g_slow_diag) {
+            fprintf(stderr, "[FRAME-DONE] t=%lld fd=%d tag=%u ok=%d\n",
+                    wire_now_ms(), fd, (unsigned)header.tag, (int)ok);
         }
 
         if (!ok) break;

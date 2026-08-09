@@ -46,6 +46,8 @@
 #include <cstdlib>
 #include <iostream>
 
+#include "common/diag.h"
+
 #include "common/config.h"
 #include "record/rm_defs.h"
 #include "defs.h"
@@ -166,6 +168,7 @@ public:
      */
     bool is_rid_reusable(const std::string& tab_name, const Rid& rid) {
         auto& shard = shards_[shard_for(tab_name, rid)];
+        long long t0 = diag_abs_ms();
         std::lock_guard<std::mutex> lock(shard.latch);
         auto tab_it = shard.store.find(tab_name);
         if (tab_it == shard.store.end()) return true;  // 本表无版本信息，安全
@@ -175,6 +178,12 @@ public:
         // 水位：所有活跃事务中最小的 start_ts。无活跃事务时任何已提交链都不再被需要。
         timestamp_t watermark = get_min_active_start_ts();
         if (watermark != INVALID_TS && !chain_all_settled_before(rid_it->second, watermark)) {
+            // 慢调用或需要跳过的槽位才打点（避免正常流量下刷屏）
+            thread_local int skip_cnt = 0;
+            if (diag_abs_ms() - t0 > 5 || (skip_cnt < 200 && ++skip_cnt > 0)) {
+                diag_stamp("MR-SKIP tab=%s rid=(%d,%d) chain=%zu", tab_name.c_str(), rid.page_no,
+                           rid.slot_no, rid_it->second.size());
+            }
             return false;  // 仍有活跃快照需要这条链来识别该 Rid 的身份，禁止复用
         }
 
@@ -333,8 +342,12 @@ public:
     void create_version(const std::string& tab_name, const Rid& rid,
                        const RmRecord& data, txn_id_t txn_id,
                        bool register_dirty = true) {
+        diag_stamp("MV1 create-ver tab=%s rid=(%d,%d) txn=%d", tab_name.c_str(), rid.page_no,
+                   rid.slot_no, (int)txn_id);
         auto& shard = shards_[shard_for(tab_name, rid)];
         std::lock_guard<std::mutex> lock(shard.latch);
+        diag_stamp("MV2 create-latch tab=%s rid=(%d,%d)", tab_name.c_str(), rid.page_no,
+                   rid.slot_no);
         RecordVersion ver(data, txn_id);
         shard.store[tab_name][rid].push_back(ver);
         // 维护反向索引：txn_id -> [(tab_name, rid)]（独立锁，不与其他锁嵌套）
@@ -835,8 +848,12 @@ public:
     bool check_insert_conflict(const std::string& tab_name, const Rid& rid,
                                txn_id_t txn_id, timestamp_t start_ts,
                                const std::set<txn_id_t>& active_at_begin) {
+        diag_stamp("MC1 chk-ic tab=%s rid=(%d,%d) txn=%d", tab_name.c_str(), rid.page_no,
+                   rid.slot_no, (int)txn_id);
         auto& shard = shards_[shard_for(tab_name, rid)];
         std::lock_guard<std::mutex> lock(shard.latch);
+        diag_stamp("MC2 chk-latch tab=%s rid=(%d,%d)", tab_name.c_str(), rid.page_no,
+                   rid.slot_no);
         auto tab_it = shard.store.find(tab_name);
         if (tab_it == shard.store.end()) return true;  // 没有版本信息，无冲突
         auto rid_it = tab_it->second.find(rid);

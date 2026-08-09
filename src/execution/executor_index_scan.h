@@ -94,34 +94,49 @@ class IndexScanExecutor : public AbstractExecutor {
     constexpr static float float_max_ = FLT_MAX;
     
     // 根据不同的列值类型设置不同的最大值
+    // 注意：key 是紧凑打包的索引键（顺序拼接各索引列），必须用"打包偏移"
+    // （前 last_idx 列长度之和），不能用 col.offset —— 那是【表记录】内的偏移，
+    // 当索引列序与表列序不一致（如官方 customer(c_w_id,c_d_id,c_last,c_id)，
+    // c_last 在表记录偏移 30 而键缓冲仅 28 字节）时会越界写堆（ASan 证实）。
     void set_remaining_all_max(int last_idx, char*& key) {
+        int off = 0;
+        for (int j = 0; j < last_idx && j < static_cast<int>(index_meta_.cols.size()); ++j) {
+            off += index_meta_.cols[j].len;
+        }
         for (size_t i = last_idx; i < index_meta_.cols.size(); ++i) {
             auto& col = index_meta_.cols[i];
             if (col.type == TYPE_INT) {
-                memcpy(key + col.offset, &int_max_, sizeof(int));
+                memcpy(key + off, &int_max_, sizeof(int));
             } else if (col.type == TYPE_FLOAT) {
-                memcpy(key + col.offset, &float_max_, sizeof(float));
+                memcpy(key + off, &float_max_, sizeof(float));
             } else if (col.type == TYPE_STRING) {
-                memset(key + col.offset, 0xff, col.len);
+                memset(key + off, 0xff, col.len);
             } else {
                 throw InternalError("Unexpected data type！");
             }
+            off += col.len;
         }
     }
     
     // 根据不同的列值类型设置不同的最小值
+    // 与 set_remaining_all_max 同理：用紧凑键的打包偏移，而非表记录偏移。
     void set_remaining_all_min(int last_idx, char*& key) {
+        int off = 0;
+        for (int j = 0; j < last_idx && j < static_cast<int>(index_meta_.cols.size()); ++j) {
+            off += index_meta_.cols[j].len;
+        }
         for (size_t i = last_idx; i < index_meta_.cols.size(); ++i) {
             auto& col = index_meta_.cols[i];
             if (col.type == TYPE_INT) {
-                memcpy(key + col.offset, &int_min_, sizeof(int));
+                memcpy(key + off, &int_min_, sizeof(int));
             } else if (col.type == TYPE_FLOAT) {
-                memcpy(key + col.offset, &float_min_, sizeof(float));
+                memcpy(key + off, &float_min_, sizeof(float));
             } else if (col.type == TYPE_STRING) {
-                memset(key + col.offset, 0, col.len);
+                memset(key + off, 0, col.len);
             } else {
                 throw InternalError("Unexpected data type！");
             }
+            off += col.len;
         }
     }
     

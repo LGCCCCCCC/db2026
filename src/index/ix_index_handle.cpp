@@ -12,8 +12,32 @@ See the Mulan PSL v2 for more details. */
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 
 #include "ix_scan.h"
+
+// 慢路径诊断（RMDB_SLOW_DIAG=1）：单次索引 insert/get 超阈值（RMDB_IDX_SLOW_MS，
+// 默认 1000ms）时打印，用于定位 32 客户端下索引路径的单语句 STALL。
+static bool IdxSlowDiagEnabled() {
+    static const bool enabled = [] {
+        const char *e = std::getenv("RMDB_SLOW_DIAG");
+        return e != nullptr && e[0] != '0';
+    }();
+    return enabled;
+}
+static int IdxSlowMs() {
+    static const int ms = [] {
+        const char *e = std::getenv("RMDB_IDX_SLOW_MS");
+        return e != nullptr ? std::max(1, std::atoi(e)) : 1000;
+    }();
+    return ms;
+}
+// 相对启动的毫秒时钟（诊断打印用）
+static long long idx_now_ms() {
+    static const auto t0 = std::chrono::steady_clock::now();
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now() - t0).count();
+}
 
 /**
  * @brief 在当前node中查找第一个>=target的key_idx
@@ -592,7 +616,14 @@ void IxIndexHandle::insert_into_parent(IxNodeHandleGuard &old_node, const char *
  * 保守策略：本函数全程持树 unique_lock（写与写仍互斥），仅页级 latch 让读路径并行。
  */
 page_id_t IxIndexHandle::insert_entry(const char *key, const Rid &value, Transaction *transaction) {
+    const auto t_entry0 = std::chrono::steady_clock::now();
     std::unique_lock<std::shared_mutex> guard(root_latch_);  // 写路径：排他，RAII 异常安全释放
+    const auto t_lock_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                               std::chrono::steady_clock::now() - t_entry0).count();
+    if (IdxSlowDiagEnabled() && t_lock_ms >= 100) {
+        fprintf(stderr, "[IDX-WAIT] t=%lld idx=%p op=insert wait_ms=%lld\n",
+                idx_now_ms(), (void*)this, t_lock_ms);
+    }
     std::vector<page_id_t> ancestors;
     IxNodeHandleGuard leaf = find_leaf_page_for_write(key, &ancestors);
     if (!leaf) {
@@ -611,6 +642,9 @@ page_id_t IxIndexHandle::insert_entry(const char *key, const Rid &value, Transac
     // else-if maintain_parent 分支）。缺此维护时从根导航 internal_lookup 会
     // 进入错误子树 → 点查 miss 返回 0 行。
     if (leaf->get_size() >= leaf->get_max_size()) {
+        if (IdxSlowDiagEnabled()) {
+            fprintf(stderr, "[IDX-SPLIT] t=%lld idx=%p op=insert\n", idx_now_ms(), (void*)this);
+        }
         IxNodeHandleGuard new_leaf = split(leaf);
         if (ix_compare(key, new_leaf->get_key(0), file_hdr_->col_types_, file_hdr_->col_lens_) >= 0) {
             target_page_no = new_leaf->get_page_no();
@@ -618,6 +652,14 @@ page_id_t IxIndexHandle::insert_entry(const char *key, const Rid &value, Transac
         insert_into_parent(leaf, new_leaf->get_key(0), new_leaf, transaction, &ancestors);
     } else if (leaf->lower_bound(key) == 0) {
         maintain_parent(&leaf.get());
+    }
+    if (IdxSlowDiagEnabled()) {
+        const long long total_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                       std::chrono::steady_clock::now() - t_entry0).count();
+        if (total_ms >= IdxSlowMs()) {
+            fprintf(stderr, "[SLOW-IDX-INSERT] took_ms=%lld lock_wait_ms=%lld leaf_page=%d\n",
+                    total_ms, t_lock_ms, target_page_no);
+        }
     }
     return target_page_no;
 }
@@ -794,7 +836,14 @@ void IxIndexHandle::bulk_load(std::vector<std::pair<std::string, Rid>> &entries,
  */
 bool IxIndexHandle::delete_entry(const char *key, Transaction *transaction) {
     (void)transaction;
+    const auto t_del0 = std::chrono::steady_clock::now();
     std::unique_lock<std::shared_mutex> guard(root_latch_);  // 写路径：排他，RAII 异常安全释放
+    const auto t_lock_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                               std::chrono::steady_clock::now() - t_del0).count();
+    if (IdxSlowDiagEnabled() && t_lock_ms >= 100) {
+        fprintf(stderr, "[IDX-WAIT] t=%lld idx=%p op=delete wait_ms=%lld\n",
+                idx_now_ms(), (void*)this, t_lock_ms);
+    }
     std::vector<page_id_t> ancestors;
     IxNodeHandleGuard leaf = find_leaf_page_for_write(key, &ancestors);
     if (!leaf) {
@@ -826,7 +875,14 @@ bool IxIndexHandle::delete_entry(const char *key, Transaction *transaction) {
  */
 bool IxIndexHandle::delete_entry(const char *key, const Rid &value, Transaction *transaction) {
     (void)transaction;
+    const auto t_del0 = std::chrono::steady_clock::now();
     std::unique_lock<std::shared_mutex> guard(root_latch_);  // 写路径：排他，RAII 异常安全释放
+    const auto t_lock_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                               std::chrono::steady_clock::now() - t_del0).count();
+    if (IdxSlowDiagEnabled() && t_lock_ms >= 100) {
+        fprintf(stderr, "[IDX-WAIT] t=%lld idx=%p op=delete2 wait_ms=%lld\n",
+                idx_now_ms(), (void*)this, t_lock_ms);
+    }
     std::vector<page_id_t> ancestors;
     IxNodeHandleGuard leaf = find_leaf_page_for_write(key, &ancestors);
     if (!leaf) {

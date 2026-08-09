@@ -56,6 +56,16 @@ size_t GroupCommitTargetWaiters() {
     }();
     return target_waiters;
 }
+
+// 慢路径诊断开关（RMDB_SLOW_DIAG=1）：打印 writer sync / flush 等待 / 日志缓冲
+// 满排队 / 单语句执行超时等现场信息，用于定位 32 客户端下的单语句 STALL。
+bool SlowDiagEnabled() {
+    static const bool enabled = [] {
+        const char *e = std::getenv("RMDB_SLOW_DIAG");
+        return e != nullptr && e[0] != '0';
+    }();
+    return enabled;
+}
 }  // namespace
 
 LogManager::LogManager(DiskManager *disk_manager) : disk_manager_(disk_manager) {
@@ -105,6 +115,10 @@ lsn_t LogManager::add_log_to_buffer(LogRecord* log_record) {
             pending_buffer_.size() > LOG_BUFFER_SIZE - record_size)) {
         // 两个组提交缓冲都要有界。提前落盘未提交的 WAL 是安全的：
         // 事务可见性仍等待 COMMIT 发布。
+        if (SlowDiagEnabled()) {
+            fprintf(stderr, "[LOG-BUFFER-FULL] pending=%zu record=%zu\n",
+                    pending_buffer_.size(), record_size);
+        }
         lock.unlock();
         flush_log_to_disk();
         lock.lock();
@@ -182,9 +196,16 @@ void LogManager::request_flush_and_wait(lsn_t target_lsn, bool group_commit) {
         immediate_flush_requested_ = true;
     }
     writer_cv_.notify_one();
+    const auto wait_t0 = std::chrono::steady_clock::now();
     flush_cv_.wait(lock, [&] {
         return target_lsn <= persist_lsn_ || flush_error_ != nullptr;
     });
+    const auto wait_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                             std::chrono::steady_clock::now() - wait_t0).count();
+    if (wait_ms >= 1000 && SlowDiagEnabled()) {
+        fprintf(stderr, "[SLOW-FLUSH-WAIT] target=%lld persist=%lld waited_ms=%lld\n",
+                (long long)target_lsn, (long long)persist_lsn_, (long long)wait_ms);
+    }
     if (group_commit) {
         --group_waiter_count_;
     }
@@ -254,9 +275,16 @@ void LogManager::writer_loop() noexcept {
         lock.unlock();
         try {
             // 先正字节写入，再对同一存储对象 fdatasync（决赛持久化审计契约）
+            const auto io_t0 = std::chrono::steady_clock::now();
             disk_manager_->write_log(flush_buffer_.data(),
                                      static_cast<int>(flush_buffer_.size()));
             disk_manager_->sync_log();
+            const auto io_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                   std::chrono::steady_clock::now() - io_t0).count();
+            if (io_ms >= 100 && SlowDiagEnabled()) {
+                fprintf(stderr, "[SLOW-SYNC] bytes=%zu sync_ms=%lld\n",
+                        flush_buffer_.size(), (long long)io_ms);
+            }
         } catch (...) {
             lock.lock();
             flush_error_ = std::current_exception();
