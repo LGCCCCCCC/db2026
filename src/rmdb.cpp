@@ -16,6 +16,7 @@ See the Mulan PSL v2 for more details. */
 #include <setjmp.h>
 #include <signal.h>
 #include <unistd.h>
+#include <execinfo.h>
 #include <atomic>
 #include <cstring>
 #include <mutex>
@@ -68,6 +69,17 @@ void sigint_handler(int signo) {
     (void)signo;
     should_exit = true;
     longjmp(jmpbuf, 1);
+}
+
+// 崩溃信号处理器（定位概率性段错误用）：把故障线程的 backtrace 写到 stderr 后
+// 恢复默认处理，让 core dump 正常产生。backtrace_symbols_fd 是 async-signal-safe
+// （直接 write 文件描述符，不分配内存），可在信号处理器中安全调用。
+void crash_handler(int signo) {
+    void *frames[64];
+    int n = backtrace(frames, 64);
+    backtrace_symbols_fd(frames, n, STDERR_FILENO);
+    signal(signo, SIG_DFL);
+    raise(signo);
 }
 
 // 判断当前正在执行的是显式事务还是单条SQL语句的事务，并更新事务ID
@@ -524,6 +536,11 @@ int main(int argc, char **argv) {
     // SIGTERM 同样需要落盘（容器 stop / 评测终止默认发 SIGTERM）。
     // 注：COMMIT 路径已在应答前 fdatasync，此处仅为兜住未提交缓冲内容。
     signal(SIGTERM, sigint_handler);
+    // 崩溃信号：打印 backtrace 到 stderr（诊断用，正常运行时无开销）
+    signal(SIGSEGV, crash_handler);
+    signal(SIGABRT, crash_handler);
+    signal(SIGBUS, crash_handler);
+    signal(SIGFPE, crash_handler);
     try {
         std::cout << "\n"
                      "  _____  __  __ _____  ____  \n"
