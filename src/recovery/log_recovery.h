@@ -86,6 +86,13 @@ private:
     // 内存中的日志镜像：log_image_ 对应文件区间 [image_base_, image_base_+size)
     std::vector<char> log_image_;
     int image_base_ = 0;
+
+    // redo 阶段的起点（checkpoint 偏移，来自 db.log.ckpt；无 checkpoint 时为 0）。
+    // 恢复分析/撤销必须覆盖整个 WAL：CHECKPOINT 的 flush_all_pages 会把在途未提交
+    // 事务的脏页一并刷盘，这些事务的日志在 checkpoint 之前，若 analyze/undo 只从
+    // checkpoint 偏移开始扫描，它们对恢复完全不可见 → 未提交行残留（COUNT 多行）。
+    // redo 仍只重放 checkpoint 之后的已提交日志（checkpoint 前已提交数据已落盘）。
+    int redo_base_ = 0;
     
     // 恢复过程中的状态
     std::set<txn_id_t> redo_list_;       // 已提交事务（需要redo）

@@ -291,20 +291,25 @@ void RecoveryManager::analyze() {
         return;
     }
 
+    // checkpoint 偏移（db.log.ckpt）只决定 redo 的重放起点；事务归属分析
+    // （redo_list_/undo_list_）和 undo 必须覆盖整个 WAL——CHECKPOINT 的
+    // flush_all_pages 会把在途未提交事务的脏页刷盘，其日志在 checkpoint 之前，
+    // 若从 checkpoint 偏移起扫，这些事务对恢复不可见，未提交行残留（COUNT 多行）。
     int start_offset = 0;
     {
         std::ifstream ckpt_in(CHECKPOINT_FILE);
         if (ckpt_in.is_open()) {
             ckpt_in >> start_offset;
             ckpt_in.close();
+            redo_base_ = start_offset;
             std::cerr << "[Recovery] analyze: checkpoint start_offset=" << start_offset << std::endl;
         } else {
             std::cerr << "[Recovery] analyze: no checkpoint, scan from 0" << std::endl;
         }
     }
 
-    // 把日志一次性读入内存，后续 analyze/redo/undo 都直接在内存上定位
-    load_log_into_memory(start_offset);
+    // 把日志一次性读入内存（整个 WAL，从 0 开始），后续 analyze/redo/undo 都直接定位
+    load_log_into_memory(0);
 
     // 检查 offset 处是否是一条结构合法的日志记录头：
     // log_type 取值合法 + 记录总长合理 + 整条记录完整落在日志镜像内。
@@ -321,34 +326,13 @@ void RecoveryManager::analyze() {
         return true;
     };
 
-    int offset = start_offset;
+    int offset = 0;
 
-    // 起点校验/重同步：db.log.ckpt 若因旧版静态检查点竞态而指向某条日志记录
-    // 中间，起点处的头部会非法。此时向前逐字节扫描，对齐到下一条结构合法的
-    // 日志记录边界，避免"起点错一位 → 整段日志被丢弃"的灾难性恢复失败。
-    // 合法头部的组合校验（类型 ∈ [UPDATE, CHECKPOINT]、长度 ∈ [20, 4MiB]、
-    // 整条记录落在镜像内）误判概率极低，可放心用于对齐。
+    // 起点校验：日志文件总是从 0 开始的合法记录边界（每次启动重建）。仅当整个
+    // 文件为空或头部损坏时跳过恢复。
     if (!log_image_.empty() && !is_valid_header_at(offset)) {
-        std::cerr << "[Recovery] analyze: invalid log header at start_offset="
-                  << offset << ", resyncing forward" << std::endl;
-        int image_end = image_base_ + static_cast<int>(log_image_.size());
-        int resync = offset + 1;
-        bool found = false;
-        while (resync < image_end) {
-            if (is_valid_header_at(resync)) {
-                found = true;
-                break;
-            }
-            ++resync;
-        }
-        if (found) {
-            std::cerr << "[Recovery] analyze: resynced to offset=" << resync << std::endl;
-            offset = resync;
-        } else {
-            std::cerr << "[Recovery] analyze: no valid log header found after start_offset="
-                      << start_offset << ", skip recovery" << std::endl;
-            return;
-        }
+        std::cerr << "[Recovery] analyze: invalid first log header, skip recovery" << std::endl;
+        return;
     }
 
     while (true) {
@@ -429,6 +413,9 @@ void RecoveryManager::redo() {
     const auto t0 = std::chrono::steady_clock::now();
     for (auto& entry : log_entries_) {
         if (redo_list_.find(entry.txn_id) == redo_list_.end()) continue;
+        // checkpoint 之前的已提交数据在 CHECKPOINT 的 flush_all_pages 时已落盘，
+        // 无需（也不应）重放：预检点 INSERT 重放只会浪费时间，且可能二次写入。
+        if (entry.offset < redo_base_) continue;
 
         // 直接指向内存中的日志镜像，避免每条日志一次 read + 一次堆分配
         const char* log_buf = log_at(entry.offset, static_cast<int>(entry.log_tot_len));
@@ -534,29 +521,26 @@ void RecoveryManager::redo() {
 // ============================================================
 
 void RecoveryManager::collect_committed_insert_rids() {
-    int size = disk_manager_->get_log_file_size();
+    // 保护集以整个 WAL 为唯一事实来源：先清空（丢弃 redo 阶段的局部收集），
+    // 再按日志顺序用已提交事务的 INSERT/DELETE 收敛出每个 rid 的最终归属。
+    // 判定规则：某 rid 被已提交事务的 INSERT 占用，且其后（日志序）没有被
+    // 已提交 DELETE 释放 —— 该 rid 受保护。已提交 DELETE 之后的 slot 属于
+    // "空闲可复用"：checkpoint 后未提交事务复用该 slot 时，undo 必须撤销
+    // 其 INSERT，否则该未提交行残留（恢复后 COUNT 多行）。
+    committed_insert_rids_.clear();
+
+    // 直接复用 analyze 阶段载入的全量 WAL 镜像（image_base_ == 0）
+    int size = static_cast<int>(log_image_.size());
     if (size <= LOG_HEADER_SIZE) return;
-    std::vector<char> buf(static_cast<size_t>(size));
-    int done = 0;
-    constexpr int CHUNK = 4 * 1024 * 1024;
-    while (done < size) {
-        int want = std::min(CHUNK, size - done);
-        int got = disk_manager_->read_log(buf.data() + done, want, done);
-        if (got <= 0) break;
-        done += got;
-    }
-    if (done < size) {
-        buf.resize(static_cast<size_t>(done));
-    }
 
     // 第一遍：确定哪些事务已提交
     std::set<txn_id_t> committed;
     int offset = 0;
-    while (offset + LOG_HEADER_SIZE <= done) {
+    while (offset + LOG_HEADER_SIZE <= size) {
         LogRecord header;
-        header.deserialize(buf.data() + offset);
+        header.deserialize(log_image_.data() + offset);
         if (header.log_tot_len_ < LOG_HEADER_SIZE ||
-            static_cast<int64_t>(offset) + header.log_tot_len_ > done) {
+            static_cast<int64_t>(offset) + header.log_tot_len_ > size) {
             break;
         }
         if (header.log_type_ == LogType::commit) {
@@ -565,23 +549,34 @@ void RecoveryManager::collect_committed_insert_rids() {
         offset += header.log_tot_len_;
     }
 
-    // 第二遍：收集已提交事务的 INSERT 占用的 rid
+    // 第二遍：按日志顺序维护保护集（已提交 INSERT 保护，已提交 DELETE 解除保护）
     offset = 0;
-    while (offset + LOG_HEADER_SIZE <= done) {
+    while (offset + LOG_HEADER_SIZE <= size) {
         LogRecord header;
-        header.deserialize(buf.data() + offset);
+        header.deserialize(log_image_.data() + offset);
         if (header.log_tot_len_ < LOG_HEADER_SIZE ||
-            static_cast<int64_t>(offset) + header.log_tot_len_ > done) {
+            static_cast<int64_t>(offset) + header.log_tot_len_ > size) {
             break;
         }
-        if (header.log_type_ == LogType::INSERT && committed.count(header.log_tid_)) {
-            InsertLogRecord log_rec;
-            log_rec.deserialize(buf.data() + offset);
-            std::string tab_name(log_rec.table_name_, log_rec.table_name_size_);
-            if (sm_manager_->db_.is_table(tab_name)) {
-                auto* fh = sm_manager_->fhs_.at(tab_name).get();
-                committed_insert_rids_.insert(
-                    {fh->GetFd(), log_rec.rid_.page_no, log_rec.rid_.slot_no});
+        if (committed.count(header.log_tid_)) {
+            if (header.log_type_ == LogType::INSERT) {
+                InsertLogRecord log_rec;
+                log_rec.deserialize(log_image_.data() + offset);
+                std::string tab_name(log_rec.table_name_, log_rec.table_name_size_);
+                if (sm_manager_->db_.is_table(tab_name)) {
+                    auto* fh = sm_manager_->fhs_.at(tab_name).get();
+                    committed_insert_rids_.insert(
+                        {fh->GetFd(), log_rec.rid_.page_no, log_rec.rid_.slot_no});
+                }
+            } else if (header.log_type_ == LogType::DELETE) {
+                DeleteLogRecord log_rec;
+                log_rec.deserialize(log_image_.data() + offset);
+                std::string tab_name(log_rec.table_name_, log_rec.table_name_size_);
+                if (sm_manager_->db_.is_table(tab_name)) {
+                    auto* fh = sm_manager_->fhs_.at(tab_name).get();
+                    committed_insert_rids_.erase(
+                        {fh->GetFd(), log_rec.rid_.page_no, log_rec.rid_.slot_no});
+                }
             }
         }
         offset += header.log_tot_len_;
@@ -626,7 +621,7 @@ void RecoveryManager::undo() {
     // 收集"checkpoint 后重放过的已提交 INSERT"（log_entries_ 从 checkpoint 偏移
     // 开始）；有 checkpoint 时必须全量扫描补齐，否则 undo 会把 checkpoint 前已
     // 落盘的已提交行误判为自己的行而物理删除（恢复后该分区 COUNT/MAX 少行）。
-    if (image_base_ > 0) {
+    if (redo_base_ > 0) {
         collect_committed_insert_rids();
     }
 
