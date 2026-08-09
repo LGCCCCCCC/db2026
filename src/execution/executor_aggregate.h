@@ -150,10 +150,6 @@ public:
         if (having_idx >= having_conds_.size() || !having_conds_[having_idx].is_distinct) {
             return true;
         }
-        if (v.type == TYPE_INT) {
-            auto& seen = having_distinct_int_seen_[agg_key][having_idx];
-            return seen.insert(v.int_val).second;
-        }
         auto& seen = having_distinct_seen_[agg_key][having_idx];
         std::string key = value_key(v);
         if (seen.count(key)) {
@@ -330,11 +326,6 @@ public:
         if (agg_idx >= is_distinct_.size() || !is_distinct_[agg_idx]) {
             return true;
         }
-        if (v.type == TYPE_INT) {
-            // INT 快速路径：直接按 int 判重，避免构造 string + 堆分配（对齐 a2a07）
-            auto& seen = distinct_int_seen_[agg_key][agg_idx];
-            return seen.insert(v.int_val).second;
-        }
         auto& seen = distinct_seen_[agg_key][agg_idx];
         std::string key = value_key(v);
         if (seen.count(key)) {
@@ -349,23 +340,13 @@ public:
             // 登记 SELECT distinct 值（首行）
             for (size_t i = 0; i < agg_types_.size(); ++i) {
                 if (i < is_distinct_.size() && is_distinct_[i]) {
-                    const Value& v = agg_val.values[i];
-                    if (v.type == TYPE_INT) {
-                        distinct_int_seen_[agg_key][i].insert(v.int_val);
-                    } else {
-                        distinct_seen_[agg_key][i].insert(value_key(v));
-                    }
+                    distinct_seen_[agg_key][i].insert(value_key(agg_val.values[i]));
                 }
             }
             // 登记 HAVING distinct 值（首行）
             for (size_t i = 0; i < having_conds_.size(); ++i) {
                 if (having_conds_[i].is_distinct) {
-                    const Value& v = agg_val.having_values[i];
-                    if (v.type == TYPE_INT) {
-                        having_distinct_int_seen_[agg_key][i].insert(v.int_val);
-                    } else {
-                        having_distinct_seen_[agg_key][i].insert(value_key(v));
-                    }
+                    having_distinct_seen_[agg_key][i].insert(value_key(agg_val.having_values[i]));
                 }
             }
             // 初始化 SUM/AVG 的 binary64 累加和
@@ -410,17 +391,9 @@ public:
     // 每个分组、每个 distinct 聚合列已见过的取值集合（用于 COUNT(DISTINCT)）
     std::unordered_map<AggregateKey, std::unordered_map<int, std::unordered_set<std::string>>,
                        AggregateKeyHash, AggregateKeyEqual> distinct_seen_;
-    // COUNT(DISTINCT <int 列>) 快速路径：直接按 int 判重，避免每值构造 string + 堆分配。
-    // 与 distinct_seen_ 语义一致（同一分组、同一聚合列、取值唯一）；类型由
-    // is_int_distinct_[agg_idx] 声明，与 Value.type 运行时判断互斥。
-    std::unordered_map<AggregateKey, std::unordered_map<int, std::unordered_set<int>>,
-                       AggregateKeyHash, AggregateKeyEqual> distinct_int_seen_;
     // HAVING 中 distinct 聚合列已见过的取值集合
     std::unordered_map<AggregateKey, std::unordered_map<int, std::unordered_set<std::string>>,
                        AggregateKeyHash, AggregateKeyEqual> having_distinct_seen_;
-    // HAVING 中 distinct 聚合列的 INT 快速路径
-    std::unordered_map<AggregateKey, std::unordered_map<int, std::unordered_set<int>>,
-                       AggregateKeyHash, AggregateKeyEqual> having_distinct_int_seen_;
     const std::vector<AggType>& agg_types_;
     const std::vector<Condition>& having_conds_;
     const std::vector<bool>& is_distinct_;
@@ -654,10 +627,10 @@ public:
                             }
                             values.emplace_back(v);
                         } else {
-                            // COUNT(*) / 非 DISTINCT COUNT(col)：只需计行数，值本身
-                            // 用不到，直接置 1 且不分配 raw（省每行一次堆分配）。
                             Value v;
                             v.set_int(1);
+                            v.init_raw(sizeof(int));
+                            memcpy(v.raw->data, &v.int_val, sizeof(int));
                             values.emplace_back(v);
                         }
                         break;
@@ -703,7 +676,8 @@ public:
                     case AGG_COUNT: {
                         Value v;
                         v.set_int(1);
-                        // HAVING COUNT 只计行数：不分配 raw（省每行一次堆分配）
+                        v.init_raw(sizeof(int));
+                        memcpy(v.raw->data, &v.int_val, sizeof(int));
                         having_values.emplace_back(v);
                         break;
                     }

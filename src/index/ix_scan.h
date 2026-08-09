@@ -61,10 +61,6 @@ class IxScan : public RecScan {
     // 供索引聚合执行器（MIN/COUNT）在不取堆记录的情况下直接使用键值。
     void current_key(std::string *out) const;
 
-    // 返回当前 iid 处索引键的字节指针（指向持锁叶页内数据，随 next() 失效）。
-    // 供扫描循环直接 memcmp 前缀字节，避免 current_key() 每次构造 std::string。
-    const char* current_key_ptr() const;
-
     const Iid &iid() const { return iid_; }
 };
 
