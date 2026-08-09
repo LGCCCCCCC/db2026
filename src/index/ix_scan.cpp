@@ -146,6 +146,13 @@ void IxScan::current_key(std::string *out) const {
                 static_cast<size_t>(ih_->file_hdr_->col_tot_len_));
 }
 
+const char* IxScan::current_key_ptr() const {
+    assert(!is_end());
+    assert(current_guard_);
+    assert(iid_.slot_no < current_guard_->get_size());
+    return current_guard_->get_key(iid_.slot_no);
+}
+
 // ---------------------------------------------------------------------------
 // IxReverseScan：从 upper 前一个元素逆序扫到 lower（含）。用于 ORDER BY 索引列
 // DESC 且 LIMIT 下推的查询（如 TPC-C OrderStatus 的 orders 查询按 o_id DESC LIMIT 1），

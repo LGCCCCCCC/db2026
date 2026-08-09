@@ -3,6 +3,7 @@ RMDB is licensed under Mulan PSL v2. */
 
 #pragma once
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <limits>
 #include <string>
@@ -58,9 +59,23 @@ class IndexNestedLoopJoinExecutor : public AbstractExecutor {
     size_t left_buf_idx_ = 0;         // 哈希模式下左表游标
     std::vector<std::unique_ptr<RmRecord>> right_rows_;  // 物化的右表可见行
     std::vector<Rid> right_rids_;     // 与 right_rows_ 对应的 rid（SSI 读跟踪用）
-    std::unordered_map<std::string, std::vector<size_t>> hash_;  // 连接键 → right_rows_ 下标
+    // 哈希表：连接键 → right_rows_ 下标列表。键用紧凑形式：
+    //   hash_key_u64_=true  → hash_u64_（全 4 字节列且 col_tot_len≤8，打包 uint64）
+    //   hash_key_u64_=false → hash_（std::string 原始字节，兼容任意列型/长度）
+    // uint64 路径省去每行 std::string 键构造 + 字符串哈希（构建/探针双侧）。
+    bool hash_key_u64_ = false;
+    std::unordered_map<std::string, std::vector<size_t>> hash_;
+    std::unordered_map<uint64_t, std::vector<size_t>> hash_u64_;
     std::vector<char> probe_key_;     // 复用的探针键缓冲（col_tot_len），避免每左行 new char[]
     std::vector<bool> fill_mask_;     // 复用的索引列填充标记
+    // 哈希模式下的右表匹配（存 right_rows_ 下标，避免每匹配一次 RmRecord 堆拷贝）；
+    // INLJ 模式仍用 right_matches_（右表记录拷贝）。
+    std::vector<size_t> hash_matches_;
+    // 组件计时（RMDB_HASHJOIN_LOG=1 时经析构打印）：定位构建期 vs 探针期的成本构成
+    long long build_left_ns_ = 0, build_right_ns_ = 0, probe_ns_ = 0;
+    // 残余过滤的预计算列定位（避免每行对 right_cols_ 线性查找列元数据）
+    struct ResidCheck { const Condition* cond; int offset; ColType type; int len; };
+    std::vector<ResidCheck> resid_checks_;
     static constexpr size_t kMaxLeftRows = 256u * 1024u;         // 物化左表行数上限
     static constexpr size_t kMaxLeftBytes = 64u * 1024u * 1024u; // 物化左表字节上限
     static constexpr size_t kHashMaxRightFactor = 4;             // R ≤ 4·L 才哈希（R 过小时哈希更优）
@@ -143,6 +158,21 @@ class IndexNestedLoopJoinExecutor : public AbstractExecutor {
         }
         probe_key_.resize(index_meta_.col_tot_len);
         fill_mask_.assign(index_meta_.cols.size(), false);
+
+        // 哈希键打包路径：全部索引列都是定长 4 字节（INT/FLOAT）且总长 ≤8 时，
+        // 直接 memcpy 打包成 uint64 做键（省每行 std::string 构造 + 字符串哈希）。
+        // 构建侧与探针侧用同一 pack_key()，字节序一致，与 std::string 路径语义等价。
+        hash_key_u64_ = true;
+        if (index_meta_.col_tot_len > 8) {
+            hash_key_u64_ = false;
+        } else {
+            for (const auto& icol : index_meta_.cols) {
+                if (icol.type == TYPE_STRING) {
+                    hash_key_u64_ = false;
+                    break;
+                }
+            }
+        }
         
         // 构建合并后的列
         len_ = left_->tupleLen() + right_len_;
@@ -152,22 +182,52 @@ class IndexNestedLoopJoinExecutor : public AbstractExecutor {
             col.offset += left_->tupleLen();
         }
         cols_.insert(cols_.end(), rc.begin(), rc.end());
+
+        // 残余过滤清单：预计算每个残余条件的右表列定位，避免逐行线性查找 right_cols_
+        for (const auto& cond : right_conds_) {
+            if (!cond.is_rhs_val) continue;
+            if (cond.lhs_col.tab_name != right_tab_name_) continue;
+            const ColMeta* rcol = nullptr;
+            for (const auto& c : right_cols_) {
+                if (c.name == cond.lhs_col.col_name) { rcol = &c; break; }
+            }
+            if (rcol == nullptr) continue;
+            resid_checks_.push_back({&cond, rcol->offset, rcol->type, rcol->len});
+        }
+    }
+
+    // 计时日志（RMDB_HASHJOIN_LOG=1 时）：打印构建期左物化 / 右扫描+哈希 / 探针期分解，
+    // 用于定位哈希路径的开销构成（调优决策依据，不影响评测）。
+    ~IndexNestedLoopJoinExecutor() override {
+        if (use_hash_ && getenv("RMDB_HASHJOIN_LOG")) {
+            std::cerr << "[HJ] build_left=" << build_left_ns_ / 1000000.0
+                      << "ms build_right=" << build_right_ns_ / 1000000.0
+                      << "ms probe=" << probe_ns_ / 1000000.0
+                      << "ms L=" << left_rows_.size()
+                      << " R=" << right_rows_.size() << std::endl;
+        }
     }
 
     void beginTuple() override {
         is_end_ = false;
         right_matches_.clear();
         right_match_idx_ = 0;
+        hash_matches_.clear();
 
         // 哈希连接快速路径：物化左表、扫描右表计数，按可见行数（L vs R）决策。
-        // 仅当右表可见行数 ≤ 左表行数时才建哈希；否则右表过大，回退 INLJ。
-        if (hash_eligible_) {
+        // 仅当右表可见行数 ≤ 4·左行数时才建哈希；否则右表过大，回退 INLJ。
+        // RMDB_NO_HASHJOIN=1 可关闭哈希路径（调优/对比 INLJ 用）。
+        static const bool no_hash = []() {
+            const char* e = std::getenv("RMDB_NO_HASHJOIN");
+            return e != nullptr && std::strcmp(e, "1") == 0;
+        }();
+        if (hash_eligible_ && !no_hash) {
             use_hash_ = try_hash_build();
             if (use_hash_) {
                 left_buf_idx_ = 0;
                 while (left_buf_idx_ < left_rows_.size()) {
                     fill_hash_matches(left_buf_idx_);
-                    if (!right_matches_.empty()) return;
+                    if (!hash_matches_.empty()) return;
                     left_buf_idx_++;
                 }
                 is_end_ = true;
@@ -202,7 +262,7 @@ class IndexNestedLoopJoinExecutor : public AbstractExecutor {
         if (is_end_) return;
         
         right_match_idx_++;
-        if (right_match_idx_ < right_matches_.size()) {
+        if (right_match_idx_ < (use_hash_ ? hash_matches_.size() : right_matches_.size())) {
             return;  // 当前左行还有更多右表匹配
         }
         
@@ -211,7 +271,7 @@ class IndexNestedLoopJoinExecutor : public AbstractExecutor {
             left_buf_idx_++;
             while (left_buf_idx_ < left_rows_.size()) {
                 fill_hash_matches(left_buf_idx_);
-                if (!right_matches_.empty()) return;
+                if (!hash_matches_.empty()) return;
                 left_buf_idx_++;
             }
             is_end_ = true;
@@ -240,8 +300,14 @@ class IndexNestedLoopJoinExecutor : public AbstractExecutor {
         // 拼接左右记录
         auto join_rec = std::make_unique<RmRecord>(len_);
         memcpy(join_rec->data, left_rec->data, left_->tupleLen());
-        memcpy(join_rec->data + left_->tupleLen(), 
-               right_matches_[right_match_idx_].second->data, right_len_);
+        if (use_hash_) {
+            // 哈希模式：右表记录已在 right_rows_ 物化，直接引用，免每匹配一次堆拷贝
+            const RmRecord* right_rec = right_rows_[hash_matches_[right_match_idx_]].get();
+            memcpy(join_rec->data + left_->tupleLen(), right_rec->data, right_len_);
+        } else {
+            memcpy(join_rec->data + left_->tupleLen(),
+                   right_matches_[right_match_idx_].second->data, right_len_);
+        }
         
         return join_rec;
     }
@@ -331,11 +397,11 @@ class IndexNestedLoopJoinExecutor : public AbstractExecutor {
     }
 
     // 对一条右表候选记录施加残余过滤（非用于构造索引键的下推条件），
-    // 保证切到 INLJ 后结果与原 NLJ + 右表 Scan 一致。
+    // 保证切到 INLJ 后结果与原 NLJ + 右表 Scan 一致。列定位已预计算（resid_checks_）。
     bool right_residual_pass(const RmRecord* rec, size_t key_prefix_len) const {
-        for (const auto& cond : right_conds_) {
-            if (!cond.is_rhs_val) continue;                          // 列-列条件由连接键处理
-            if (cond.lhs_col.tab_name != right_tab_name_) continue;
+        for (size_t ci = 0; ci < resid_checks_.size(); ++ci) {
+            const auto& rc = resid_checks_[ci];
+            const Condition& cond = *rc.cond;
             // 已用于构造索引键前缀的等值列不必再查（索引已定位），其余都要过滤。
             // 但若该列同时是连接键列，其索引键值已被连接键覆盖，常量并未真正定位它，
             // 必须作为残余过滤重新施加（否则如 w_id=$3 这类过滤会丢失）。
@@ -343,15 +409,9 @@ class IndexNestedLoopJoinExecutor : public AbstractExecutor {
                 !col_is_join_key(cond.lhs_col.col_name)) {
                 continue;
             }
-            // 定位右表列
-            const ColMeta* rcol = nullptr;
-            for (const auto& c : right_cols_) {
-                if (c.name == cond.lhs_col.col_name) { rcol = &c; break; }
-            }
-            if (rcol == nullptr) continue;
-            const char* lhs = rec->data + rcol->offset;
+            const char* lhs = rec->data + rc.offset;
             const Value& rv = cond.rhs_val;
-            int cmp = compare_cell(lhs, rcol->type, rcol->len, rv);
+            int cmp = compare_cell(lhs, rc.type, rc.len, rv);
             bool ok = false;
             switch (cond.op) {
                 case OP_EQ: ok = (cmp == 0); break;
@@ -382,6 +442,27 @@ class IndexNestedLoopJoinExecutor : public AbstractExecutor {
             std::string b = rv.str_val;
             return a.compare(b);
         }
+    }
+
+    // 把索引键缓冲（col_tot_len 字节）打包为 uint64 哈希键。
+    // 仅 hash_key_u64_ 时使用；构建侧（右行自身索引列字节）与探针侧（probe_key_）
+    // 用同一字节序 memcpy，等字节 → 等键，与 std::string 路径语义完全一致。
+    uint64_t pack_key(const char* key) const {
+        uint64_t v = 0;
+        memcpy(&v, key, index_meta_.col_tot_len);
+        return v;
+    }
+
+    // 把右表记录中全部索引列按索引列序打包成 uint64（构建侧哈希键）。
+    // 与探针侧 build_index_key 填入 probe_key_ 的字节布局一致（同 pack_key）。
+    uint64_t pack_rec_index_key(const RmRecord* rec) const {
+        char kb[8];
+        size_t ko = 0;
+        for (const auto& icol : index_meta_.cols) {
+            memcpy(kb + ko, rec->data + icol.offset, icol.len);
+            ko += icol.len;
+        }
+        return pack_key(kb);
     }
 
     // 用「右表等值常量 + 左行连接键」填充完整索引键缓冲（key）。
@@ -527,6 +608,7 @@ class IndexNestedLoopJoinExecutor : public AbstractExecutor {
     // 决策：可见右行数 ≤ 4·左行数 → 建哈希（hash_），返回 true；
     // 否则右表过大（INLJ 的 O(L·log R) 更优）或左表过大（内存保护）→ 回退 INLJ，返回 false。
     bool try_hash_build() {
+        auto t_left0 = std::chrono::steady_clock::now();
         // 1) 物化左表可见行（哈希模式下逐左行探针）。
         left_rows_.clear();
         left_->beginTuple();
@@ -545,6 +627,8 @@ class IndexNestedLoopJoinExecutor : public AbstractExecutor {
         if (L == 0) {
             return true;  // 空输入：哈希模式直接输出空结果
         }
+        build_left_ns_ += std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - t_left0).count();
 
         // 2) 常量前缀限定扫描范围（前缀键复用 probe_key_，与探针键首部一致）。
         size_t const_prefix = fill_const_columns(probe_key_.data());
@@ -553,18 +637,19 @@ class IndexNestedLoopJoinExecutor : public AbstractExecutor {
 
         // 3) 限定范围内扫描右表：收集「可见且过残余过滤」的行，至多 4·L+1 行。
         //    一旦可见行数超过 4·L（R 过大），INLJ 更优，立即回退（右表未物化，代价低）。
+        auto t_right0 = std::chrono::steady_clock::now();
         right_rows_.clear();
         right_rids_.clear();
         hash_.clear();
+        hash_u64_.clear();
         size_t count = 0;
         const size_t right_cap = kHashMaxRightFactor * L;
         auto scan = make_right_range_scan(const_prefix, const_prefix_bytes);
         while (!scan->is_end()) {
             if (const_prefix > 0) {
-                std::string cur_key;
-                scan->current_key(&cur_key);
-                // 已越过常量前缀区间 → 停止（上界等效）
-                if (memcmp(cur_key.data(), probe_key_.data(), (size_t)const_prefix_bytes) != 0) break;
+                // 逐键前缀字节比较（无 std::string 构造）：已越过常量前缀区间 → 停止
+                const char* cur = scan->current_key_ptr();
+                if (memcmp(cur, probe_key_.data(), (size_t)const_prefix_bytes) != 0) break;
             }
             const Rid rid = scan->rid();
             auto rec = get_mvcc_record(rid);
@@ -573,42 +658,66 @@ class IndexNestedLoopJoinExecutor : public AbstractExecutor {
                     right_rows_.clear();
                     right_rids_.clear();
                     hash_.clear();
+                    hash_u64_.clear();
                     left_->beginTuple();   // 重置左表，供 INLJ 路径重新扫描
                     return false;
                 }
-                // 哈希键 = 右行自身索引列字节（全列等值；常量列也由右行自身携带）
-                std::string hk;
-                hk.reserve(index_meta_.col_tot_len);
-                for (const auto& icol : index_meta_.cols) {
-                    hk.append(rec->data + icol.offset, icol.len);
+                if (hash_key_u64_) {
+                    // 紧凑键：把右行自身索引列字节打包成 uint64 做哈希键（无 std::string）
+                    hash_u64_[pack_rec_index_key(rec.get())].push_back(right_rows_.size());
+                } else {
+                    // 哈希键 = 右行自身索引列字节（全列等值；常量列也由右行自身携带）
+                    std::string hk;
+                    hk.reserve(index_meta_.col_tot_len);
+                    for (const auto& icol : index_meta_.cols) {
+                        hk.append(rec->data + icol.offset, icol.len);
+                    }
+                    hash_[std::move(hk)].push_back(right_rows_.size());
                 }
-                hash_[std::move(hk)].push_back(right_rows_.size());
                 right_rows_.push_back(std::move(rec));
                 right_rids_.push_back(rid);
                 count++;
             }
             scan->next();
         }
+        build_right_ns_ += std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - t_right0).count();
+        if (getenv("RMDB_HASHJOIN_LOG")) {
+            std::cerr << "[HJ] hash-mode L=" << L << " R=" << count
+                      << " const_prefix=" << const_prefix
+                      << " key_u64=" << (hash_key_u64_ ? 1 : 0) << std::endl;
+        }
         return true;
     }
 
-    // 哈希模式：为第 li 个左行生成右表匹配缓存（right_matches_）。
+    // 哈希模式：为第 li 个左行生成右表匹配（hash_matches_ 存 right_rows_ 下标，免拷贝）。
     void fill_hash_matches(size_t li) {
-        right_matches_.clear();
+        auto t0 = std::chrono::steady_clock::now();
+        hash_matches_.clear();
         right_match_idx_ = 0;
         const RmRecord* left_rec = left_rows_[li].get();
         size_t filled = build_index_key(left_rec, probe_key_.data());
         if (filled != index_meta_.cols.size()) {
             return;  // 静态资格判定保证全填充；此处防御
         }
-        std::string hk(probe_key_.data(), index_meta_.col_tot_len);
-        auto it = hash_.find(hk);
-        if (it == hash_.end()) return;
-        for (size_t idx : it->second) {
-            ssi_track_right_read(right_rids_[idx]);
-            right_matches_.push_back(
-                {right_rids_[idx], std::make_unique<RmRecord>(*right_rows_[idx])});
+        if (hash_key_u64_) {
+            auto it = hash_u64_.find(pack_key(probe_key_.data()));
+            if (it == hash_u64_.end()) return;
+            for (size_t idx : it->second) {
+                ssi_track_right_read(right_rids_[idx]);
+                hash_matches_.push_back(idx);
+            }
+        } else {
+            std::string hk(probe_key_.data(), index_meta_.col_tot_len);
+            auto it = hash_.find(hk);
+            if (it == hash_.end()) return;
+            for (size_t idx : it->second) {
+                ssi_track_right_read(right_rids_[idx]);
+                hash_matches_.push_back(idx);
+            }
         }
+        probe_ns_ += std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - t0).count();
     }
 
     // 当前左表记录：哈希模式取物化缓冲，INLJ 模式取 left_rec_。
@@ -691,10 +800,8 @@ class IndexNestedLoopJoinExecutor : public AbstractExecutor {
 
         auto scan = std::make_unique<IxScan>(right_ih_, lower, right_ih_->leaf_end(), sm_manager_->get_bpm());
         while (!scan->is_end()) {
-            std::string cur_key;
-            scan->current_key(&cur_key);
-            // 当前键的前缀与目标前缀不一致 → 已越过该前缀区间，停止扫描。
-            if (memcmp(cur_key.data(), probe_key_.data(), (size_t)prefix_byte_len) != 0) break;
+            // 逐键前缀字节比较（无 std::string 构造）：已越过该前缀区间 → 停止扫描。
+            if (memcmp(scan->current_key_ptr(), probe_key_.data(), (size_t)prefix_byte_len) != 0) break;
             process_current(scan->rid());
             scan->next();
         }

@@ -654,10 +654,10 @@ public:
                             }
                             values.emplace_back(v);
                         } else {
+                            // COUNT(*) / 非 DISTINCT COUNT(col)：只需计行数，值本身
+                            // 用不到，直接置 1 且不分配 raw（省每行一次堆分配）。
                             Value v;
                             v.set_int(1);
-                            v.init_raw(sizeof(int));
-                            memcpy(v.raw->data, &v.int_val, sizeof(int));
                             values.emplace_back(v);
                         }
                         break;
@@ -703,8 +703,7 @@ public:
                     case AGG_COUNT: {
                         Value v;
                         v.set_int(1);
-                        v.init_raw(sizeof(int));
-                        memcpy(v.raw->data, &v.int_val, sizeof(int));
+                        // HAVING COUNT 只计行数：不分配 raw（省每行一次堆分配）
                         having_values.emplace_back(v);
                         break;
                     }
