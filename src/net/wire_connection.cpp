@@ -826,11 +826,13 @@ static ExecOutcome execute_query_body(WireSession &sess, const WireDeps &deps,
             std::shared_ptr<Query> query = query_factory();
             plan = deps.optimizer->plan_query(query, &context);
         }
-        // 判断是否 SELECT（查询）
+        // 判断是否 SELECT（查询）。EXPLAIN 的输出在 run_explain 里只写入文本协议
+        // 缓冲区（context->data_send_），wire 通道不回送任何结果行；若把它判为
+        // query，客户端会一直等 META/结果帧而超时挂起。镜像参考实现（a2a07 按
+        // PORTAL_ONE_SELECT 判定）：EXPLAIN 按 COMMAND 处理，回 COMMAND_OK/空批次，
+        // 不挂起。
         if (auto dml = std::dynamic_pointer_cast<DMLPlan>(plan)) {
             if (dml->tag == T_select) is_query = true;
-        } else if (std::dynamic_pointer_cast<ExplainPlan>(plan)) {
-            is_query = true;
         }
         std::shared_ptr<PortalStmt> portalStmt = deps.portal->start(plan, &context);
         deps.portal->run(portalStmt, deps.ql_manager, &sess.txn_id, &context);
