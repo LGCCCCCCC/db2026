@@ -695,7 +695,9 @@ void RecoveryManager::undo() {
                     break;
                 }
                 case LogType::DELETE: {
-                    // undo DELETE = 重新插入记录
+                    // undo DELETE = 重新插入记录。对齐参考实现的 restore_record_if_matches：
+                    //   缺失（slot 空闲）→ 原位置恢复；已是 desired → 幂等跳过；
+                    //   被其他记录占用 → 属于后来的已提交复用，撤销必须跳过。
                     DeleteLogRecord log_rec;
                     log_rec.deserialize(log_buf);
                     std::string tab_name(log_rec.table_name_, log_rec.table_name_size_);
@@ -704,24 +706,22 @@ void RecoveryManager::undo() {
                     auto* fh = sm_manager_->fhs_.at(tab_name).get();
                     ensure_page_exists(fh, log_rec.rid_.page_no);
                     if (!is_record_safe(buffer_pool_manager_, fh, log_rec.rid_)) {
-                        // 原 slot 仍空闲：恢复原位置
+                        // 原 slot 仍空闲（被删记录的物理删除已落盘）：恢复原位置
                         fh->insert_record(log_rec.rid_, log_rec.delete_value_.data);
                         ensure_index_points_to(sm_manager_, tab_name,
                                                log_rec.delete_value_.data, log_rec.rid_);
                     } else {
-                        // 原 slot 被占用：很可能是"未提交 DELETE 释放的 slot 已被其它
-                        // 已提交 INSERT 复用"。该事务的删除必须撤销 —— 被删除的已提交行
-                        // 必须恢复，否则恢复后 COUNT 少 1、关键点查询返回 0 行。
-                        // 若当前占用者正是被删除的记录本身（物理删除未落盘），数据已恢复，
-                        // 只需幂等补齐索引；否则将其恢复到新的空闲 slot（不能覆盖已提交行）。
+                        // 原 slot 被占用：仅当占用者正是被删值本身（物理删除未落盘）时
+                        // 幂等补齐索引。若被其他记录占用，说明该 rid 已被后来的已提交
+                        // 事务复用（典型：已提交 NewOrder 复用了"已中止 INSERT + 已中止
+                        // DELETE"释放的 slot），本 DELETE 的撤销必须跳过 —— 绝不把被删行
+                        // 恢复到新的空闲 slot，否则会"复活"一行本不存在的幽灵记录
+                        // （恢复后 COUNT 多行的根因）。被删行是否应存在，由后续的
+                        // undo INSERT / 已提交保护集决定。
                         auto cur = fh->get_record(log_rec.rid_, nullptr);
                         size_t rec_size = fh->get_file_hdr().record_size;
-                        if (cur == nullptr ||
-                            std::memcmp(cur->data, log_rec.delete_value_.data, rec_size) != 0) {
-                            Rid new_rid = fh->insert_record(log_rec.delete_value_.data, nullptr);
-                            ensure_index_points_to(sm_manager_, tab_name,
-                                                   log_rec.delete_value_.data, new_rid);
-                        } else {
+                        if (cur != nullptr &&
+                            std::memcmp(cur->data, log_rec.delete_value_.data, rec_size) == 0) {
                             // 记录已在原位置，补齐可能缺失的索引项（确保指向本行 rid）
                             ensure_index_points_to(sm_manager_, tab_name,
                                                    log_rec.delete_value_.data, log_rec.rid_);

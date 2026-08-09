@@ -68,6 +68,32 @@ struct RmRecord {
         return *this;
     };
 
+    // 移动语义：指针偷窃 O(1)，供 vector<RecordVersion> 的 erase/扩容搬移使用。
+    // 原实现无移动构造/移动赋值，std::vector::erase(remove_if) 回退到深拷贝
+    // （new[]+memcpy+delete[] 每元素），MVCC 版本链擦除路径（abort_versions /
+    // commit_versions / gc_one_rid）在热点行长链上付出 O(链长×记录大小) 的
+    // 分配拷贝代价，是版本管理热点的最大单一来源。
+    RmRecord(RmRecord&& other) noexcept {
+        size = other.size;
+        data = other.data;
+        allocated_ = other.allocated_;
+        other.size = 0;
+        other.data = nullptr;
+        other.allocated_ = false;
+    }
+
+    RmRecord &operator=(RmRecord&& other) noexcept {
+        if (this == &other) return *this;
+        if (allocated_) delete[] data;
+        size = other.size;
+        data = other.data;
+        allocated_ = other.allocated_;
+        other.size = 0;
+        other.data = nullptr;
+        other.allocated_ = false;
+        return *this;
+    }
+
     RmRecord(int size_) {
         size = size_;
         data = new char[size_];
