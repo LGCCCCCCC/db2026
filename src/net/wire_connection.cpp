@@ -19,6 +19,7 @@ See the Mulan PSL v2 for more details. */
 #include <functional>
 #include <iostream>
 #include <sstream>
+#include <thread>
 
 #include <algorithm>
 #include <mutex>
@@ -43,7 +44,41 @@ static IntentManager g_intent_manager;
 //   - 50ms 死等 × 无限重试 = 每次成功累计 660 次 × 50ms ≈ 33s 级端到端延迟；
 //   - 0ms 把失败成本压到"一次 RTT + 零 SQL"，热点 key 高并发下与参考实现一致，
 //     由"tester 立即重试"自然收敛到 key 的串行化速率，不再有等待预算累积。
+// 注：阻塞式等待（>0ms）只对 single-batch 形态（BEGIN 在批入口之后，start_ts
+// 新鲜）有收益；官方模式（BEGIN 独立批）下反而把批入口零成本 abort 转成执行期
+// 高成本冲突，吞吐下降（2026-08 方向1 对比实验结论，已回滚）。
 static const std::chrono::milliseconds kIntentWaitTimeoutMs(0);
+
+// 批入口冲突失败退避（验证实验，默认关）：No-Wait 冲突 abort 后 tester 立即重试，
+// 形成"abort 便宜 → 尝试快 → 碰撞多 → abort 多"自激风暴（4w uniform 15s 实测
+// ours 尝试 17.3k vs a2a07 7k，abort 11.5k vs 1.2k，但成功提交几乎相同）。在失败
+// 路径 sleep 小延迟让重试自然节流（对齐 a2a07 执行期失败天然偏慢的效果），成功
+// 路径不受影响。RMDB_INTENT_BACKOFF_MS 控制，默认 0=关闭。sleep 不持任何锁。
+static int g_intent_backoff_ms = []() {
+    const char *e = std::getenv("RMDB_INTENT_BACKOFF_MS");
+    if (e == nullptr) return 0;
+    int v = std::atoi(e);
+    return v >= 0 ? v : 0;
+}();
+
+// 批级提前释放（验证实验，默认关）：本批写操作全部成功后立即释放本批新增的
+// 意向 key，把热点 key 持有期从"事务全程（官方模式跨多批，~9 个 batch）"缩到
+// "单批执行时间"，从物理上缩短并发写同一行的碰撞窗口 → 减少 abort 次数且不
+// 牺牲成功吞吐（对比退避：退避降尝试率自噬吞吐）。正确性由 MVCC mark_delete
+// 兜底（版本链未提交层仍在，后到者照常执行期冲突）。RMDB_BATCH_RELEASE=1 启用。
+static bool g_batch_release_enabled = []() {
+    const char *e = std::getenv("RMDB_BATCH_RELEASE");
+    return e != nullptr && std::strcmp(e, "1") == 0;
+}();
+
+// RMDB_INTENT_LOCK=0 时禁用 P2a 写意向锁（A/B 对比开关）：批入口不再做 No-Wait
+// 意向预检，写写冲突全部落到执行期 mark_delete 处（对齐 a2a07，其无意图锁机制）。
+// 用于定量对比"意图锁 vs 执行期冲突"对 abort 率/吞吐的影响。正确性由 MVCC 未提交
+// 层兜底（后到者仍在 mark_delete 处冲突 abort），关闭后不会双写。默认开启。
+static bool g_intent_lock_enabled = []() {
+    const char *e = std::getenv("RMDB_INTENT_LOCK");
+    return e == nullptr || e[0] != '0';
+}();
 
 // 网络层调试日志开关：默认关闭（评测时 stderr 不产生批量日志 I/O）。
 // 置 1 可观察 batch/PREPARE/intent 时间线：RMDB_WIRE_DEBUG=1 ./bin/rmdb <db>
@@ -59,6 +94,9 @@ static bool g_abort_stats = []() {
     const char *e = std::getenv("RMDB_ABORT_STATS");
     return e != nullptr && e[0] != '0';
 }();
+
+// 当前线程正在执行的 SQL 上下文（供 [ABORT-STATS] 定位失败语句；thread_local 无竞态）。
+static thread_local std::string g_abort_sql_ctx;
 
 static const char *abort_reason_name(AbortReason r) {
     switch (r) {
@@ -781,8 +819,10 @@ static ExecOutcome execute_query_body(WireSession &sess, const WireDeps &deps,
         sess.isolation_level = context.session_isolation_level_;
     } catch (TransactionAbortException &e) {
         if (g_abort_stats) {
+            std::lock_guard<std::mutex> lg(g_md_log_mu);
             std::cerr << "[ABORT-STATS] reason=" << abort_reason_name(e.GetAbortReason())
-                      << " txn=" << e.get_transaction_id() << std::endl;
+                      << " txn=" << e.get_transaction_id()
+                      << " sql=" << g_abort_sql_ctx.substr(0, 60) << std::endl;
         }
         Transaction *atxn = context.txn_;
         if (atxn != nullptr) {
@@ -882,6 +922,7 @@ static ExecOutcome execute_prepared_sql(const PreparedStatement &ps,
     LOG << "[A3][exec] fast-path stmt_id=" << ps.statement_id
               << " params=" << params.size()
               << " cached_plan=" << (ps.cached_plan != nullptr ? 1 : 0) << std::endl;
+    g_abort_sql_ctx = ps.sql_template;   // 供 [ABORT-STATS] 定位失败语句
 
     // C1：DDL 用独立 catalog 锁串行（不再占全局执行锁）；其余语句按档位判定并行/串行。
     // 串行非 DDL（档位0 / 2PL）同时取 catalog 锁，保证与 DDL 互斥（档位0 基线语义不变）。
@@ -950,6 +991,7 @@ static ExecOutcome execute_core(const std::string &sql, WireSession &sess,
                                 const WireDeps &deps, StreamResponse *stream,
                                 BatchResultCollector *batch, bool send_command_ok,
                                 std::string *diagnostic) {
+    g_abort_sql_ctx = sql;   // 供 [ABORT-STATS] 定位失败语句
     // C1：DDL 用独立 catalog 锁串行；其余语句按档位判定并行/串行。
     // 串行非 DDL（档位0 / 2PL）同时取 catalog 锁，保证与 DDL 互斥（档位0 基线语义不变）。
     // RAII 保证任何返回/异常路径都会释放，杜绝 latch/锁泄漏。
@@ -1653,6 +1695,31 @@ static bool handle_exec_batch(int fd, const std::string &payload, uint8_t flags,
     }
     LOG << "[BATCH] decoded " << ops.size() << " operations" << std::endl;
 
+    // ---- P3-方向3配套：事务收尾批（含 COMMIT/ABORT/ROLLBACK）在批入口释放全部写意向 ----
+    // 官方模式（每句一批）下 COMMIT 单独成批、批内无写操作，P2a 的"最后一个写操作后
+    // 释放"永远触发不了，意向会一直持有到 COMMIT op + fsync + 响应编码全部完成
+    // （单行热点下每次 COMMIT 的 fdatasync ~5.5ms 都被计入热点 key 的持有期，提交率
+    // 被钉死在 ~1/事务耗时 ≈ 130/s）。在 COMMIT op 执行前释放：下一写者可在上一事务
+    // 发布版本后（commit 先发布版本再 fsync，见 TransactionManager::commit）立即开始
+    // 执行，fsync 被后续事务的执行时间覆盖（对齐 a2a07 的行占用语义）。
+    // 正确性由 MVCC mark_delete 兜底：上一事务未发布时其版本仍带未提交标记，早到的
+    // 写者在 mark_delete 处冲突 abort（不会双写）；已发布则直接获胜。WAL 顺序不变：
+    // commit record 仍在本事务全部数据记录之后追加，早到的 W2 若在发布前执行会在
+    // mark_delete 处 abort（不产生数据记录），不可能把数据记录写到 W1 commit record
+    // 之前。
+    bool batch_txn_end = false;
+    for (const Op &op : ops) {
+        if (op.ps != nullptr && stmt_is_txn_end(op.ps->sql_template)) {
+            batch_txn_end = true;
+            break;
+        }
+    }
+    if (batch_txn_end && !sess.held_intents.empty()) {
+        LOG << "[BATCH][intent-txn-end-release] fd=" << fd
+                  << " nkeys=" << sess.held_intents.size() << std::endl;
+        release_session_intents(sess);
+    }
+
     // ---- 写意向预留（真 No-Wait + 批内提前释放，对齐 rmdb-guan-final_2）----
     // 对本 batch 中"命中可写表且带 WHERE 等值 key"的写操作，按 (表名 + key 参数值)
     // 计算行级意向 key，在执行任何 operation 前（不持 g_execute_mutex）按全局序
@@ -1682,7 +1749,10 @@ static bool handle_exec_batch(int fd, const std::string &payload, uint8_t flags,
         }
         if (ok) intents.push_back(h);
     }
-    if (!intents.empty()) {
+    // 批级提前释放（验证实验）需要跨"批入口 if 块 + 执行循环"记录本批新增 key，
+    // 因此在块外声明。
+    std::vector<intent_key_t> batch_new_keys;
+    if (g_intent_lock_enabled && !intents.empty()) {
         // owner：恒为连接级 session_owner。同一连接内事务串行（上一事务结束才
         // 释放），同 owner 幂等重入不产生伪冲突；不同连接 = 不同 owner → 冲突判定
         // 正常。跨 batch 事务内各批的意向统一归属同一 owner，释放时精确匹配。
@@ -1695,6 +1765,12 @@ static bool handle_exec_batch(int fd, const std::string &payload, uint8_t flags,
         // 失败成本 = 一次 RTT + 零 SQL（对齐 guan try_acquire_write_intents 冲突
         // 立即抛 DEADLOCK_PREVENTION），由 tester 无限重试自然收敛到串行化速率。
         if (!g_intent_manager.try_acquire(intents, owner, kIntentWaitTimeoutMs)) {
+            // 失败退避：让重试自然节流，打破"零成本 abort → 重试风暴"自激循环。
+            // 只延迟注定失败的尝试，成功路径不受影响（对齐 a2a07 执行期失败偏慢）。
+            if (g_intent_backoff_ms > 0) {
+                std::this_thread::sleep_for(
+                    std::chrono::milliseconds(g_intent_backoff_ms));
+            }
             // send_batch_txn_abort 内部已 abort_active_txn（清理事务+释放意向）
             LOG << "[BATCH] write intent conflict after "
                       << batch_elapsed_ms() << " ms" << std::endl;
@@ -1702,10 +1778,12 @@ static bool handle_exec_batch(int fd, const std::string &payload, uint8_t flags,
         }
         // 事务级累积：新意向并入 held（去重）；与已持有 key 重叠时由 try_acquire
         // 幂等重入保证不重复占用。释放统一按 owner 精确匹配。
+        // 同时记录"本批新增"的 key：供批结束后的批级提前释放（缩短持有期）。
         for (intent_key_t k : intents) {
             if (std::find(sess.held_intents.begin(), sess.held_intents.end(), k) ==
                 sess.held_intents.end()) {
                 sess.held_intents.push_back(k);
+                batch_new_keys.push_back(k);
             }
         }
         sess.intent_owner = owner;
@@ -1799,6 +1877,26 @@ static bool handle_exec_batch(int fd, const std::string &payload, uint8_t flags,
             results_body.clear();
             break;
         }
+    }
+
+    // 批级提前释放（验证实验，RMDB_BATCH_RELEASE=1）：本批写 op 全部成功执行完，
+    // 立即释放本批新增的意向 key，把热点 key 持有期从"事务全程（官方模式跨多批）"
+    // 缩到"单批执行时间"，从物理上缩短并发写同一行的碰撞窗口 → 降低 abort 且不
+    // 牺牲成功吞吐（对比失败退避：退避降尝试率、总成本=退避×abort 数，自噬吞吐）。
+    // 正确性由 MVCC mark_delete 兜底（版本链未提交层仍在，后到者照常执行期冲突）。
+    // 后续批若再写同一行，批入口按同 owner 幂等重入重新获取。失败路径已在
+    // execute_core 内 abort 全部意向，此处仅处理全成功批。
+    if (g_batch_release_enabled && status == BatchStatus::OK && !batch_new_keys.empty()) {
+        g_intent_manager.release(batch_new_keys, sess.intent_owner);
+        for (intent_key_t k : batch_new_keys) {
+            sess.held_intents.erase(
+                std::remove(sess.held_intents.begin(), sess.held_intents.end(), k),
+                sess.held_intents.end());
+        }
+        LOG << "[BATCH] batch-release fd=" << fd
+                  << " nkeys=" << batch_new_keys.size()
+                  << " held_left=" << sess.held_intents.size()
+                  << " elapsed_ms=" << batch_elapsed_ms() << std::endl;
     }
 
     LOG << "[BATCH] result: status=" << (int)status

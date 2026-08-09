@@ -319,6 +319,7 @@ class UpdateExecutor : public AbstractExecutor {
                 int dv0 = -1, dv1 = -1;
                 memcpy(&dv0, rec->data + 97, 4);
                 memcpy(&dv1, new_rec.data + 97, 4);
+                std::lock_guard<std::mutex> lg(g_md_log_mu);
                 std::cerr << "[UPD-DIST] txn=" << context_->txn_->get_transaction_id()
                           << " start=" << context_->txn_->get_start_ts()
                           << " rid=(" << rid.page_no << "," << rid.slot_no << ")"

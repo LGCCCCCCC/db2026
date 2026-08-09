@@ -155,7 +155,12 @@ void TransactionManager::commit(Transaction* txn, LogManager* log_manager) {
         log_rec.prev_lsn_ = txn->get_prev_lsn();
         lsn_t lsn = log_manager->add_log_to_buffer(&log_rec);
         txn->set_prev_lsn(lsn);
-        log_manager->flush_and_sync();
+        // fdatasync 不在此处执行：延后到版本发布 + 释放行锁之后（见 commit 尾部）。
+        // WAL 追加顺序不变：本事务全部数据记录 < commit record < 后续事务记录。
+        // commit record 已进入待刷缓冲，后续任何刷盘（本事务尾部 fsync、其它事务
+        // 的 flush、页面驱逐的 WAL-before-page）都可能连带覆盖它——提前落盘无害，
+        // 只会把本事务判定为已提交（redo_list_），与"提交决定在 fsync 完成时作出"
+        // 的 WAL 语义一致。
     }
     
     // MVCC: 分配提交时间戳并提交所有版本
@@ -213,6 +218,21 @@ void TransactionManager::commit(Transaction* txn, LogManager* log_manager) {
     }
     
     // 更新事务状态（不再需要第二次 flush_log_to_disk）
+    // WAL: COMMIT 记录 fdatasync 延后到版本发布 + 解锁之后执行（对齐 a2a07 语义）。
+    // 动机（单行热点提交差 3 倍的根因）：fsync 在云端慢盘上耗时 ~5.5ms。原实现把它
+    // 放在版本发布之前，这 5.5ms 内行版本链仍带未提交标记、行写锁未释放——下一个事务
+    // 必须等 fsync 完成才能开始执行，行占用窗口 = 单事务耗时 6.34ms（提交率 ~129/s）。
+    // 延后后：版本已发布、行已可写，下一个事务可在本事务 fsync 期间立即执行，fsync
+    // 被后续事务的执行时间覆盖（a2a07 行占用窗口 ≈ 纯执行时间，提交率 ~405/s）。
+    // 持久化契约不变：
+    //   1) commit record 仍在本函数返回（COMMIT 应答）前完成稳定化；
+    //   2) WAL 追加顺序不变（本事务数据记录 < commit record < 后续事务记录），
+    //      崩溃时 commit record 未落盘 → 本事务进 undo_list_，其已落盘效果由 undo
+    //      幂等撤销；已落盘（含被其它事务刷盘连带覆盖）→ redo 按 WAL 顺序重放；
+    //   3) WAL-before-page 不受影响：页面驱逐按页 LSN 刷日志段，WAL 只可能超前于页。
+    if (log_manager != nullptr && has_writes) {
+        log_manager->flush_and_sync();
+    }
     txn->set_state(TransactionState::COMMITTED);
 }
 

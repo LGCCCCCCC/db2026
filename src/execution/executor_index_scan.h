@@ -407,6 +407,7 @@ class IndexScanExecutor : public AbstractExecutor {
                 // 同一 rid 去重：如果索引流和补充记录指向同一 rid，跳过补充记录
                 if (pend_idx_rid_ == extra_recs_[extra_idx_].first) {
                     if (mvcc_debug_on() && context_ != nullptr && context_->txn_ != nullptr) {
+                        std::lock_guard<std::mutex> lg(g_md_log_mu);
                         std::cerr << "[IDXSCAN] DEDUP txn=" << context_->txn_->get_transaction_id()
                                   << " skip extra rid=(" << extra_recs_[extra_idx_].first.page_no
                                   << "," << extra_recs_[extra_idx_].first.slot_no << ")" << std::endl;
@@ -418,6 +419,7 @@ class IndexScanExecutor : public AbstractExecutor {
                 take_extra = (cmp_index_key(extra_recs_[extra_idx_].second.data,
                                             pend_idx_rec_->data) <= 0);
                 if (mvcc_debug_on() && context_ != nullptr && context_->txn_ != nullptr) {
+                    std::lock_guard<std::mutex> lg(g_md_log_mu);
                     int ek = -1, pk = -1;
                     memcpy(&ek, extra_recs_[extra_idx_].second.data, 4);
                     if (pend_idx_rec_) memcpy(&pk, pend_idx_rec_->data, 4);
@@ -430,6 +432,7 @@ class IndexScanExecutor : public AbstractExecutor {
             }
             if (take_extra) {
                 if (mvcc_debug_on() && context_ != nullptr && context_->txn_ != nullptr) {
+                    std::lock_guard<std::mutex> lg(g_md_log_mu);
                     std::cerr << "[IDXSCAN] EMIT_EXTRA txn=" << context_->txn_->get_transaction_id()
                               << " rid=(" << extra_recs_[extra_idx_].first.page_no
                               << "," << extra_recs_[extra_idx_].first.slot_no << ")"

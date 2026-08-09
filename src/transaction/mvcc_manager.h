@@ -60,6 +60,12 @@ static inline bool mvcc_debug_on() {
     return on;
 }
 
+// 调试日志行级互斥：多连接线程并发写 std::cerr 会让单条日志行内字符交错
+// （例如长链观测值被污染成 len=265647，实为两条日志拼接），锁保证每行原子输出。
+// 必须用 inline 变量（C++17）：static 头文件变量是每翻译单元一份，跨 .cpp
+// （如 executor 的 [UPD-DIST]）打印仍会与 [MD] 交错；inline 保证全程序唯一。
+inline std::mutex g_md_log_mu;
+
 // 记录版本
 struct RecordVersion {
     RmRecord data;              // 记录数据
@@ -512,6 +518,7 @@ public:
     bool ww_conflict_abort(txn_id_t txn_id) {
         // [MD-WW]：写写冲突计数（对齐参考库 write_owner_ 冲突抛 DEADLOCK_PREVENTION 的路径）。
         if (mvcc_debug_on()) {
+            std::lock_guard<std::mutex> lg(g_md_log_mu);
             std::cerr << "[MD-WW] txn=" << txn_id << std::endl;
         }
         std::lock_guard<std::mutex> al(latch_);
@@ -536,20 +543,23 @@ public:
         std::lock_guard<std::mutex> lock(shard.latch);
         auto& versions = shard.store[tab_name][rid];
 
-        // ---- 调试日志：打印版本链输入（仅热点表，RMDB_MVCC_DEBUG=1 启用）----
+        // ---- 调试日志：版本链输入摘要（仅热点表，RMDB_MVCC_DEBUG=1 启用）----
         // warehouse/customer 为 Payment 热点（云端 99.6% abort 集中于此），纳入统计。
+        // 打印 len（总层数）+ u（未提交层数，create_ts==INVALID，即 abort 残留/在途）
+        // + d（已提交删除层数），不打印 chain 内容：长链（>4 万层）下 chain 逐层
+        // 打印会生成 MB 级超长行，且多线程并发写 std::cerr 会让内容交错不可读。
         if (mvcc_debug_on() && (tab_name == "district" || tab_name == "stock" ||
                                 tab_name == "warehouse" || tab_name == "customer")) {
+            int u = 0, d = 0;
+            for (const auto& dv : versions) {
+                if (dv.create_ts == INVALID_TS) ++u;
+                if (dv.delete_ts != INVALID_TS) ++d;
+            }
+            std::lock_guard<std::mutex> lg(g_md_log_mu);
             std::cerr << "[MD] txn=" << txn_id << " start=" << start_ts
                       << " tab=" << tab_name << " rid=(" << rid.page_no << "," << rid.slot_no << ")"
-                      << " len=" << versions.size() << " chain=[";
-            for (size_t di = 0; di < versions.size(); ++di) {
-                const auto& dv = versions[di];
-                std::cerr << (di ? "," : "")
-                          << "{cb=" << dv.created_by << ",ct=" << dv.create_ts
-                          << ",db=" << dv.deleted_by << ",dt=" << dv.delete_ts << "}";
-            }
-            std::cerr << "] old=" << (old_data != nullptr ? "Y" : "N") << std::endl;
+                      << " len=" << versions.size() << " u=" << u << " d=" << d
+                      << " old=" << (old_data != nullptr ? "Y" : "N") << std::endl;
         }
 
         // 活跃性判定（局部快照，延迟到第一次需要时在 latch_ 下取一次）：
@@ -724,6 +734,7 @@ public:
         // 2) 自己创建后又自己删除（同一事务内多次改写的中间层）：回退全链
         if (tail_creator == txn_id && tail_deleter == txn_id) {
             if (mvcc_debug_on()) {
+                std::lock_guard<std::mutex> lg(g_md_log_mu);
                 std::cerr << "[MD-SCANALL] txn=" << txn_id << " tab=" << tab_name
                           << " rid=(" << rid.page_no << "," << rid.slot_no
                           << ") reason=self_created_self_deleted len=" << versions.size() << std::endl;
@@ -735,11 +746,19 @@ public:
         if (tail_creator != INVALID_TXN_ID) {
             // 创建者仍活跃（未提交的并发创建）→ 写写冲突
             if (is_active_realtime(tail_creator)) {
+                if (mvcc_debug_on()) {
+                    std::lock_guard<std::mutex> lg(g_md_log_mu);
+                    std::cerr << "[MD-WW2] reason=creator_active txn=" << txn_id << " start=" << start_ts
+                              << " tab=" << tab_name << " rid=(" << rid.page_no << "," << rid.slot_no
+                              << ") tail_creator=" << tail_creator << " create_ts=" << tail.create_ts
+                              << " aab_has=" << (active_at_begin.count(tail_creator) ? 1 : 0) << std::endl;
+                }
                 return ww_conflict_abort(txn_id);
             }
             // 创建未提交但创建者已不活跃（abort 残留）→ 等价于不存在，回退全链
             if (tail.create_ts == INVALID_TS) {
                 if (mvcc_debug_on()) {
+                    std::lock_guard<std::mutex> lg(g_md_log_mu);
                     std::cerr << "[MD-SCANALL] txn=" << txn_id << " tab=" << tab_name
                               << " rid=(" << rid.page_no << "," << rid.slot_no
                               << ") reason=creator_abort_leftover len=" << versions.size() << std::endl;
@@ -748,6 +767,13 @@ public:
             }
             // 创建提交于本事务快照之后 → 冲突（链尾对本快照不可见，不能覆写）
             if (tail.create_ts > start_ts || active_at_begin.count(tail_creator)) {
+                if (mvcc_debug_on()) {
+                    std::lock_guard<std::mutex> lg(g_md_log_mu);
+                    std::cerr << "[MD-WW2] reason=creator_ts_aab txn=" << txn_id << " start=" << start_ts
+                              << " tab=" << tab_name << " rid=(" << rid.page_no << "," << rid.slot_no
+                              << ") tail_creator=" << tail_creator << " create_ts=" << tail.create_ts
+                              << " aab_has=" << (active_at_begin.count(tail_creator) ? 1 : 0) << std::endl;
+                }
                 return ww_conflict_abort(txn_id);
             }
         }
@@ -763,6 +789,7 @@ public:
         // 5) 自己已标记删除（罕见：DELETE 后同事务再写同一物理行）→ 回退全链
         if (tail_deleter == txn_id) {
             if (mvcc_debug_on()) {
+                std::lock_guard<std::mutex> lg(g_md_log_mu);
                 std::cerr << "[MD-SCANALL] txn=" << txn_id << " tab=" << tab_name
                           << " rid=(" << rid.page_no << "," << rid.slot_no
                           << ") reason=self_already_deleted len=" << versions.size() << std::endl;
@@ -778,6 +805,7 @@ public:
         //    删除未提交但删除者已不活跃（abort 残留）→ 回退全链（scan_all 清理残留标记）
         if (tail.delete_ts == INVALID_TS) {
             if (mvcc_debug_on()) {
+                std::lock_guard<std::mutex> lg(g_md_log_mu);
                 std::cerr << "[MD-SCANALL] txn=" << txn_id << " tab=" << tab_name
                           << " rid=(" << rid.page_no << "," << rid.slot_no
                           << ") reason=deleter_abort_leftover len=" << versions.size() << std::endl;
@@ -790,6 +818,7 @@ public:
         }
         //    已提交且在本事务快照之前 → 当前行对本快照不可见，回退全链找更旧可见层
         if (mvcc_debug_on()) {
+            std::lock_guard<std::mutex> lg(g_md_log_mu);
             std::cerr << "[MD-SCANALL] txn=" << txn_id << " tab=" << tab_name
                       << " rid=(" << rid.page_no << "," << rid.slot_no
                       << ") reason=tail_deleted_before_snapshot len=" << versions.size() << std::endl;
@@ -1153,6 +1182,7 @@ public:
         // stock 点查"期望恰好 1 行"失败的根因）。修复为从链头向后扫描、逐层独立判断，
         // 不因更近层的可见性而误删更旧层。
         if (mvcc_debug_on() && (tab_name == "district" || tab_name == "stock")) {
+            std::lock_guard<std::mutex> lg(g_md_log_mu);
             std::cerr << "[MD-GC] tab=" << tab_name << " rid=(" << rid.page_no << "," << rid.slot_no
                       << ") min_ts=" << min_ts << " in=[";
             for (size_t di = 0; di < versions.size(); ++di) {
@@ -1201,6 +1231,7 @@ public:
                 only.deleted_by == INVALID_TXN_ID && only.create_ts <= min_ts) {
                 if (mvcc_debug_on() && (tab_name == "district" || tab_name == "stock" ||
                                         tab_name == "warehouse" || tab_name == "customer")) {
+                    std::lock_guard<std::mutex> lg(g_md_log_mu);
                     std::cerr << "[MD-GC-ERASE] tab=" << tab_name
                               << " rid=(" << rid.page_no << "," << rid.slot_no << ")"
                               << " min_ts=" << min_ts << " ct=" << only.create_ts << std::endl;
@@ -1556,6 +1587,7 @@ public:
         if (versions.empty()) {
             // ---- 调试日志：district 点查遇到空版本链（RMDB_MVCC_DEBUG=1 启用）----
             if (mvcc_debug_on() && tab_name == "district") {
+                std::lock_guard<std::mutex> lg(g_md_log_mu);
                 std::cerr << "[VIS-DIST] txn=" << txn_id << " start=" << start_ts
                           << " rid=(" << rid.page_no << "," << rid.slot_no << ")"
                           << " vis=0(EMPTY-CHAIN) chain_size=0" << std::endl;
@@ -1565,6 +1597,7 @@ public:
         int vis = compute_visible_nolock(versions, txn_id, start_ts, active_at_begin, out_record);
         // ---- 调试日志：district/stock 点查对非空版本链判为不可见（RMDB_MVCC_DEBUG=1 启用）----
         if (mvcc_debug_on() && vis == -1 && (tab_name == "district" || tab_name == "stock")) {
+            std::lock_guard<std::mutex> lg(g_md_log_mu);
             std::cerr << "[VIS-INVIS] txn=" << txn_id << " start=" << start_ts
                       << " tab=" << tab_name << " rid=(" << rid.page_no << "," << rid.slot_no << ")"
                       << " chain=[";
@@ -1578,6 +1611,7 @@ public:
         }
         // ---- 调试日志：district 点查结果 + 可见值 d_next_o_id（RMDB_MVCC_DEBUG=1 启用）----
         if (mvcc_debug_on() && tab_name == "district") {
+            std::lock_guard<std::mutex> lg(g_md_log_mu);
             int dv = -1;
             if (vis == 1 && out_record != nullptr) memcpy(&dv, out_record->data + 97, 4);
             std::cerr << "[VIS-DIST] txn=" << txn_id << " start=" << start_ts
