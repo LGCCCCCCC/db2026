@@ -609,10 +609,11 @@ void RecoveryManager::redo() {
                     // ensure_index_points_to 先清掉不指向本行的旧条目再插入。
                     ensure_index_points_to(sm_manager_, tab_name,
                                            log_rec.insert_value_.data, log_rec.rid_);
-                    // 记录该 rid 已被已提交事务的 INSERT 占用，undo 阶段据此
-                    // 判断 slot 上的记录归属（纯 key 表字节相同无法用 memcmp 区分）。
-                    committed_insert_rids_.insert(
-                        {fh->GetFd(), log_rec.rid_.page_no, log_rec.rid_.slot_no});
+                    // 记录该 rid 已被已提交事务的 INSERT 占用，undo 阶段据此按
+                    // 日志时间序判断 slot 上的记录归属（纯 key 表字节相同无法用
+                    // memcmp 区分）。覆盖写入：同一 rid 多次重放时保留最后一条。
+                    committed_insert_last_offset_[{fh->GetFd(), log_rec.rid_.page_no, log_rec.rid_.slot_no}] =
+                        entry.offset;
                     break;
                 }
                 case LogType::DELETE: {
@@ -696,12 +697,18 @@ void RecoveryManager::redo() {
 
 void RecoveryManager::collect_committed_insert_rids() {
     // 保护集以整个 WAL 为唯一事实来源：先清空（丢弃 redo 阶段的局部收集），
-    // 再按日志顺序用已提交事务的 INSERT/DELETE 收敛出每个 rid 的最终归属。
-    // 判定规则：某 rid 被已提交事务的 INSERT 占用，且其后（日志序）没有被
-    // 已提交 DELETE 释放 —— 该 rid 受保护。已提交 DELETE 之后的 slot 属于
-    // "空闲可复用"：checkpoint 后未提交事务复用该 slot 时，undo 必须撤销
-    // 其 INSERT，否则该未提交行残留（恢复后 COUNT 多行）。
-    committed_insert_rids_.clear();
+    // 再按日志顺序用已提交事务的 INSERT 收敛出每个 rid 上"最后一条已提交
+    // INSERT"的偏移。undo INSERT 据此按日志时间序判定 slot 归属：
+    //   本 INSERT 日志偏移 < 最后一条已提交 INSERT 偏移 → 本事务行已被更晚的
+    //   已提交 INSERT 覆盖（slot 被复用）→ 跳过删除；
+    //   否则本事务是 rid 上最后写入者 → memcmp 匹配即删除。
+    // 与旧"最终占用"（set）判定的关键区别：场景 T2(commit) INSERT @S →
+    // T3(未提交) DELETE @S → T1(未提交) INSERT @S 中，旧判定因 T2 使 S 入
+    // 保护、T3 未提交不移除而误保护 S，导致 T1 的未提交行残留（恢复后 COUNT
+    // 多行）；时间序判定下 T1 的 INSERT 是 S 上最后写入（偏移更大），正确删除。
+    // 已提交事务的 DELETE 无需特殊处理：被其释放的 slot 若被未提交事务复用，
+    // 该未提交 INSERT 的偏移必大于更早的已提交 INSERT，不受保护，照常删除。
+    committed_insert_last_offset_.clear();
     committed_insert_key_rids_.clear();
 
     // 直接复用 analyze 阶段载入的全量 WAL 镜像（image_base_ == 0）
@@ -724,7 +731,7 @@ void RecoveryManager::collect_committed_insert_rids() {
         offset += header.log_tot_len_;
     }
 
-    // 第二遍：按日志顺序维护保护集（已提交 INSERT 保护，已提交 DELETE 解除保护）
+    // 第二遍：按日志顺序维护保护映射（已提交事务的 INSERT 覆盖写入，天然保留最后一条）
     offset = 0;
     while (offset + LOG_HEADER_SIZE <= size) {
         LogRecord header;
@@ -733,35 +740,25 @@ void RecoveryManager::collect_committed_insert_rids() {
             static_cast<int64_t>(offset) + header.log_tot_len_ > size) {
             break;
         }
-        if (committed.count(header.log_tid_)) {
-            if (header.log_type_ == LogType::INSERT) {
-                InsertLogRecord log_rec;
-                log_rec.deserialize(log_image_.data() + offset);
-                std::string tab_name(log_rec.table_name_, log_rec.table_name_size_);
-                if (sm_manager_->db_.is_table(tab_name)) {
-                    auto* fh = sm_manager_->fhs_.at(tab_name).get();
-                    committed_insert_rids_.insert(
-                        {fh->GetFd(), log_rec.rid_.page_no, log_rec.rid_.slot_no});
-                    // 方案3：记录"索引键 → 已提交 rid"，供 undo 后 final 收敛把
-                    // 被中止行占用的索引键重指向同键的已提交行（同 key 并发对：
-                    // 两个事务读到同一 d_next_o_id 插入相同 o_id，一个中止一个提交）。
-                    TabMeta& tab = sm_manager_->db_.get_table(tab_name);
-                    for (auto& index : tab.indexes) {
-                        std::string ix_name =
-                            sm_manager_->get_ix_manager()->get_index_name(tab_name, index.cols);
-                        auto ikey = make_index_key(index, log_rec.insert_value_.data);
-                        committed_insert_key_rids_[ix_name + "\x1f" +
-                            std::string(ikey.begin(), ikey.end())] = log_rec.rid_;
-                    }
-                }
-            } else if (header.log_type_ == LogType::DELETE) {
-                DeleteLogRecord log_rec;
-                log_rec.deserialize(log_image_.data() + offset);
-                std::string tab_name(log_rec.table_name_, log_rec.table_name_size_);
-                if (sm_manager_->db_.is_table(tab_name)) {
-                    auto* fh = sm_manager_->fhs_.at(tab_name).get();
-                    committed_insert_rids_.erase(
-                        {fh->GetFd(), log_rec.rid_.page_no, log_rec.rid_.slot_no});
+        if (committed.count(header.log_tid_) &&
+            header.log_type_ == LogType::INSERT) {
+            InsertLogRecord log_rec;
+            log_rec.deserialize(log_image_.data() + offset);
+            std::string tab_name(log_rec.table_name_, log_rec.table_name_size_);
+            if (sm_manager_->db_.is_table(tab_name)) {
+                auto* fh = sm_manager_->fhs_.at(tab_name).get();
+                committed_insert_last_offset_[{fh->GetFd(), log_rec.rid_.page_no, log_rec.rid_.slot_no}] =
+                    offset;
+                // 方案3：记录"索引键 → 已提交 rid"，供 undo 后 final 收敛把
+                // 被中止行占用的索引键重指向同键的已提交行（同 key 并发对：
+                // 两个事务读到同一 d_next_o_id 插入相同 o_id，一个中止一个提交）。
+                TabMeta& tab = sm_manager_->db_.get_table(tab_name);
+                for (auto& index : tab.indexes) {
+                    std::string ix_name =
+                        sm_manager_->get_ix_manager()->get_index_name(tab_name, index.cols);
+                    auto ikey = make_index_key(index, log_rec.insert_value_.data);
+                    committed_insert_key_rids_[ix_name + "\x1f" +
+                        std::string(ikey.begin(), ikey.end())] = log_rec.rid_;
                 }
             }
         }
@@ -857,15 +854,13 @@ void RecoveryManager::undo() {
     const auto t0 = std::chrono::steady_clock::now();
     index_repair_candidates_.clear();
 
-    // 预收集：所有已提交事务的 INSERT 占用的 rid（覆盖整个 WAL，含 checkpoint 前）。
-    // 已提交、已落盘的行可能与 checkpoint 后未提交事务复用同一 slot（纯 key 表如
-    // new_orders 字节完全相同，undo 的 memcmp 无法区分记录归属）。redo 阶段只能
-    // 收集"checkpoint 后重放过的已提交 INSERT"（log_entries_ 从 checkpoint 偏移
-    // 开始）；有 checkpoint 时必须全量扫描补齐，否则 undo 会把 checkpoint 前已
-    // 落盘的已提交行误判为自己的行而物理删除（恢复后该分区 COUNT/MAX 少行）。
-    if (redo_base_ > 0) {
-        collect_committed_insert_rids();
-    }
+    // 预收集：每个 rid 上最后一条已提交 INSERT 的 WAL 偏移（覆盖整个 WAL，含
+    // checkpoint 前）。已提交、已落盘的行可能与未提交事务复用同一 slot（纯 key
+    // 表如 new_orders 字节完全相同，undo 的 memcmp 无法区分记录归属）。无条件
+    // 全量扫描：有 checkpoint 时补上"checkpoint 前已落盘的已提交 INSERT"，无
+    // checkpoint（redo_base_ == 0）时也提供保护依据（redo 阶段只能收集重放过的
+    // 已提交 INSERT，且按"最后写入者"时间序判定与 redo 阶段收集一致）。
+    collect_committed_insert_rids();
     // 全量 WAL 的 rid INSERT 历史：供 undo DELETE 判定"原 slot 被复用时被删行
     // 是否由已提交事务插入"。必须在整个 WAL（含 checkpoint 前）上扫描。
     collect_rid_insert_history();
@@ -888,12 +883,17 @@ void RecoveryManager::undo() {
                     if (!sm_manager_->db_.is_table(tab_name)) break;
 
                     auto* fh = sm_manager_->fhs_.at(tab_name).get();
-                    // 若该 rid 已被已提交事务的 INSERT 占用（纯 key 表如 new_orders：
-                    // 多个中止/已提交事务复用同一 slot，记录字节完全相同，memcmp
-                    // 无法区分归属），当前记录必属已提交事务，撤销会误删已提交行
-                    // ——恢复后该分区 COUNT/MAX 少行的根因。必须跳过。
-                    if (committed_insert_rids_.count(
-                            {fh->GetFd(), log_rec.rid_.page_no, log_rec.rid_.slot_no})) {
+                    // 按日志时间序判定 slot 归属：仅当该 rid 上存在"晚于本 INSERT
+                    // 日志"的已提交 INSERT（即本事务插入的行已被更晚的已提交 INSERT
+                    // 覆盖、slot 被复用）时，当前记录必属已提交事务，跳过删除。
+                    // 不能按"最终占用"判定：场景 T2(commit) INSERT @S → T3(未提交)
+                    // DELETE @S → T1(未提交) INSERT @S 中，T1 是 S 上最后写入者，
+                    // 其未提交行必须删除；若因 T2 曾占用 S 而误保护，T1 行残留
+                    // （恢复后 COUNT 多行，云端 post-crash new_orders 签名）。
+                    auto pit = committed_insert_last_offset_.find(
+                        {fh->GetFd(), log_rec.rid_.page_no, log_rec.rid_.slot_no});
+                    if (pit != committed_insert_last_offset_.end() &&
+                        pit->second > entry.offset) {
                         break;
                     }
                     // 仅当 slot 中当前记录正是本事务插入的记录时才撤销（删除）：

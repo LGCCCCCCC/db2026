@@ -66,11 +66,13 @@ private:
     // 返回文件偏移 offset 处的日志起始指针；越界返回 nullptr。
     const char* log_at(int offset, int need_bytes) const;
 
-    // 全量扫描整个 WAL（含 checkpoint 前），收集所有已提交事务的 INSERT 占用的 rid。
-    // log_entries_ 只覆盖 checkpoint 之后的日志，redo 阶段收集的 committed_insert_rids_
-    // 因此漏掉 checkpoint 前已提交、已落盘的行；而崩溃前的 STATIC_CHECKPOINT 会把
-    // 活跃事务的脏页一并刷盘，checkpoint 后未提交事务可能复用这些行的 slot（纯 key 表
-    // 字节相同，undo 的 memcmp 无法区分归属），导致 undo 误删已提交行。
+    // 全量扫描整个 WAL（含 checkpoint 前），收集每个 rid 上最后一条已提交事务
+    // INSERT 的 WAL 偏移（committed_insert_last_offset_）。log_entries_ 只覆盖
+    // checkpoint 之后的日志，redo 阶段收集的偏移因此漏掉 checkpoint 前已提交、
+    // 已落盘的行；而崩溃前的 STATIC_CHECKPOINT 会把活跃事务的脏页一并刷盘，
+    // 未提交事务可能复用这些行的 slot（纯 key 表字节相同，undo 的 memcmp 无法
+    // 区分归属），导致 undo 误删已提交行。无条件全量扫描补齐，并供 undo INSERT
+    // 按日志时间序判定"本事务行是否已被更晚的已提交 INSERT 覆盖"。
     void collect_committed_insert_rids();
 
     // 预扫描日志窗口（log_entries_），对每个 rid 记录"最后一条已提交 UPDATE"的偏移。
@@ -107,12 +109,17 @@ private:
     txn_id_t max_txn_id_ = 0;            // 日志中出现的最大事务 ID
     lsn_t max_lsn_ = INVALID_LSN;        // 日志中出现的最大 LSN
 
-    // redo 阶段为已提交 INSERT 占用的 rid（记录文件 fd + page + slot）。
+    // rid(fd,page,slot) → 该 rid 上"最后一条已提交事务 INSERT"的 WAL 偏移。
     // 解决纯 key 表（如 new_orders：仅 3 个 int 列）的 slot 复用问题：多个中止
-    // 事务与已提交事务可能向同一 slot 插入字节完全相同的记录，undo 的 memcmp
-    // 无法区分记录归属，会把已提交行误判为自己的行而物理删除。若该 rid 已被
-    // 已提交事务的 INSERT 占用，undo 必须跳过（当前记录必属已提交事务）。
-    std::set<std::tuple<int, int, int>> committed_insert_rids_;
+    // 事务与已提交事务可能向同一 slot 插入记录，undo 的 memcmp 无法区分归属。
+    // 判定按"日志时间序"而非"最终占用"：仅当本 undo INSERT 的日志偏移小于该 rid
+    // 最后一条已提交 INSERT 偏移时，说明本事务插入的行已被更晚的已提交 INSERT
+    // 覆盖（slot 被复用），当前记录必属已提交事务，必须跳过删除；否则（本事务
+    // 是 rid 上最后写入者）memcmp 匹配即删除。若用"最终占用"（set）判定，会被
+    // 场景 T2(commit) INSERT @S → T3(未提交) DELETE @S → T1(未提交) INSERT @S
+    // 误保护：T2 使 S 进入保护集、T3 未提交不移除，导致 T1 的未提交行残留
+    // （云端 post-crash COUNT(*) new_orders 多行 expected=447353/actual=447359）。
+    std::map<std::tuple<int, int, int>, int> committed_insert_last_offset_;
 
     // 预扫描结果：rid(fd,page,slot) → 日志窗口内最后一条已提交 UPDATE 的偏移。
     // undo UPDATE 据此跳过"本日志之后已有已提交更新"的恢复（已提交后来者优先），
