@@ -73,11 +73,19 @@ static void insert_into_indexes(SmManager* sm_manager,
 // ============================================================
 // 辅助函数：仅当索引项指向 target_rid 时才删除该 key 的索引项
 //
-// IxIndexHandle::delete_entry 只按 key 删除、不校验 rid。而同一索引 key 可能
-// 同时属于"本（中止）事务插入的行"和"另一个已提交事务插入的行"（排名期两个
-// 事务并发读到同一 d_next_o_id，插入相同 o_id，一个中止一个提交）。按 key
-// 无条件删除会误删已提交行的索引项，导致恢复后 MAX/COUNT 走索引查不到。
-// 因此删除前先 get_value 查该 key 当前指向的 rid，只有指向 target_rid 才删。
+// 方案 1（精确删除）：不再使用 delete_entry(key, nullptr) 的 key-only 删除——
+// 它只删叶内第一个同 key 条目，而同 key 并发对（排名期两个事务并发读到同一
+// d_next_o_id，插入相同 o_id，一个中止一个提交）中该条目可能恰好属于已提交行，
+// key-only 删除会误删已提交行的索引项，恢复后 MAX/COUNT 走索引查不到（Post-crash
+// NewOrder 链不变式 expected=3231/actual=3007 的根因方向）。改为按
+// (key, target_rid) 精确删除"本行自己的条目"，绝不波及同 key 邻居。
+//
+// 方案 2（other_live_owner 保护）：删除前 get_value 枚举该 key 的全部索引条目。
+// 若存在指向其它 rid、且该 rid 在堆中为活行（is_record_safe + get_record 不抛
+// 异常）、行内索引键仍等于本 key 的条目，则该条目属于另一个（已提交的）活行——
+// 是 other_live_owner，必须保留、不作为删除目标。真正的保护由方案 1 的精确删除
+// 保证：delete_entry(key, target_rid) 只摘本行条目，不会像 key-only 版本那样把
+// 活行条目一并删掉。
 // ============================================================
 static void delete_index_points_to(SmManager* sm_manager,
                                    const std::string& tab_name,
@@ -85,6 +93,7 @@ static void delete_index_points_to(SmManager* sm_manager,
                                    const Rid& target_rid) {
     if (!sm_manager->db_.is_table(tab_name)) return;
     TabMeta& tab = sm_manager->db_.get_table(tab_name);
+    auto* fh = sm_manager->fhs_.at(tab_name).get();
     for (auto& index : tab.indexes) {
         std::string ix_name = sm_manager->get_ix_manager()->get_index_name(tab_name, index.cols);
         auto it = sm_manager->ihs_.find(ix_name);
@@ -109,12 +118,46 @@ static void delete_index_points_to(SmManager* sm_manager,
                 break;
             }
         }
-        if (points_to_target) {
+        if (!points_to_target) continue;
+
+        // 方案 2：识别 other_live_owner（同 key 的其它活行索引项）。识别出来
+        // 即说明该 key 的索引项属于已提交活行，仅作保护记录（供诊断）；删除
+        // 动作本身仍只针对 target_rid 条目。
+        bool other_live_owner = false;
+        for (auto& r : rids) {
+            if (r.page_no == target_rid.page_no && r.slot_no == target_rid.slot_no) continue;
+            if (!is_record_safe(sm_manager->get_bpm(), fh, r)) continue;
             try {
-                ih->delete_entry(key.data(), nullptr);
+                auto other = fh->get_record(r, nullptr);
+                if (other == nullptr) continue;
+                bool same_key = true;
+                for (int i = 0; i < index.col_num; ++i) {
+                    if (memcmp(other->data + index.cols[i].offset,
+                               rec_data + index.cols[i].offset,
+                               index.cols[i].len) != 0) {
+                        same_key = false;
+                        break;
+                    }
+                }
+                if (same_key) {
+                    other_live_owner = true;
+                    break;
+                }
             } catch (...) {
-                // key 不存在：幂等跳过
+                // 读记录失败（slot 已删）：不构成活行 owner
             }
+        }
+
+        // 方案 1：按 (key, target_rid) 精确删除本行条目（幂等：不存在时返回 false）
+        try {
+            ih->delete_entry(key.data(), target_rid, nullptr);
+        } catch (...) {
+            // 条目不存在：幂等跳过
+        }
+        if (other_live_owner) {
+            std::cerr << "[Recovery] delete_index_points_to: key protected by other_live_owner"
+                      << " tab=" << tab_name << " rid=(" << target_rid.page_no << ","
+                      << target_rid.slot_no << ")" << std::endl;
         }
     }
 }
