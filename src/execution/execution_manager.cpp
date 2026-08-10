@@ -30,6 +30,10 @@ See the Mulan PSL v2 for more details. */
 #include <sstream>
 #include <set>
 #include <algorithm>
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/types.h>
+#include "errors.h"
 
 const char *help_info = "Supported SQL syntax:\n"
                    "  command ;\n"
@@ -54,6 +58,67 @@ const char *help_info = "Supported SQL syntax:\n"
                    "  {= | <> | < | > | <= | >=}\n"
                    "selector:\n"
                    "  {* | column [, column ...]}\n";
+
+// 对齐参考实现 publish_restart_offset：原子发布检查点恢复起点。
+// 先写临时文件并 fdatasync，再 rename 到正式名，最后 fsync 目录——
+// SIGKILL 崩溃不会留下半写的偏移（要么旧值完整、要么新值完整），
+// 恢复时读到的 db.log.ckpt 偏移恒为合法检查点边界。
+static void publish_restart_offset(int64_t checkpoint_offset) {
+    const std::string temporary = std::string(CHECKPOINT_META_NAME) + ".tmp";
+    const std::string payload = std::to_string(checkpoint_offset) + "\n";
+    int fd = ::open(temporary.c_str(), O_CREAT | O_TRUNC | O_WRONLY, 0644);
+    if (fd < 0) {
+        throw UnixError();
+    }
+    bool open_fd = true;
+    try {
+        size_t written = 0;
+        while (written < payload.size()) {
+            const ssize_t result = ::write(fd, payload.data() + written,
+                                           payload.size() - written);
+            if (result < 0 && errno == EINTR) {
+                continue;
+            }
+            if (result <= 0) {
+                throw UnixError();
+            }
+            written += static_cast<size_t>(result);
+        }
+        while (::fdatasync(fd) < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            throw UnixError();
+        }
+        if (::close(fd) < 0) {
+            open_fd = false;
+            throw UnixError();
+        }
+        open_fd = false;
+        if (::rename(temporary.c_str(), CHECKPOINT_META_NAME.c_str()) < 0) {
+            throw UnixError();
+        }
+        // fsync 目录，确保 rename 的目录项持久化
+        int dfd = ::open(".", O_RDONLY);
+        if (dfd >= 0) {
+            while (::fsync(dfd) < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                break;
+            }
+            ::close(dfd);
+        }
+    } catch (...) {
+        const int saved_errno = errno;
+        if (open_fd) {
+            ::close(fd);
+        }
+        ::unlink(temporary.c_str());
+        errno = saved_errno;
+        throw;
+    }
+}
 
 // 主要负责执行DDL语句
 void QlManager::run_mutli_query(std::shared_ptr<Plan> plan, Context *context){
@@ -161,14 +226,37 @@ void QlManager::run_cmd_utility(std::shared_ptr<Plan> plan, txn_id_t *txn_id, Co
             }
             case T_StaticCheckpoint:
             {
-                // 创建静态检查点（静态检查点要求无活跃事务，此处直接执行）
+                // 创建静态检查点（对齐参考实现 rmdb-guan-final_2）：
+                //   1) 当前会话若处于显式活跃事务中则拒绝（静态检查点要求无活跃事务）；
+                //   2) 请求 checkpoint 活跃事务 gate：冻结新事务 + 等待所有连接存量
+                //      事务排空。gate 独占期间无任何在途事务，WAL 前缀与落盘页面集合
+                //      严格一致；
+                //   3) 刷日志缓冲 → 写 CHECKPOINT 记录 → 刷全部脏页 → 原子发布恢复
+                //      起点偏移。
                 if (context->log_mgr_ != nullptr) {
+                    // 1) 拒绝显式活跃事务（checkpoint 语句自身的隐式事务是命令载体，
+                    //    不算活跃事务）
+                    if (context->txn_ != nullptr &&
+                        context->txn_->get_txn_mode() &&
+                        context->txn_->get_state() != TransactionState::COMMITTED &&
+                        context->txn_->get_state() != TransactionState::ABORTED) {
+                        throw RMDBError("static checkpoint requires no active transaction");
+                    }
+
+                    // 2) checkpoint 语句自身的隐式事务在 begin 时已持有 gate 共享锁：
+                    //    先释放自身共享锁，避免同一线程对独占 gate 自锁死锁；
+                    //    checkpoint 完成后重新获取，供语句自动提交使用。
+                    if (context->txn_ != nullptr) {
+                        context->txn_->release_checkpoint_guard();
+                    }
+
+                    auto ckpt_gate = txn_mgr_->request_checkpoint_gate();
+
                     // 独占屏障：与所有写执行器的共享屏障互斥。保证
                     // [刷日志缓冲 → 刷全部脏页 → 写 db.log.ckpt] 期间不存在
                     // "物理已改、WAL 尚未追加/尚未设页 LSN" 的在途写路径，
                     // flush_all_pages 落盘的每一页其 WAL 记录都已先在盘
-                    // （WAL-before-page；否则 SIGKILL 后恢复无法撤销未提交
-                    // 物理写 → post-crash COUNT 多行）。
+                    // （WAL-before-page）。gate 已保证无在途事务，此屏障双保险。
                     std::lock_guard<std::shared_mutex> ckpt_barrier(
                         context->log_mgr_->checkpoint_barrier());
 
@@ -179,16 +267,20 @@ void QlManager::run_cmd_utility(std::shared_ptr<Plan> plan, txn_id_t *txn_id, Co
                     // 恢复时 analyze 从错误偏移解析失败、丢日志。
                     int after_ckpt_offset = context->log_mgr_->write_checkpoint_log();
 
-                    // (4) 将所有缓冲池中的脏页刷入磁盘
+                    // (4) 将所有缓冲池中的脏页刷入磁盘（数据页 + 索引页 + 文件头 + db.meta）
                     sm_manager_->flush_all_pages();
 
-                    // (5) 把检查点日志之后的偏移写入重启文件（db.log.ckpt）
-                    //     恢复时从此偏移开始扫描，跳过 CHECKPOINT 记录本身后继续
-                    std::ofstream ckpt_file(CHECKPOINT_META_NAME, std::ios::trunc);
-                    if (ckpt_file.is_open()) {
-                        ckpt_file << after_ckpt_offset;
-                        ckpt_file.close();
-                    }
+                    // (5) 把检查点日志之后的偏移原子发布到重启文件（db.log.ckpt）。
+                    //     恢复时从此偏移开始扫描，跳过 CHECKPOINT 记录本身后继续。
+                    //     tmp+rename 原子发布：SIGKILL 不可能留下半写偏移。
+                    publish_restart_offset(after_ckpt_offset);
+
+                    // ckpt_gate 在此作用域末尾析构（释放独占 gate + 复位
+                    // checkpoint_requested_）。注意：绝不能在本作用域内重新获取
+                    // checkpoint_gate_ 的共享锁——同一线程对同一 shared_mutex
+                    // 先独占再共享会触发 EDEADLK。checkpoint 语句是隐式空事务，
+                    // 完成后无任何操作，语句级自动提交（commit 中
+                    // release_checkpoint_guard 为空操作），无需恢复 gate。
                 }
                 break;
             }

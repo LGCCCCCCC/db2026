@@ -17,6 +17,75 @@ See the Mulan PSL v2 for more details. */
 
 std::unordered_map<txn_id_t, Transaction *> TransactionManager::txn_map = {};
 
+// ===== checkpoint 活跃事务 gate（对齐参考实现 rmdb-guan-final_2）=====
+TransactionManager::CheckpointBarrierGuard::CheckpointBarrierGuard(
+    CheckpointBarrierGuard &&other) noexcept
+    : manager_(other.manager_), gate_(std::move(other.gate_)) {
+    other.manager_ = nullptr;
+}
+
+TransactionManager::CheckpointBarrierGuard &
+TransactionManager::CheckpointBarrierGuard::operator=(
+    CheckpointBarrierGuard &&other) noexcept {
+    if (this == &other) {
+        return *this;
+    }
+    reset();
+    manager_ = other.manager_;
+    gate_ = std::move(other.gate_);
+    other.manager_ = nullptr;
+    return *this;
+}
+
+TransactionManager::CheckpointBarrierGuard::~CheckpointBarrierGuard() {
+    reset();
+}
+
+void TransactionManager::CheckpointBarrierGuard::reset() noexcept {
+    if (manager_ == nullptr) {
+        return;
+    }
+    if (gate_.owns_lock()) {
+        gate_.unlock();
+    }
+    manager_->release_checkpoint_request();
+    manager_ = nullptr;
+}
+
+TransactionManager::CheckpointBarrierGuard
+TransactionManager::request_checkpoint_gate() {
+    {
+        std::unique_lock<std::mutex> request_lock(checkpoint_request_latch_);
+        checkpoint_request_cv_.wait(
+            request_lock, [this] { return !checkpoint_requested_; });
+        checkpoint_requested_ = true;
+    }
+
+    try {
+        return CheckpointBarrierGuard(
+            this, std::unique_lock<std::shared_mutex>(checkpoint_gate_));
+    } catch (...) {
+        release_checkpoint_request();
+        throw;
+    }
+}
+
+void TransactionManager::release_checkpoint_request() noexcept {
+    {
+        std::lock_guard<std::mutex> request_lock(checkpoint_request_latch_);
+        checkpoint_requested_ = false;
+    }
+    checkpoint_request_cv_.notify_all();
+}
+
+std::shared_lock<std::shared_mutex>
+TransactionManager::acquire_checkpoint_shared_guard() {
+    std::unique_lock<std::mutex> request_lock(checkpoint_request_latch_);
+    checkpoint_request_cv_.wait(
+        request_lock, [this] { return !checkpoint_requested_; });
+    return std::shared_lock<std::shared_mutex>(checkpoint_gate_);
+}
+
 TransactionManager::~TransactionManager() {
     // P3：后台维护线程收尾。置 stop 后 notify + join；线程只触碰 mvcc_manager_/
     // running_txns_（本类成员，析构体执行期间仍存活），join 返回后成员才被析构。
@@ -89,6 +158,17 @@ Transaction * TransactionManager::begin(Transaction* txn, LogManager* log_manage
         
         std::unique_lock<std::mutex> lock(latch_);
         txn_map[txn->get_transaction_id()] = txn;
+    }
+
+    // 对齐参考实现：checkpoint 请求标志检查与 gate 共享锁获取是同一原子入场操作。
+    // 一旦 checkpoint 请求屏障，本事务在 checkpoint_request_latch_ 临界区内等待
+    // checkpoint_requested_ 复位，期间新事务无法挤入，存量事务排空后 checkpoint
+    // 才取得独占 gate（无活跃事务窗口）。
+    {
+        std::unique_lock<std::mutex> request_lock(checkpoint_request_latch_);
+        checkpoint_request_cv_.wait(
+            request_lock, [this] { return !checkpoint_requested_; });
+        txn->acquire_checkpoint_guard(checkpoint_gate_);
     }
     
     // MVCC: 设置事务开始时间戳和活跃事务快照
@@ -234,6 +314,10 @@ void TransactionManager::commit(Transaction* txn, LogManager* log_manager) {
         log_manager->flush_and_sync();
     }
     txn->set_state(TransactionState::COMMITTED);
+
+    // 对齐参考实现：事务结束时释放 checkpoint gate 共享锁，
+    // 使等待排空的 checkpoint 能拿到独占锁继续推进。
+    txn->release_checkpoint_guard();
 }
 
 /**
@@ -443,4 +527,8 @@ void TransactionManager::abort(Transaction * txn, LogManager *log_manager) {
     
     // 7. 更新事务状态
     txn->set_state(TransactionState::ABORTED);
+
+    // 对齐参考实现：事务结束时释放 checkpoint gate 共享锁，
+    // 使等待排空的 checkpoint 能拿到独占锁继续推进。
+    txn->release_checkpoint_guard();
 }
