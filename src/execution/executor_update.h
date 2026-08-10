@@ -311,31 +311,22 @@ class UpdateExecutor : public AbstractExecutor {
                 context_->txn_->append_write_record(wr);
             }
 
-            // WAL-before-page 屏障：物理修改 → WAL 追加 → 设页 LSN 全段持共享锁，
-            // 与 STATIC_CHECKPOINT 的独占屏障互斥，杜绝并发检查点在 WAL 记录追加前
-            // 把携带新值的脏页落盘（SIGKILL 后该日志永久丢失、恢复无法撤销）。
-            const bool upd_wal = (context_ != nullptr && context_->log_mgr_ != nullptr &&
-                                  context_->txn_ != nullptr);
-            {
-                WriteBarrierGuard upd_barrier(upd_wal ? context_->log_mgr_ : nullptr);
+            // Update record（物理写；版本链已存在，并发读走版本链）
+            fh_->update_record(rid, new_rec.data, context_);
 
-                // Update record（物理写；版本链已存在，并发读走版本链）
-                fh_->update_record(rid, new_rec.data, context_);
-
-                // WAL: 物理修改后立即写 UPDATE 日志 + 设置页 LSN（WAL-before-page）。
-                // 必须在 SSI 检查/索引旧键删除之前：此后页已 unpin，若被 CHECKPOINT 的
-                // flush_all_pages 或页驱逐落盘，而日志尚未写入 WAL，恢复时该行无日志可
-                // 重放/撤销（COUNT 多行）。提前写日志后，SSI abort 的行回滚由事务级
-                // undo 幂等兜底。
-                if (upd_wal) {
-                    RmRecord old_rec_copy(*rec);
-                    UpdateLogRecord log_rec(context_->txn_->get_transaction_id(),
-                                           old_rec_copy, new_rec, rid, tab_name_);
-                    log_rec.prev_lsn_ = context_->txn_->get_prev_lsn();
-                    lsn_t lsn = context_->log_mgr_->add_log_to_buffer(&log_rec);
-                    context_->txn_->set_prev_lsn(lsn);
-                    sm_manager_->get_bpm()->set_page_lsn(PageId{fh_->GetFd(), rid.page_no}, lsn);
-                }
+            // WAL: 物理修改后立即写 UPDATE 日志 + 设置页 LSN（WAL-before-page）。
+            // 必须在 SSI 检查/索引旧键删除之前：此后页已 unpin，若被 CHECKPOINT 的
+            // flush_all_pages 或页驱逐落盘，而日志尚未写入 WAL，恢复时该行无日志可
+            // 重放/撤销（COUNT 多行）。提前写日志后，SSI abort 的行回滚由事务级
+            // undo 幂等兜底。
+            if (context_ != nullptr && context_->log_mgr_ != nullptr && context_->txn_ != nullptr) {
+                RmRecord old_rec_copy(*rec);
+                UpdateLogRecord log_rec(context_->txn_->get_transaction_id(),
+                                       old_rec_copy, new_rec, rid, tab_name_);
+                log_rec.prev_lsn_ = context_->txn_->get_prev_lsn();
+                lsn_t lsn = context_->log_mgr_->add_log_to_buffer(&log_rec);
+                context_->txn_->set_prev_lsn(lsn);
+                sm_manager_->get_bpm()->set_page_lsn(PageId{fh_->GetFd(), rid.page_no}, lsn);
             }
 
             // ---- 调试日志：district 物理写前后 d_next_o_id（RMDB_MVCC_DEBUG=1 启用）----

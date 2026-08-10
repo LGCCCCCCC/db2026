@@ -126,48 +126,38 @@ class DeleteExecutor : public AbstractExecutor {
                 context_->txn_->append_write_record(wr);
             }
             
-            // WAL-before-page 屏障：索引维护 → 物理删除 → WAL 追加 → 设页 LSN
-            // 全段持共享锁，与 STATIC_CHECKPOINT 的独占屏障互斥，杜绝并发检查点
-            // 在 DELETE 日志追加前把"已物理删除/已摘索引"的脏页落盘（SIGKILL 后
-            // 该日志永久丢失、恢复无法撤销未提交删除）。
-            const bool del_wal = (context_ != nullptr && context_->log_mgr_ != nullptr &&
-                                  context_->txn_ != nullptr);
-            {
-                WriteBarrierGuard del_barrier(del_wal ? context_->log_mgr_ : nullptr);
-
-                // Delete from index first
-                for (auto &index : tab_.indexes) {
-                    auto ih = sm_manager_->ihs_.at(sm_manager_->get_ix_manager()->get_index_name(tab_name_, index.cols)).get();
-                    char* key = new char[index.col_tot_len];
-                    int offset = 0;
-                    for (size_t i = 0; i < index.col_num; ++i) {
-                        memcpy(key + offset, rec->data + index.cols[i].offset, index.cols[i].len);
-                        offset += index.cols[i].len;
-                    }
-                    // P1：键级补漏登记（在摘除旧索引条目前调用）——按 (表, 该索引的旧键)
-                    // 登记本 rid，供 all_eq 点查对该键做 O(1) 命中探测后精确补漏
-                    // （物理行删除后，旧快照按该键点查仍需看到本行）。
-                    if (context_ != nullptr && context_->mvcc_mgr_ != nullptr && context_->txn_ != nullptr &&
-                        is_mvcc_level(context_->txn_->get_isolation_level())) {
-                        context_->mvcc_mgr_->register_deleted_key(tab_name_,
-                                                                  std::string(key, index.col_tot_len), rid);
-                    }
-                    ih->delete_entry(key, rid, context_->txn_);
-                    delete[] key;
+            // Delete from index first
+            for (auto &index : tab_.indexes) {
+                auto ih = sm_manager_->ihs_.at(sm_manager_->get_ix_manager()->get_index_name(tab_name_, index.cols)).get();
+                char* key = new char[index.col_tot_len];
+                int offset = 0;
+                for (size_t i = 0; i < index.col_num; ++i) {
+                    memcpy(key + offset, rec->data + index.cols[i].offset, index.cols[i].len);
+                    offset += index.cols[i].len;
                 }
-                
-                // Delete from record file
-                fh_->delete_record(rid, context_);
-                
-                // WAL: 写DELETE日志（commit时统一刷盘）
-                if (del_wal) {
-                    DeleteLogRecord log_rec(context_->txn_->get_transaction_id(), *rec, rid, tab_name_);
-                    log_rec.prev_lsn_ = context_->txn_->get_prev_lsn();
-                    lsn_t lsn = context_->log_mgr_->add_log_to_buffer(&log_rec);
-                    context_->txn_->set_prev_lsn(lsn);
-                    // B2-2：记录页最近修改的 WAL LSN，驱逐该脏页时按页精确刷日志段
-                    sm_manager_->get_bpm()->set_page_lsn(PageId{fh_->GetFd(), rid.page_no}, lsn);
+                // P1：键级补漏登记（在摘除旧索引条目前调用）——按 (表, 该索引的旧键)
+                // 登记本 rid，供 all_eq 点查对该键做 O(1) 命中探测后精确补漏
+                // （物理行删除后，旧快照按该键点查仍需看到本行）。
+                if (context_ != nullptr && context_->mvcc_mgr_ != nullptr && context_->txn_ != nullptr &&
+                    is_mvcc_level(context_->txn_->get_isolation_level())) {
+                    context_->mvcc_mgr_->register_deleted_key(tab_name_,
+                                                              std::string(key, index.col_tot_len), rid);
                 }
+                ih->delete_entry(key, rid, context_->txn_);
+                delete[] key;
+            }
+            
+            // Delete from record file
+            fh_->delete_record(rid, context_);
+            
+            // WAL: 写DELETE日志（commit时统一刷盘）
+            if (context_->log_mgr_ != nullptr && context_->txn_ != nullptr) {
+                DeleteLogRecord log_rec(context_->txn_->get_transaction_id(), *rec, rid, tab_name_);
+                log_rec.prev_lsn_ = context_->txn_->get_prev_lsn();
+                lsn_t lsn = context_->log_mgr_->add_log_to_buffer(&log_rec);
+                context_->txn_->set_prev_lsn(lsn);
+                // B2-2：记录页最近修改的 WAL LSN，驱逐该脏页时按页精确刷日志段
+                sm_manager_->get_bpm()->set_page_lsn(PageId{fh_->GetFd(), rid.page_no}, lsn);
             }
         }
         return nullptr;

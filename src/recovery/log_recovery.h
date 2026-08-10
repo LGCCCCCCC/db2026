@@ -78,12 +78,6 @@ private:
     // UPDATE，当前物理值必属已提交事务，恢复 old_value 会误回滚已提交的写入。
     void collect_committed_update_offsets();
 
-    // 全量扫描整个 WAL，对每个 rid 记录按日志序递增的 INSERT 历史（offset + 事务是否已提交）。
-    // undo DELETE 在原 slot 被后来的已提交 INSERT 复用时，据此判定被删记录是否由已提交事务
-    // 插入：若是则恢复到新空闲 slot（否则跳过）。纯 key 表字节相同，memcmp 无法区分归属，
-    // 必须按日志序判定"插入被删记录的那条 INSERT 是否来自已提交事务"。
-    void collect_rid_insert_history();
-
     LogBuffer buffer_;
     DiskManager* disk_manager_;
     BufferPoolManager* buffer_pool_manager_;
@@ -118,8 +112,4 @@ private:
     // undo UPDATE 据此跳过"本日志之后已有已提交更新"的恢复（已提交后来者优先），
     // 防止字节相同的已提交写入被已 abort 事务的撤销误回滚。
     std::map<std::tuple<int, int, int>, int> committed_update_last_offset_;
-
-    // 全量 WAL 扫描结果：rid(fd,page,slot) → 按日志序递增的 (INSERT 日志偏移, 事务是否已提交)。
-    // undo DELETE 的原 slot 复用判定依据（见 collect_rid_insert_history / undo DELETE 分支）。
-    std::map<std::tuple<int, int, int>, std::vector<std::pair<int, bool>>> rid_insert_history_;
 };

@@ -69,15 +69,7 @@ public:
         // 登记），消除停摆窗口。线程只触碰 mvcc_manager_/running_txns_（本类
         // 成员），析构时 stop+join 后才析构成员，生命周期安全。
         maintenance_stop_ = false;
-        // 实验开关：RMDB_NO_MAINTENANCE=1 时不起后台维护线程（A/B 对比用，
-        // 默认开启维护线程）。关线程后 GC/sweep 退化为仅依赖 commit 路径水位
-        // 推进的惰性剪枝，无 force 收敛 —— 仅用于量化后台线程的 CPU/锁开销。
-        const char *no_maint = std::getenv("RMDB_NO_MAINTENANCE");
-        if (no_maint != nullptr && no_maint[0] == '1') {
-            maintenance_disabled_ = true;
-        } else {
-            maintenance_thread_ = std::thread(&TransactionManager::maintenance_loop, this);
-        }
+        maintenance_thread_ = std::thread(&TransactionManager::maintenance_loop, this);
     }
     
     ~TransactionManager();
@@ -215,5 +207,4 @@ private:
     std::condition_variable maintenance_cv_;
     bool maintenance_stop_{false};          // 析构时置位，通知线程退出
     bool maintenance_kick_{false};          // commit 路径的非阻塞唤醒信号（与 5ms tick 合流）
-    bool maintenance_disabled_{false};      // RMDB_NO_MAINTENANCE=1 时置位（A/B 对比）
 };

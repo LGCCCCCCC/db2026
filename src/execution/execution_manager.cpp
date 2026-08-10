@@ -163,15 +163,6 @@ void QlManager::run_cmd_utility(std::shared_ptr<Plan> plan, txn_id_t *txn_id, Co
             {
                 // 创建静态检查点（静态检查点要求无活跃事务，此处直接执行）
                 if (context->log_mgr_ != nullptr) {
-                    // 独占屏障：与所有写执行器的共享屏障互斥。保证
-                    // [刷日志缓冲 → 刷全部脏页 → 写 db.log.ckpt] 期间不存在
-                    // "物理已改、WAL 尚未追加/尚未设页 LSN" 的在途写路径，
-                    // flush_all_pages 落盘的每一页其 WAL 记录都已先在盘
-                    // （WAL-before-page；否则 SIGKILL 后恢复无法撤销未提交
-                    // 物理写 → post-crash COUNT 多行）。
-                    std::lock_guard<std::shared_mutex> ckpt_barrier(
-                        context->log_mgr_->checkpoint_barrier());
-
                     // (1)(2)(3) 原子完成：刷日志缓冲 → 记录 CHECKPOINT 写入前偏移
                     // → 写入并刷盘 CHECKPOINT 记录，返回检查点之后的偏移（恢复起点）。
                     // 必须整体持日志锁：否则并发事务在"读偏移"与"写 CHECKPOINT 记录"

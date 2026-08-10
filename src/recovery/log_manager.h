@@ -17,7 +17,6 @@ See the Mulan PSL v2 for more details. */
 #include <atomic>
 #include <condition_variable>
 #include <exception>
-#include <shared_mutex>
 #include "log_defs.h"
 #include "common/config.h"
 #include "record/rm_defs.h"
@@ -492,15 +491,6 @@ public:
         return disk_manager_->get_log_file_size() + static_cast<int>(pending_buffer_.size());
     }
 
-    // ===== 写路径 / 检查点 屏障（修复 WAL-before-page 竞态）=====
-    // 写执行器在 [物理写 → WAL 追加 → 设页 LSN] 期间持共享锁；静态检查点在
-    // [刷日志缓冲 → 刷全部脏页 → 写 db.log.ckpt] 期间持独占锁。二者互斥，
-    // 杜绝"脏页先落盘而对应 WAL 记录尚未追加"的窗口——SIGKILL 后恢复看不到
-    // 该日志、无法撤销未提交物理写（post-crash COUNT 多行的根因）。
-    void lock_write_barrier_shared() { write_barrier_.lock_shared(); }
-    void unlock_write_barrier_shared() { write_barrier_.unlock_shared(); }
-    std::shared_mutex& checkpoint_barrier() { return write_barrier_; }
-
 private:
     // 后台 writer 主循环：等待刷盘请求（含组提交等待窗），交换双缓冲后在【锁外】
     // 执行 write_log + sync_log，更新 persist_lsn_ 并唤醒所有等待者（对齐
@@ -531,32 +521,4 @@ private:
     lsn_t requested_lsn_ = INVALID_LSN;      // 请求方要求持久化的最高 LSN（<= 则已满足）
     size_t group_waiter_count_ = 0;          // 等待本次组提交的提交线程数（凑够即刷）
     bool immediate_flush_requested_ = false; // WAL-before-page 等场景：绕过等待窗立即刷
-    // 写路径 vs 检查点屏障（见上方 lock_write_barrier_shared / checkpoint_barrier）
-    std::shared_mutex write_barrier_;
-};
-
-/**
- * 写路径屏障守卫（RAII）
- * 构造时若传入非空 LogManager 则获取共享屏障锁，析构时释放。写执行器用它在
- * [物理写 → WAL 追加 → 设页 LSN] 全段保持与 STATIC_CHECKPOINT 独占屏障互斥；
- * 多个写事务之间共享锁可并发，不牺牲写并发度。允许传入 nullptr（非事务 /
- * 无日志路径静默跳过）。
- */
-class WriteBarrierGuard {
-public:
-    explicit WriteBarrierGuard(LogManager* mgr) : mgr_(mgr) {
-        if (mgr_ != nullptr) {
-            mgr_->lock_write_barrier_shared();
-        }
-    }
-    ~WriteBarrierGuard() {
-        if (mgr_ != nullptr) {
-            mgr_->unlock_write_barrier_shared();
-        }
-    }
-    WriteBarrierGuard(const WriteBarrierGuard&) = delete;
-    WriteBarrierGuard& operator=(const WriteBarrierGuard&) = delete;
-
-private:
-    LogManager* mgr_;
 }; 

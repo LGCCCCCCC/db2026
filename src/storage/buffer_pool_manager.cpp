@@ -103,18 +103,15 @@ Page* BufferPoolManager::fetch_page(PageId page_id) {
         Page *page = &pages_[frame_id];
         PageId old_page_id = page->get_page_id();
 
-        // 3.1 空闲帧：无旧映射，直接初始化 + 读盘 + 发布。
-        // 锁序必须与全局一致（shard → frame）：原先此处 frame → shard 与
-        // unpin/flush/set_page_lsn/delete_page 的 shard → frame 构成反向锁序，
-        // TSan 已报 lock-order-inversion（潜在死锁），并发下可致整机挂起。
+        // 3.1 空闲帧：无旧映射，直接初始化 + 读盘 + 发布
         if (old_page_id.page_no == INVALID_PAGE_ID) {
-            std::scoped_lock shard_lock{page_table_latch_for(page_id)};
             std::scoped_lock frame_lock{frame_latches_[frame_id]};
             page->reset_memory();
             page->id_ = page_id;
             page->is_dirty_ = false;
             page->pin_count_ = 1;
             disk_manager_->read_page(page_id.fd, page_id.page_no, page->get_data(), PAGE_SIZE);
+            std::scoped_lock shard_lock{page_table_latch_for(page_id)};
             page_table_for(page_id)[page_id] = frame_id;
             return page;
         }
@@ -289,11 +286,6 @@ Page* BufferPoolManager::new_page(PageId* page_id) {
         page_id->page_no = disk_manager_->allocate_page(page_id->fd);
 
         {
-            // 锁序统一为 shard → frame（与 unpin/flush/set_page_lsn/delete_page
-            // 一致）。原先此处 frame → shard 构成与全局相反的顺序，TSan 报
-            // lock-order-inversion：new_page 持 frame 等 shard、unpin 持 shard
-            // 等 frame 可形成死锁环，表现为批次 60s 超时（官方 StockLevel FAIL）。
-            std::scoped_lock shard_lock{page_table_latch_for(*page_id)};
             std::scoped_lock frame_lock{frame_latches_[frame_id]};
             if (need_flush) {
                 if (log_manager_ != nullptr) {
@@ -306,6 +298,7 @@ Page* BufferPoolManager::new_page(PageId* page_id) {
             page->id_ = *page_id;
             page->is_dirty_ = false;
             page->pin_count_ = 1;
+            std::scoped_lock shard_lock{page_table_latch_for(*page_id)};
             page_table_for(*page_id)[*page_id] = frame_id;
         }
         return page;
