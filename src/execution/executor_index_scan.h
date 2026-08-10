@@ -50,6 +50,21 @@ class IndexScanExecutor : public AbstractExecutor {
     bool already_begin_{false};
     bool is_end_{false};
 
+    // 本次范围扫描的键字节区间（set_remaining_all_min/max 填充极值后的完整索引键，
+    // 与 B+ 树键格式一致），供 build_extra_records 把补充扫描收敛到扫描键范围：
+    //   range_has_lower_/range_has_upper_：边界是否存在（非 leaf_begin/leaf_end）。
+    //     注意即使无范围条件，等值前缀也把扫描边界确定在 min/max 填充键上，
+    //     故以"是否走了 bound 计算"判定边界存在。
+    //   range_lower_exclusive_/range_upper_exclusive_：OP_GT / OP_LT 严格边界。
+    // 消除"表级未稳定集合非空 ⇒ 每个范围扫描迭代 O(全表未稳定行)"的正反馈
+    // （60s 超时的直接成因）。
+    bool range_has_lower_{false};
+    bool range_has_upper_{false};
+    bool range_lower_exclusive_{false};
+    bool range_upper_exclusive_{false};
+    std::string range_lower_key_;
+    std::string range_upper_key_;
+
     // MVCC 补充扫描：物理/索引上已不存在（被并发事务删除并从索引摘除）、
     // 但对当前事务快照仍可见的记录。索引扫描只遍历 B+ 树，无法看到这些记录，
     // 需要像顺序扫描一样从 MvccManager 补回，否则会违反快照隔离（漏读）。
@@ -278,16 +293,32 @@ class IndexScanExecutor : public AbstractExecutor {
         if (context_ == nullptr || context_->mvcc_mgr_ == nullptr || context_->txn_ == nullptr) return;
         if (!is_mvcc_level(context_->txn_->get_isolation_level())) return;
 
-        // 无未稳定集合 ⇒ 补充扫描必为空集：table_has_unsettled_entries 为 false
-        // 保证本表无"被并发删除/改键但对当前快照仍可见"的行（dirty_rids_/
-        // deleted_rids_ 均为空）⇒ 索引对当前快照完全权威，补充扫描必为空集，直接
-        // 返回。对 all_eq 点查（其 fallback 在主候选路径内按键级精确补漏）与范围
-        // 扫描（OrderStatus 的 ORDER BY 明细、COUNT 范围条件均在此列）都成立 ——
-        // 消除只读查询在 warmup 并发写大时每次 O(全表脏行集合) 的补充扫描（60s
-        // 超时的直接成因）。
-        // 语义等价性：beginTuple 时刻集合为空 ⇒ 此刻构建补充也必为空；与 beginTuple
+        // 【范围收敛（60s 超时修复）】本次扫描有界时，用"扫描键区间内未稳定登记"
+        // 做精确短路：deleted_key_rids_/moved_key_rids_ 按 B+ 树完整键字节登记，
+        // 键区间内无任何删除/改键登记 ⇒ 补充扫描必为空集（索引对当前快照权威），
+        // 直接返回。消除"表级集合非空 ⇒ 每次范围扫描迭代 O(全表未稳定行)"的正反馈
+        // 放大（warmup 并发写大时，order_line 只需第一个 Delivery DELETE 就把表级
+        // 门控永久置真，随后每个 StockLevel 范围扫描都付整表补漏成本 —— 60s 超时
+        // 的直接成因）。
+        // 语义等价性：行在索引中的位置只由索引键决定，扫描键区间外的行本就被扫描
+        // 谓词过滤；键区间过滤只裁剪"必不产出"的候选，不改变可见性结果集。与 beginTuple
         // 同时发生的并发删/改，无论是否走本门控都存在相同竞速窗口，行为等价。
-        if (!context_->mvcc_mgr_->table_has_unsettled_entries(tab_name_)) {
+        KeyRangeFilter range_filter;
+        range_filter.has_lower = range_has_lower_;
+        range_filter.has_upper = range_has_upper_;
+        range_filter.lower_exclusive = range_lower_exclusive_;
+        range_filter.upper_exclusive = range_upper_exclusive_;
+        range_filter.lower_key = range_lower_key_;
+        range_filter.upper_key = range_upper_key_;
+        const bool range_bounded = range_filter.bounded();
+        if (range_bounded) {
+            // 有界扫描：键区间精确短路（含 moved-key 登记；TPC-C 下索引列从不被
+            // UPDATE/DELETE，各键登记恒为空 → 每次范围扫描在这里短路）
+            if (!context_->mvcc_mgr_->has_unsettled_in_key_range(tab_name_, range_filter)) {
+                return;
+            }
+        } else if (!context_->mvcc_mgr_->table_has_unsettled_entries(tab_name_)) {
+            // 无界扫描：原全表门控（本表无任何未稳定集合 ⇒ 索引权威，补漏必为空）
             return;
         }
 
@@ -301,14 +332,29 @@ class IndexScanExecutor : public AbstractExecutor {
                 return eval_conds_on_record(data, cols_ref, conds_ref);
             };
 
-        // 1. 物理不存在但快照可见的记录（被并发 DELETE 的）
-        auto absent_recs = context_->mvcc_mgr_->get_visible_absent_records(
-            tab_name_,
-            context_->txn_->get_transaction_id(),
-            context_->txn_->get_start_ts(),
-            context_->txn_->get_active_at_begin(),
-            [this](const Rid& r) { return fh_->is_record(r); },
-            rec_matcher);
+        // 1. 物理不存在但快照可见的记录（被并发 DELETE 的）。
+        //    有界扫描：只补"扫描键区间内"的删除行（deleted_key_rids_ 键区间迭代），
+        //    迭代量从 O(全表删除行) 降到 O(扫描键区间内删除行)。
+        auto is_present = [this](const Rid& r) { return fh_->is_record(r); };
+        std::vector<std::pair<Rid, RmRecord>> absent_recs;
+        if (range_bounded) {
+            absent_recs = context_->mvcc_mgr_->get_visible_absent_records_in_range(
+                tab_name_,
+                context_->txn_->get_transaction_id(),
+                context_->txn_->get_start_ts(),
+                context_->txn_->get_active_at_begin(),
+                range_filter,
+                is_present,
+                rec_matcher);
+        } else {
+            absent_recs = context_->mvcc_mgr_->get_visible_absent_records(
+                tab_name_,
+                context_->txn_->get_transaction_id(),
+                context_->txn_->get_start_ts(),
+                context_->txn_->get_active_at_begin(),
+                is_present,
+                rec_matcher);
+        }
         for (auto& pr : absent_recs) {
             if (conds_.empty() || cmp_conds(&pr.second, conds_)) {
                 extra_recs_.push_back(std::move(pr));
@@ -346,15 +392,44 @@ class IndexScanExecutor : public AbstractExecutor {
             }
             return false;
         };
+        // 修改 4（防御）：判定可见版本的索引键是否落在本次扫描键区间内。
+        // 把可见版本的索引列字节拼成完整索引键（与 B+ 树键格式一致），再交给
+        // KeyRangeFilter::in_range 做边界判定。只用于有界 moved 补漏的候选裁剪
+        // （一行连续改键时，经中间键登记收集到的候选其可见版本键可能在区间外）。
+        auto visible_key_in_range = [this, &range_filter](const char* data) -> bool {
+            std::string key;
+            key.reserve(index_meta_.col_tot_len);
+            for (const auto& icol : index_meta_.cols) {
+                const ColMeta* tc = nullptr;
+                for (const auto& c : cols_) { if (c.name == icol.name) { tc = &c; break; } }
+                if (tc == nullptr) continue;
+                key.append(data + tc->offset, tc->len);
+            }
+            return range_filter.in_range(key);
+        };
         std::vector<std::pair<Rid, RmRecord>> updated_recs;
-        if (!query_index_cols.empty()) {
+        if (range_bounded) {
+            // 有界扫描：只补"旧键在扫描键区间内"的改键行（moved_key_rids_ 键区间
+            // 迭代，按旧键登记）。key_differs 过滤"键未移动"（索引流按可见键仍可
+            // 定位）的行；TPC-C 下索引列从不被 UPDATE，该集合恒空，贡献为零。
+            updated_recs = context_->mvcc_mgr_->get_visible_moved_records_in_range(
+                tab_name_,
+                context_->txn_->get_transaction_id(),
+                context_->txn_->get_start_ts(),
+                context_->txn_->get_active_at_begin(),
+                range_filter,
+                is_present,
+                rec_matcher,
+                key_differs_lambda,
+                visible_key_in_range);
+        } else if (!query_index_cols.empty()) {
             updated_recs = context_->mvcc_mgr_->get_visible_changed_key_records(
                 tab_name_,
                 context_->txn_->get_transaction_id(),
                 context_->txn_->get_start_ts(),
                 context_->txn_->get_active_at_begin(),
                 query_index_cols,
-                [this](const Rid& r) { return fh_->is_record(r); },
+                is_present,
                 rec_matcher,
                 key_differs_lambda);
         } else {
@@ -364,7 +439,7 @@ class IndexScanExecutor : public AbstractExecutor {
                 context_->txn_->get_transaction_id(),
                 context_->txn_->get_start_ts(),
                 context_->txn_->get_active_at_begin(),
-                [this](const Rid& r) { return fh_->is_record(r); },
+                is_present,
                 [this](const Rid& r) -> std::unique_ptr<RmRecord> {
                     try { return fh_->get_record(r, nullptr); } catch (...) { return nullptr; }
                 },
@@ -831,6 +906,16 @@ class IndexScanExecutor : public AbstractExecutor {
             upper_ = ih_->upper_bound(upper_key);
         }
         
+        // 保存本次扫描的键字节区间（填充极值后），供 build_extra_records 做键区间
+        // 收敛的补充扫描。边界存在性以"是否走了 bound 计算"判定：等值前缀（无范围
+        // 条件）时 lower_/upper_ 仍由 min/max 填充键确定，属于有界扫描。
+        range_has_lower_ = !(lower_key_len == 0 && !has_lower);
+        range_has_upper_ = !(upper_key_len == 0 && !has_upper);
+        range_lower_exclusive_ = (lower_op == OP_GT);
+        range_upper_exclusive_ = (upper_op == OP_LT);
+        range_lower_key_.assign(lower_key, index_meta_.col_tot_len);
+        range_upper_key_.assign(upper_key, index_meta_.col_tot_len);
+
         delete[] lower_key;
         delete[] upper_key;
 

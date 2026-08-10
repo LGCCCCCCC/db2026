@@ -92,6 +92,40 @@ struct RidCompare {
     }
 };
 
+// 索引扫描的键区间过滤器：把 MVCC 补充扫描收敛到本次扫描的键字节区间，
+// 消除"表级未稳定集合非空 ⇒ 每次范围扫描都迭代 O(全表未稳定行)"的正反馈
+// （60s 超时的直接成因）。
+// lower_key / upper_key 为【填充极值后的完整索引键字节】（与 B+ 树键格式一致，
+// 即 beginTuple 中 set_remaining_all_min/max 之后的 lower_key/upper_key）；
+// lower_exclusive / upper_exclusive 对应 OP_GT / OP_LT（严格边界）。
+// in_range() 的字节比较语义与 IxScan[lower_, upper_) 的键范围完全一致：
+//   - OP_GE：lower_key 尾列填极小值，"K >= lower_key" ⟺ 首各列前缀 >= 条件值；
+//   - OP_GT：lower_key 尾列填极大值，"K > lower_key"  ⟺ 范围列严格大于；
+//   - OP_LT / OP_LE 同理。等值前缀（无范围条件）时边界仍存在（min/max 填充键）。
+struct KeyRangeFilter {
+    bool has_lower = false;
+    bool lower_exclusive = false;
+    std::string lower_key;
+    bool has_upper = false;
+    bool upper_exclusive = false;
+    std::string upper_key;
+
+    bool bounded() const { return has_lower || has_upper; }
+
+    // key 字节是否落在扫描区间内（语义 = IxScan 的键范围）
+    bool in_range(const std::string& key) const {
+        if (has_lower) {
+            int c = key.compare(lower_key);
+            if (lower_exclusive ? (c <= 0) : (c < 0)) return false;
+        }
+        if (has_upper) {
+            int c = key.compare(upper_key);
+            if (upper_exclusive ? (c >= 0) : (c > 0)) return false;
+        }
+        return true;
+    }
+};
+
 class MvccManager {
 public:
     static constexpr size_t kVersionShardCount = 64;   // B3-1 分片数
@@ -2036,6 +2070,198 @@ public:
         for (auto& [rid, mvcc_rec] : candidates) {
             if (!is_present(rid)) continue;
             result.emplace_back(rid, std::move(mvcc_rec));
+        }
+        return result;
+    }
+
+    // ---- 键区间收敛：范围扫描的补充扫描按"扫描键字节区间"精确短路与补漏 ----
+    // 动机：deleted_rids_ / dirty_rids_ 是表级集合，范围扫描在表级集合非空时每次
+    // 都迭代 O(全表未稳定行)（warmup 并发写大时正反馈放大 → 60s 超时）。而键级
+    // 登记（deleted_key_rids_ / moved_key_rids_）按 B+ 树完整键字节精确登记，配合
+    // 扫描的键区间即可把补漏收敛到 O(扫描键区间内的未稳定行)。
+    // 正确性：行在索引中的位置只由索引键决定；扫描键区间外的行本就被扫描谓词
+    // 过滤，键区间过滤只裁剪"必不产出"的候选，不改变可见性结果集。
+
+    // 扫描键区间内是否存在未稳定登记（删除/改键）。
+    // 返回 false ⇒ 本次范围扫描的补充扫描必为空集（索引对当前快照权威）。
+    // 迭代使用 std::map 的 lower_bound/upper_bound，复杂度 O(log N + 命中数)。
+    bool has_unsettled_in_key_range(const std::string& tab_name,
+                                    const KeyRangeFilter& filter) {
+        for (auto& shard : shards_) {
+            std::lock_guard<std::mutex> lock(shard.latch);
+            auto tit = shard.deleted_key_rids.find(tab_name);
+            if (tit != shard.deleted_key_rids.end()) {
+                auto it = tit->second.begin();
+                if (filter.has_lower) {
+                    it = filter.lower_exclusive ? tit->second.upper_bound(filter.lower_key)
+                                                : tit->second.lower_bound(filter.lower_key);
+                }
+                for (; it != tit->second.end(); ++it) {
+                    if (filter.has_upper) {
+                        int c = it->first.compare(filter.upper_key);
+                        if (filter.upper_exclusive ? (c >= 0) : (c > 0)) break;
+                    }
+                    if (!it->second.empty()) return true;
+                }
+            }
+            auto mit = shard.moved_key_rids.find(tab_name);
+            if (mit != shard.moved_key_rids.end()) {
+                auto it = mit->second.begin();
+                if (filter.has_lower) {
+                    it = filter.lower_exclusive ? mit->second.upper_bound(filter.lower_key)
+                                                : mit->second.lower_bound(filter.lower_key);
+                }
+                for (; it != mit->second.end(); ++it) {
+                    if (filter.has_upper) {
+                        int c = it->first.compare(filter.upper_key);
+                        if (filter.upper_exclusive ? (c >= 0) : (c > 0)) break;
+                    }
+                    if (!it->second.empty()) return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    // 范围扫描版 absent 补漏：只扫描"键区间内"的删除登记（deleted_key_rids_），
+    // 语义 = get_visible_absent_records 的键区间特化。三阶段与 probe_deleted_key_records
+    // 一致：按键分片锁复制键区间内 rid → 逐 rid 持版本链分片锁算可见性 + 谓词过滤
+    // （锁已释放，锁序安全）→ 锁外 is_present 过滤物理已存在的行（索引流已覆盖）。
+    std::vector<std::pair<Rid, RmRecord>> get_visible_absent_records_in_range(
+            const std::string& tab_name, txn_id_t txn_id,
+            timestamp_t start_ts, const std::set<txn_id_t>& active_at_begin,
+            const KeyRangeFilter& filter,
+            const std::function<bool(const Rid&)>& is_present,
+            const std::function<bool(const char*)>& rec_matcher = {}) {
+        // 阶段 0：按键分片锁收集键区间内登记的全部 rid（去重；锁内不做 I/O/可见性）
+        std::vector<Rid> probe_rids;
+        {
+            std::set<Rid, RidCompare> seen;
+            for (auto& shard : shards_) {
+                std::lock_guard<std::mutex> lock(shard.latch);
+                auto tit = shard.deleted_key_rids.find(tab_name);
+                if (tit == shard.deleted_key_rids.end()) continue;
+                auto it = tit->second.begin();
+                if (filter.has_lower) {
+                    it = filter.lower_exclusive ? tit->second.upper_bound(filter.lower_key)
+                                                : tit->second.lower_bound(filter.lower_key);
+                }
+                for (; it != tit->second.end(); ++it) {
+                    if (filter.has_upper) {
+                        int c = it->first.compare(filter.upper_key);
+                        if (filter.upper_exclusive ? (c >= 0) : (c > 0)) break;
+                    }
+                    for (const Rid& rid : it->second) {
+                        if (seen.insert(rid).second) probe_rids.push_back(rid);
+                    }
+                }
+            }
+        }
+        // 阶段 1：逐 rid 持版本链分片锁算可见性（键分片锁已释放，可安全取 rid 分片锁）
+        std::vector<std::pair<Rid, RmRecord>> candidates;
+        for (const Rid& rid : probe_rids) {
+            std::unique_ptr<RmRecord> rec;
+            int vis;
+            {
+                auto& vshard = shards_[shard_for(tab_name, rid)];
+                std::lock_guard<std::mutex> lock(vshard.latch);
+                auto tit = vshard.store.find(tab_name);
+                if (tit == vshard.store.end()) continue;
+                auto rit = tit->second.find(rid);
+                if (rit == tit->second.end() || rit->second.empty()) continue;
+                vis = compute_visible_nolock(rit->second, txn_id, start_ts, active_at_begin, rec);
+            }
+            if (vis != 1 || rec == nullptr) continue;
+            if (rec_matcher && !rec_matcher(rec->data)) continue;
+            candidates.emplace_back(rid, *rec);
+        }
+        // 阶段 2：锁外过滤物理已存在的 rid（普通索引流已覆盖）
+        std::vector<std::pair<Rid, RmRecord>> result;
+        for (auto& pr : candidates) {
+            if (is_present(pr.first)) continue;
+            result.emplace_back(pr.first, std::move(pr.second));
+        }
+        return result;
+    }
+
+    // 范围扫描版 moved-key 补漏：只扫描"键区间内"的改键登记（moved_key_rids_，
+    // 按旧键字节登记），语义 = probe_moved_key_records 的键区间特化。key_differs
+    // 比较"可见版本键 vs 链尾版本键"：键相同 → 索引流按可见键仍可定位，跳过。
+    // visible_key_in_range（修改 4，防御性）：对已算出的可见版本，若其索引键不在
+    // 扫描键区间内则直接跳过 —— 行在索引中的位置只由索引键决定，区间外必不产出。
+    // 场景：一行连续改键 A→B→C，moved_key_rids 按旧键登记 (A) 与 (B)；扫描覆盖 B
+    // 区间时经 (B) 收集到本行，但旧快照的可见版本键为 A（区间外），应裁剪掉
+    // （省去谓词求值与阶段 2 的 is_present I/O）。absent 补漏不适用本过滤：
+    // deleted_key_rids 登记的键就是行删除时的当前键，可见版本键与登记键恒相同，
+    // 过滤是必然不触发的死逻辑，故不引入。
+    std::vector<std::pair<Rid, RmRecord>> get_visible_moved_records_in_range(
+            const std::string& tab_name, txn_id_t txn_id,
+            timestamp_t start_ts, const std::set<txn_id_t>& active_at_begin,
+            const KeyRangeFilter& filter,
+            const std::function<bool(const Rid&)>& is_present,
+            const std::function<bool(const char*)>& rec_matcher = {},
+            const std::function<bool(const char*, const char*)>& key_differs = {},
+            const std::function<bool(const char*)>& visible_key_in_range = {}) {
+        // 阶段 0：按键分片锁收集键区间内登记的全部 rid（去重）
+        std::vector<Rid> probe_rids;
+        {
+            std::set<Rid, RidCompare> seen;
+            for (auto& shard : shards_) {
+                std::lock_guard<std::mutex> lock(shard.latch);
+                auto tit = shard.moved_key_rids.find(tab_name);
+                if (tit == shard.moved_key_rids.end()) continue;
+                auto it = tit->second.begin();
+                if (filter.has_lower) {
+                    it = filter.lower_exclusive ? tit->second.upper_bound(filter.lower_key)
+                                                : tit->second.lower_bound(filter.lower_key);
+                }
+                for (; it != tit->second.end(); ++it) {
+                    if (filter.has_upper) {
+                        int c = it->first.compare(filter.upper_key);
+                        if (filter.upper_exclusive ? (c >= 0) : (c > 0)) break;
+                    }
+                    for (const Rid& rid : it->second) {
+                        if (seen.insert(rid).second) probe_rids.push_back(rid);
+                    }
+                }
+            }
+        }
+        struct MovedCandidate {
+            Rid rid;
+            RmRecord rec;
+            bool tail_deleted;
+        };
+        std::vector<MovedCandidate> candidates;
+        for (const Rid& rid : probe_rids) {
+            std::unique_ptr<RmRecord> rec;
+            int vis;
+            bool tail_deleted = false;
+            {
+                auto& vshard = shards_[shard_for(tab_name, rid)];
+                std::lock_guard<std::mutex> lock(vshard.latch);
+                auto tit = vshard.store.find(tab_name);
+                if (tit == vshard.store.end()) continue;
+                auto rit = tit->second.find(rid);
+                if (rit == tit->second.end() || rit->second.empty()) continue;
+                vis = compute_visible_nolock(rit->second, txn_id, start_ts, active_at_begin, rec);
+                const auto& latest = rit->second.back();
+                tail_deleted = (latest.deleted_by != INVALID_TXN_ID);
+                if (vis == 1 && rec != nullptr && !tail_deleted && key_differs &&
+                    !key_differs(rec->data, latest.data.data)) {
+                    continue;  // 键未移动：索引流按可见键仍可定位，无需补漏
+                }
+            }
+            if (vis != 1 || rec == nullptr) continue;
+            // 修改 4（防御）：可见版本的索引键不在扫描键区间内 ⇒ 必不产出，
+            // 直接跳过（省去 rec_matcher 谓词求值与阶段 2 的 is_present I/O）。
+            if (visible_key_in_range && !visible_key_in_range(rec->data)) continue;
+            if (rec_matcher && !rec_matcher(rec->data)) continue;
+            candidates.push_back(MovedCandidate{rid, *rec, tail_deleted});
+        }
+        std::vector<std::pair<Rid, RmRecord>> result;
+        for (auto& mc : candidates) {
+            if (!mc.tail_deleted && !is_present(mc.rid)) continue;
+            result.emplace_back(mc.rid, std::move(mc.rec));
         }
         return result;
     }
