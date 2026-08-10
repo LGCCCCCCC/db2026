@@ -545,10 +545,6 @@ void RecoveryManager::analyze() {
         offset += header.log_tot_len_;
     }
 
-    // 预扫描：已提交事务的 UPDATE 占用的 rid → 最后一条已提交 UPDATE 偏移，
-    // 供 undo UPDATE 依据"已提交的后来者优先"跳过误回滚（redo_list_ 此时已收敛）。
-    collect_committed_update_offsets();
-
     std::cerr << "[Recovery] analyze done: redo=" << redo_list_.size()
               << " undo=" << undo_list_.size()
               << " entries=" << log_entries_.size()
@@ -609,10 +605,12 @@ void RecoveryManager::redo() {
                     // ensure_index_points_to 先清掉不指向本行的旧条目再插入。
                     ensure_index_points_to(sm_manager_, tab_name,
                                            log_rec.insert_value_.data, log_rec.rid_);
-                    // 记录该 rid 已被已提交事务的 INSERT 占用，undo 阶段据此按
-                    // 日志时间序判断 slot 上的记录归属（纯 key 表字节相同无法用
-                    // memcmp 区分）。覆盖写入：同一 rid 多次重放时保留最后一条。
-                    committed_insert_last_offset_[{fh->GetFd(), log_rec.rid_.page_no, log_rec.rid_.slot_no}] =
+                    // 升级版第 3 步：redo 阶段对"该 rid 上最后一条已提交操作"统一
+                    // 覆盖记录（INSERT/DELETE/UPDATE 三类都计入，天然保留最后一条，
+                    // 对齐参考实现 latest_committed_offsets_ 语义）。undo 三分支据此
+                    // 按日志时间序判定"本事务日志之后是否已有已提交写入"：有 → 当前
+                    // 物理状态由已提交事务决定，仅做索引收敛，不动堆。
+                    latest_committed_offsets_[{fh->GetFd(), log_rec.rid_.page_no, log_rec.rid_.slot_no}] =
                         entry.offset;
                     break;
                 }
@@ -631,6 +629,9 @@ void RecoveryManager::redo() {
                         // slot 仍有记录，说明物理删除未持久化，执行删除
                         fh->delete_record(log_rec.rid_, nullptr);
                     }
+                    // 升级版第 3 步：已提交 DELETE 计入"该 rid 上最后一条已提交操作"
+                    latest_committed_offsets_[{fh->GetFd(), log_rec.rid_.page_no, log_rec.rid_.slot_no}] =
+                        entry.offset;
                     break;
                 }
                 case LogType::UPDATE: {
@@ -671,6 +672,9 @@ void RecoveryManager::redo() {
                         ensure_index_points_to(sm_manager_, tab_name,
                                                log_rec.new_value_.data, log_rec.rid_);
                     }
+                    // 升级版第 3 步：已提交 UPDATE 计入"该 rid 上最后一条已提交操作"
+                    latest_committed_offsets_[{fh->GetFd(), log_rec.rid_.page_no, log_rec.rid_.slot_no}] =
+                        entry.offset;
                     break;
                 }
                 default:
@@ -696,19 +700,11 @@ void RecoveryManager::redo() {
 // ============================================================
 
 void RecoveryManager::collect_committed_insert_rids() {
-    // 保护集以整个 WAL 为唯一事实来源：先清空（丢弃 redo 阶段的局部收集），
-    // 再按日志顺序用已提交事务的 INSERT 收敛出每个 rid 上"最后一条已提交
-    // INSERT"的偏移。undo INSERT 据此按日志时间序判定 slot 归属：
-    //   本 INSERT 日志偏移 < 最后一条已提交 INSERT 偏移 → 本事务行已被更晚的
-    //   已提交 INSERT 覆盖（slot 被复用）→ 跳过删除；
-    //   否则本事务是 rid 上最后写入者 → memcmp 匹配即删除。
-    // 与旧"最终占用"（set）判定的关键区别：场景 T2(commit) INSERT @S →
-    // T3(未提交) DELETE @S → T1(未提交) INSERT @S 中，旧判定因 T2 使 S 入
-    // 保护、T3 未提交不移除而误保护 S，导致 T1 的未提交行残留（恢复后 COUNT
-    // 多行）；时间序判定下 T1 的 INSERT 是 S 上最后写入（偏移更大），正确删除。
-    // 已提交事务的 DELETE 无需特殊处理：被其释放的 slot 若被未提交事务复用，
-    // 该未提交 INSERT 的偏移必大于更早的已提交 INSERT，不受保护，照常删除。
-    committed_insert_last_offset_.clear();
+    // 升级版第 3 步：slot 归属保护判定（latest_committed_offsets_）改由 redo 阶段
+    // 按重放顺序收集，本函数只保留方案3 需要的数据——全量 WAL 中"已提交 INSERT 的
+    // 索引键 → rid"映射。供 undo 后 final 收敛把被中止行占用的索引键重指向同键的
+    // 已提交行（同 key 并发对：两个事务读到同一 d_next_o_id 插入相同 o_id，一个
+    // 中止一个提交，索引键被分给中止行 → 已提交行在索引中丢失）。
     committed_insert_key_rids_.clear();
 
     // 直接复用 analyze 阶段载入的全量 WAL 镜像（image_base_ == 0）
@@ -731,7 +727,7 @@ void RecoveryManager::collect_committed_insert_rids() {
         offset += header.log_tot_len_;
     }
 
-    // 第二遍：按日志顺序维护保护映射（已提交事务的 INSERT 覆盖写入，天然保留最后一条）
+    // 第二遍：收集已提交 INSERT 的索引键 → rid（覆盖写入，同键天然保留最后一次）
     offset = 0;
     while (offset + LOG_HEADER_SIZE <= size) {
         LogRecord header;
@@ -746,12 +742,6 @@ void RecoveryManager::collect_committed_insert_rids() {
             log_rec.deserialize(log_image_.data() + offset);
             std::string tab_name(log_rec.table_name_, log_rec.table_name_size_);
             if (sm_manager_->db_.is_table(tab_name)) {
-                auto* fh = sm_manager_->fhs_.at(tab_name).get();
-                committed_insert_last_offset_[{fh->GetFd(), log_rec.rid_.page_no, log_rec.rid_.slot_no}] =
-                    offset;
-                // 方案3：记录"索引键 → 已提交 rid"，供 undo 后 final 收敛把
-                // 被中止行占用的索引键重指向同键的已提交行（同 key 并发对：
-                // 两个事务读到同一 d_next_o_id 插入相同 o_id，一个中止一个提交）。
                 TabMeta& tab = sm_manager_->db_.get_table(tab_name);
                 for (auto& index : tab.indexes) {
                     std::string ix_name =
@@ -767,44 +757,18 @@ void RecoveryManager::collect_committed_insert_rids() {
 }
 
 // ============================================================
-// 预扫描：收集日志窗口（log_entries_）内每个 rid 的最后一条已提交 UPDATE 偏移。
-//
-// undo UPDATE 依据"已提交的后来者优先"跳过恢复：若某 rid 在本（待撤销）日志之后
-// 还存在已提交的 UPDATE，当前物理值必属已提交事务，恢复 old_value 会误回滚已提交
-// 的写入。背景：运行时已 abort 事务会释放记录锁，后续已提交事务可写同一行且可能
-// 写入字节完全相同的记录（district d_next_o_id 自增场景：abort 前写入的值被驱逐
-// 落盘，rollback 只回滚内存页；后续提交事务基于回滚后的值写出相同字节）。undo 的
-// memcmp 无法区分记录归属，必须按日志顺序判定"谁后写谁优先"。
+// undo 阶段
 // ============================================================
-void RecoveryManager::collect_committed_update_offsets() {
-    committed_update_last_offset_.clear();
-    for (auto& entry : log_entries_) {
-        if (entry.log_type != LogType::UPDATE) continue;
-        if (redo_list_.find(entry.txn_id) == redo_list_.end()) continue;
-        const char* log_buf = log_at(entry.offset, static_cast<int>(entry.log_tot_len));
-        if (log_buf == nullptr) continue;
-        UpdateLogRecord log_rec;
-        log_rec.deserialize(log_buf);
-        std::string tab_name(log_rec.table_name_, log_rec.table_name_size_);
-        if (!sm_manager_->db_.is_table(tab_name)) continue;
-        auto* fh = sm_manager_->fhs_.at(tab_name).get();
-        // 按 offset 递增顺序遍历，直接覆盖写入：最终保留该 rid 的最后一条已提交 UPDATE 偏移
-        committed_update_last_offset_[{fh->GetFd(), log_rec.rid_.page_no, log_rec.rid_.slot_no}] =
-            entry.offset;
-    }
-}
 
 void RecoveryManager::undo() {
     size_t error_count = 0;
     const auto t0 = std::chrono::steady_clock::now();
     index_repair_candidates_.clear();
 
-    // 预收集：每个 rid 上最后一条已提交 INSERT 的 WAL 偏移（覆盖整个 WAL，含
-    // checkpoint 前）。已提交、已落盘的行可能与未提交事务复用同一 slot（纯 key
-    // 表如 new_orders 字节完全相同，undo 的 memcmp 无法区分记录归属）。无条件
-    // 全量扫描：有 checkpoint 时补上"checkpoint 前已落盘的已提交 INSERT"，无
-    // checkpoint（redo_base_ == 0）时也提供保护依据（redo 阶段只能收集重放过的
-    // 已提交 INSERT，且按"最后写入者"时间序判定与 redo 阶段收集一致）。
+    // 预收集：全量 WAL 中"已提交 INSERT 的索引键 → rid"映射，供 undo 后 final
+    // 收敛把被中止行占用的索引键重指向同键的已提交行（方案3，见
+    // collect_committed_insert_rids）。slot 归属保护判定（latest_committed_offsets_）
+    // 已改由 redo 阶段按重放顺序收集（对齐参考实现），见 redo()。
     collect_committed_insert_rids();
 
     for (int i = static_cast<int>(log_entries_.size()) - 1; i >= 0; --i) {
@@ -825,16 +789,18 @@ void RecoveryManager::undo() {
                     if (!sm_manager_->db_.is_table(tab_name)) break;
 
                     auto* fh = sm_manager_->fhs_.at(tab_name).get();
-                    // 按日志时间序判定 slot 归属：仅当该 rid 上存在"晚于本 INSERT
-                    // 日志"的已提交 INSERT（即本事务插入的行已被更晚的已提交 INSERT
-                    // 覆盖、slot 被复用）时，当前记录必属已提交事务，跳过删除。
+                    // 升级版第 3 步：按日志时间序判定 slot 归属——若该 rid 上存在
+                    // "晚于本 INSERT 日志"的已提交操作（INSERT/DELETE/UPDATE 任一，
+                    // 对齐参考实现 latest_committed_offsets_ 的"最后一条已提交操作"
+                    // 语义），说明本事务插入的行已被更晚的已提交写入接管/覆盖，当前
+                    // 记录必属已提交事务，跳过删除（仅做索引收敛）。
                     // 不能按"最终占用"判定：场景 T2(commit) INSERT @S → T3(未提交)
                     // DELETE @S → T1(未提交) INSERT @S 中，T1 是 S 上最后写入者，
                     // 其未提交行必须删除；若因 T2 曾占用 S 而误保护，T1 行残留
                     // （恢复后 COUNT 多行，云端 post-crash new_orders 签名）。
-                    auto pit = committed_insert_last_offset_.find(
+                    auto pit = latest_committed_offsets_.find(
                         {fh->GetFd(), log_rec.rid_.page_no, log_rec.rid_.slot_no});
-                    if (pit != committed_insert_last_offset_.end() &&
+                    if (pit != latest_committed_offsets_.end() &&
                         pit->second > entry.offset) {
                         break;
                     }
@@ -911,6 +877,20 @@ void RecoveryManager::undo() {
 
                     auto* fh = sm_manager_->fhs_.at(tab_name).get();
                     ensure_page_exists(fh, log_rec.rid_.page_no);
+                    // 升级版第 3 步：已提交的后来者优先。若该 rid 上存在晚于本 DELETE
+                    // 日志的已提交操作，当前物理状态由已提交事务决定（行可能已被更晚的
+                    // 已提交 DELETE 删除、或被更晚的已提交 INSERT/UPDATE 接管），撤销本
+                    // DELETE 恢复原行会误伤已提交写入。此时只登记索引候选做收敛，不动堆
+                    // （对齐参考实现 undo_record 的 has_later_committed_change 语义）。
+                    auto del_key = std::tuple<int, int, int>{
+                        fh->GetFd(), log_rec.rid_.page_no, log_rec.rid_.slot_no};
+                    auto del_pit = latest_committed_offsets_.find(del_key);
+                    if (del_pit != latest_committed_offsets_.end() &&
+                        del_pit->second > entry.offset) {
+                        add_index_repair_candidate(tab_name, log_rec.rid_,
+                                                   &log_rec.delete_value_);
+                        break;
+                    }
                     if (!is_record_safe(buffer_pool_manager_, fh, log_rec.rid_)) {
                         // 原 slot 仍空闲（被删记录的物理删除已落盘）：恢复原位置
                         fh->insert_record(log_rec.rid_, log_rec.delete_value_.data);
@@ -960,10 +940,13 @@ void RecoveryManager::undo() {
                     // 写入（district d_next_o_id 自增在崩溃恢复后少 1 的根因）。已 abort
                     // 事务释放了记录锁，后续已提交事务可写同一行且字节完全一致，memcmp
                     // 无法区分归属，必须按日志顺序判定"谁后写谁优先"。
+                    // 升级版第 3 步：与 undo INSERT/DELETE 统一判定"该 rid 上是否
+                    // 存在晚于本 UPDATE 日志的已提交操作"（含 INSERT/DELETE，不再仅
+                    // 看已提交 UPDATE），对齐参考实现 latest_committed_offsets_ 语义。
                     auto update_key = std::tuple<int, int, int>{
                         fh->GetFd(), log_rec.rid_.page_no, log_rec.rid_.slot_no};
-                    auto up_it = committed_update_last_offset_.find(update_key);
-                    if (up_it != committed_update_last_offset_.end() &&
+                    auto up_it = latest_committed_offsets_.find(update_key);
+                    if (up_it != latest_committed_offsets_.end() &&
                         up_it->second > entry.offset) {
                         break;
                     }

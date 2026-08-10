@@ -66,19 +66,11 @@ private:
     // 返回文件偏移 offset 处的日志起始指针；越界返回 nullptr。
     const char* log_at(int offset, int need_bytes) const;
 
-    // 全量扫描整个 WAL（含 checkpoint 前），收集每个 rid 上最后一条已提交事务
-    // INSERT 的 WAL 偏移（committed_insert_last_offset_）。log_entries_ 只覆盖
-    // checkpoint 之后的日志，redo 阶段收集的偏移因此漏掉 checkpoint 前已提交、
-    // 已落盘的行；而崩溃前的 STATIC_CHECKPOINT 会把活跃事务的脏页一并刷盘，
-    // 未提交事务可能复用这些行的 slot（纯 key 表字节相同，undo 的 memcmp 无法
-    // 区分归属），导致 undo 误删已提交行。无条件全量扫描补齐，并供 undo INSERT
-    // 按日志时间序判定"本事务行是否已被更晚的已提交 INSERT 覆盖"。
+    // 全量扫描整个 WAL（含 checkpoint 前），收集"已提交 INSERT 的索引键 → rid"映射
+    // （committed_insert_key_rids_），供 undo 后 final 收敛把被中止行占用的索引键
+    // 重指向同键的已提交行。slot 归属保护判定已改由 redo 阶段收集
+    // （latest_committed_offsets_，对齐参考实现）。
     void collect_committed_insert_rids();
-
-    // 预扫描日志窗口（log_entries_），对每个 rid 记录"最后一条已提交 UPDATE"的偏移。
-    // undo UPDATE 依据"已提交的后来者优先"跳过恢复：若该 rid 在本日志之后存在已提交的
-    // UPDATE，当前物理值必属已提交事务，恢复 old_value 会误回滚已提交的写入。
-    void collect_committed_update_offsets();
 
     LogBuffer buffer_;
     DiskManager* disk_manager_;
@@ -103,22 +95,16 @@ private:
     txn_id_t max_txn_id_ = 0;            // 日志中出现的最大事务 ID
     lsn_t max_lsn_ = INVALID_LSN;        // 日志中出现的最大 LSN
 
-    // rid(fd,page,slot) → 该 rid 上"最后一条已提交事务 INSERT"的 WAL 偏移。
-    // 解决纯 key 表（如 new_orders：仅 3 个 int 列）的 slot 复用问题：多个中止
-    // 事务与已提交事务可能向同一 slot 插入记录，undo 的 memcmp 无法区分归属。
-    // 判定按"日志时间序"而非"最终占用"：仅当本 undo INSERT 的日志偏移小于该 rid
-    // 最后一条已提交 INSERT 偏移时，说明本事务插入的行已被更晚的已提交 INSERT
-    // 覆盖（slot 被复用），当前记录必属已提交事务，必须跳过删除；否则（本事务
-    // 是 rid 上最后写入者）memcmp 匹配即删除。若用"最终占用"（set）判定，会被
-    // 场景 T2(commit) INSERT @S → T3(未提交) DELETE @S → T1(未提交) INSERT @S
-    // 误保护：T2 使 S 进入保护集、T3 未提交不移除，导致 T1 的未提交行残留
-    // （云端 post-crash COUNT(*) new_orders 多行 expected=447353/actual=447359）。
-    std::map<std::tuple<int, int, int>, int> committed_insert_last_offset_;
-
-    // 预扫描结果：rid(fd,page,slot) → 日志窗口内最后一条已提交 UPDATE 的偏移。
-    // undo UPDATE 据此跳过"本日志之后已有已提交更新"的恢复（已提交后来者优先），
-    // 防止字节相同的已提交写入被已 abort 事务的撤销误回滚。
-    std::map<std::tuple<int, int, int>, int> committed_update_last_offset_;
+    // rid(fd,page,slot) → 该 rid 上"最后一条已提交操作"（INSERT/DELETE/UPDATE）的
+    // WAL 偏移，redo 阶段按重放顺序覆盖写入（对齐参考实现 latest_committed_offsets_
+    // 语义）。解决纯 key 表（如 new_orders：仅 3 个 int 列）的 slot 复用问题：多个
+    // 中止事务与已提交事务可能向同一 slot 插入记录，undo 的 memcmp 无法区分归属。
+    // undo INSERT/DELETE/UPDATE 统一判定"本事务日志之后是否已有已提交写入"：有 →
+    // 当前物理状态由已提交事务决定，仅做索引收敛，不动堆；无 → 本事务是 rid 上
+    // 最后写入者，按字节匹配撤销。注意：本映射只覆盖 checkpoint 之后（redo 重放
+    // 范围），与参考实现一致；checkpoint 前已落盘的已提交数据由 CHECKPOINT 的
+    // flush_all_pages 保证在盘，无需保护。
+    std::map<std::tuple<int, int, int>, int> latest_committed_offsets_;
 
     // ==================== 方案3：final 堆派生索引收敛兜底 ====================
     // 崩溃后索引由 bulk_load keep-first 全量重建，同 key 并发对（两个事务并发读到
