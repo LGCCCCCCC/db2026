@@ -131,6 +131,19 @@ public:
         // 与版本链分片（按 rid）独立；sweep 持键分片锁 → 补取版本链分片锁，恒单向）。
         std::map<std::string, std::map<std::string, std::set<Rid, RidCompare>>> deleted_key_rids;
         std::map<std::string, std::map<std::string, std::set<Rid, RidCompare>>> moved_key_rids;
+        // ---- 方案 A：事务级写所有者注册表（对齐参考实现 rmdb-newwww 的
+        //      write_owner_）----
+        // (表, rid) -> 当前持有该 rid 写所有权的 txn_id。所有权生命周期 =
+        // mark_delete / create_version 通过写冲突检查时登记 → commit 的版本发布或
+        // abort 的版本清理临界区中释放。
+        // 冲突判定只看"所有权是否仍被其他事务持有"，与持有者状态（活跃 / aborting /
+        // 版本链标记是否已被清理）无关 —— 这是杜绝"aborting 事务的未提交写被并发
+        // 写入者当作残留清掉、其物理回滚随后覆盖后者已提交自增"（Stock order_cnt
+        // 少 1 / district d_next_o_id 丢自增 → 订单号重复）的根因手段：
+        // mark_delete 的版本链活跃判定用 is_active_realtime（排除 aborting）来防止
+        // "冲突双 abort"，但 aborting 事务在完成物理回滚 + 版本清理前仍是该 rid 的
+        // 唯一写者，并发写入者必须继续被拦；该判定只能由事务级所有权提供。
+        std::map<std::string, std::map<Rid, txn_id_t, RidCompare>> write_owners;
     };
 
     MvccManager() : next_ts_(1) {}
@@ -208,6 +221,14 @@ public:
                 else ++cmit;
             }
             if (cci->second.empty()) shard.changed_col_rids.erase(cci);
+        }
+        // 方案 A：写所有权一并清理 —— 该 rid 被安全复用，任何残留所有权必然属于
+        // 已结束事务（本函数仅在链完全稳定时放行），在此移除避免陈旧所有权误拦
+        // 复用后的新写入者。
+        auto wo_it = shard.write_owners.find(tab_name);
+        if (wo_it != shard.write_owners.end()) {
+            wo_it->second.erase(rid);
+            if (wo_it->second.empty()) shard.write_owners.erase(wo_it);
         }
         return true;
     }
@@ -327,6 +348,7 @@ public:
             shard.changed_col_rids.erase(tab_name);
             shard.deleted_key_rids.erase(tab_name);
             shard.moved_key_rids.erase(tab_name);
+            shard.write_owners.erase(tab_name);  // 方案 A：随表清理全部写所有权
         }
     }
 
@@ -355,6 +377,11 @@ public:
             std::lock_guard<std::mutex> tl(txn_versions_latch_);
             txn_versions_[txn_id].emplace_back(tab_name, rid);
         }
+        // 方案 A：登记本事务为该 rid 的写所有者（INSERT/UPDATE 版本创建统一入口；
+        // DELETE 的所有权由 mark_delete 登记）。幂等：同事务重复写保持唯一持有。
+        // 本函数调用前，INSERT 路径已过 check_insert_conflict、UPDATE 路径已过
+        // mark_delete，故此处直接登记不会掩盖任何并发写冲突。
+        shard.write_owners[tab_name][rid] = txn_id;
         // 登记脏行：该 rid 版本链新增了未提交版本，补充扫描需要考虑它
         if (register_dirty) {
             shard.dirty_rids[tab_name].insert(rid);
@@ -556,6 +583,28 @@ public:
         std::lock_guard<std::mutex> lock(shard.latch);
         auto& versions = shard.store[tab_name][rid];
 
+        // ---- 方案 A：阶段零 —— 事务级写所有权检查（对齐参考实现 write_owner_）----
+        // 若该 rid 的写所有权仍被其他事务持有（持有者 commit/abort 前不会释放），
+        // 本事务必须冲突 abort。判定与持有者是否 aborting 无关：与版本链活跃判定
+        // （is_active_realtime 排除 aborting）互补 —— aborting 事务在完成物理回滚 +
+        // 版本清理前仍是该 rid 的唯一写者，并发写入者不得进入，否则其写会与 abort
+        // 的物理回滚交织（abort 回滚覆盖已提交自增 → Stock order_cnt 少 1）。
+        {
+            auto wo_tab_it = shard.write_owners.find(tab_name);
+            if (wo_tab_it != shard.write_owners.end()) {
+                auto wo_rid_it = wo_tab_it->second.find(rid);
+                if (wo_rid_it != wo_tab_it->second.end() && wo_rid_it->second != txn_id) {
+                    if (mvcc_debug_on()) {
+                        std::lock_guard<std::mutex> lg(g_md_log_mu);
+                        std::cerr << "[MD-WW0] txn=" << txn_id << " start=" << start_ts
+                                  << " tab=" << tab_name << " rid=(" << rid.page_no << ","
+                                  << rid.slot_no << ") owner=" << wo_rid_it->second << std::endl;
+                    }
+                    return ww_conflict_abort(txn_id);
+                }
+            }
+        }
+
         // ---- 调试日志：版本链输入摘要（仅热点表，RMDB_MVCC_DEBUG=1 启用）----
         // warehouse/customer 为 Payment 热点（云端 99.6% abort 集中于此），纳入统计。
         // 打印 len（总层数）+ u（未提交层数，create_ts==INVALID，即 abort 残留/在途）
@@ -597,6 +646,13 @@ public:
             return active_snapshot.count(tid) > 0 && aborting_snapshot.count(tid) == 0;
         };
 
+        // 登记本事务为该 rid 的写所有者（幂等；同事务重复写保持唯一持有）。
+        // 仅在各 return true（本事务正式成为该 rid 写者）的路径调用，且该路径
+        // 必已登记 txn_versions_（commit_versions / abort_versions 据此释放所有权）。
+        auto grant_owner = [&]() {
+            shard.write_owners[tab_name][rid] = txn_id;
+        };
+
         if (versions.empty()) {
             // 版本链为空（纯物理数据），创建占位快照
             if (old_data != nullptr) {
@@ -612,6 +668,7 @@ public:
                 if (is_delete) {
                     shard.deleted_rids[tab_name].insert(rid);
                 }
+                grant_owner();  // 方案 A：登记写所有权
             }
             return true;
         }
@@ -645,6 +702,7 @@ public:
             if (is_delete) {
                 shard.deleted_rids[tab_name].insert(rid);
             }
+            grant_owner();  // 方案 A：登记写所有权（幂等，同事务重复写不覆盖判定）
         };
 
         // 全链回退：原实现（从链尾向旧版本遍历），仅在快速路径无法决断时执行。
@@ -721,6 +779,7 @@ public:
                 if (is_delete) {
                     shard.deleted_rids[tab_name].insert(rid);
                 }
+                grant_owner();  // 方案 A：登记写所有权（标记他人版本需登记，供释放定位）
                 return true;
             }
             // 链上所有版本都不可见/被跳过 → 无冲突（与快速路径兜底一致）
@@ -854,6 +913,22 @@ public:
         std::lock_guard<std::mutex> lock(shard.latch);
         diag_stamp("MC2 chk-latch tab=%s rid=(%d,%d)", tab_name.c_str(), rid.page_no,
                    rid.slot_no);
+        // 方案 A：事务级写所有权检查（置于版本链检查之前 —— 版本链可能已被 GC /
+        // 槽位复用清理，未结束事务的所有权仍必须拦住并发复用者）。该 rid 的写
+        // 所有权被其他事务持有（未提交的 DELETE/UPDATE 在途）→ 冲突 abort。
+        {
+            auto wo_tab_it = shard.write_owners.find(tab_name);
+            if (wo_tab_it != shard.write_owners.end()) {
+                auto wo_rid_it = wo_tab_it->second.find(rid);
+                if (wo_rid_it != wo_tab_it->second.end() && wo_rid_it->second != txn_id) {
+                    // 立即标记自己 aborting，避免交叉冲突双 abort
+                    std::lock_guard<std::mutex> al(latch_);
+                    aborting_txns_.insert(txn_id);
+                    return false;
+                }
+            }
+        }
+
         auto tab_it = shard.store.find(tab_name);
         if (tab_it == shard.store.end()) return true;  // 没有版本信息，无冲突
         auto rid_it = tab_it->second.find(rid);
@@ -880,6 +955,7 @@ public:
             std::lock_guard<std::mutex> al(latch_);
             aborting_txns_.insert(txn_id);
         };
+
         for (int i = (int)versions.size() - 1; i >= 0; i--) {
             auto& ver = versions[i];
             if (ver.deleted_by != INVALID_TXN_ID && ver.deleted_by != txn_id) {
@@ -961,6 +1037,22 @@ public:
                 if (prev == nullptr || !(*prev == entry)) {
                     prev = &entry;
                     const auto& [tab_name, rid] = entry;
+                    // 方案 A：释放本事务对该 rid 的写所有权。独立于版本链处理（版本链
+                    // 可能已被 GC / 槽位复用清理，但所有权必须释放，否则后续写者被
+                    // 永久误拦）。安全性：即使释放后并发写者立即进入，版本链检查仍会
+                    // 兜底 —— 本事务版本 create_ts 已设为 commit_ts（见下），且 commit
+                    // 临界区内本事务仍在活跃集合中，任何 start_ts < commit_ts 的写者
+                    // 都会被"未提交/新提交版本"判定拦住。
+                    {
+                        auto wo_tab_it = shard.write_owners.find(tab_name);
+                        if (wo_tab_it != shard.write_owners.end()) {
+                            auto wo_rid_it = wo_tab_it->second.find(rid);
+                            if (wo_rid_it != wo_tab_it->second.end() && wo_rid_it->second == txn_id) {
+                                wo_tab_it->second.erase(wo_rid_it);
+                                if (wo_tab_it->second.empty()) shard.write_owners.erase(wo_tab_it);
+                            }
+                        }
+                    }
                     auto tab_it = shard.store.find(tab_name);
                     if (tab_it == shard.store.end()) continue;
                     auto rid_it = tab_it->second.find(rid);
@@ -1580,6 +1672,20 @@ public:
                                 if (versions.empty()) {
                                     tab_it->second.erase(rid_it);  // 空链从 store 移除
                                 }
+                            }
+                        }
+                    }
+                    // 方案 A：释放本事务对该 rid 的写所有权。调用方保证本函数在 abort
+                    // 的物理回滚（write_set 逆序 undo）完成之后执行 —— 此后并发写者
+                    // 才被允许进入，不会与 abort 回滚交织。版本链可能已被清理，但
+                    // 所有权必须独立释放，否则后续写者被永久误拦。
+                    {
+                        auto wo_tab_it = shard.write_owners.find(tab_name);
+                        if (wo_tab_it != shard.write_owners.end()) {
+                            auto wo_rid_it = wo_tab_it->second.find(rid);
+                            if (wo_rid_it != wo_tab_it->second.end() && wo_rid_it->second == txn_id) {
+                                wo_tab_it->second.erase(wo_rid_it);
+                                if (wo_tab_it->second.empty()) shard.write_owners.erase(wo_tab_it);
                             }
                         }
                     }

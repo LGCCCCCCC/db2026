@@ -622,8 +622,10 @@ void RecoveryManager::redo() {
                     if (!sm_manager_->db_.is_table(tab_name)) break;
 
                     auto* fh = sm_manager_->fhs_.at(tab_name).get();
-                    // 无论 slot 是否已为空，都尝试从索引删除该 key（幂等安全）
-                    delete_from_indexes(sm_manager_, tab_name, log_rec.delete_value_.data);
+                    // 按 (key, rid) 精确删除本行条目（与方案1/方案3 一致：绝不使用
+                    // key-only 删除，避免误删同 key 已提交行的唯一索引条目）。
+                    delete_index_points_to(sm_manager_, tab_name,
+                                           log_rec.delete_value_.data, log_rec.rid_);
                     if (is_record_safe(buffer_pool_manager_, fh, log_rec.rid_)) {
                         // slot 仍有记录，说明物理删除未持久化，执行删除
                         fh->delete_record(log_rec.rid_, nullptr);
@@ -639,16 +641,34 @@ void RecoveryManager::redo() {
                     auto* fh = sm_manager_->fhs_.at(tab_name).get();
                     if (is_record_safe(buffer_pool_manager_, fh, log_rec.rid_)) {
                         // 读出当前物理记录（可能是 old_value 也可能已经是 new_value）
-                        // 用当前值删旧索引（幂等：key 不存在时 delete_entry 返回 false）
-                        // 先尝试删除 old_value 对应的索引 key
-                        delete_from_indexes(sm_manager_, tab_name, log_rec.old_value_.data);
-                        // 再尝试删除当前物理值对应的索引 key（处理数据已是 new_value 但索引未更新的情况）
-                        delete_from_indexes(sm_manager_, tab_name, log_rec.new_value_.data);
+                        std::unique_ptr<RmRecord> cur;
+                        try {
+                            cur = fh->get_record(log_rec.rid_, nullptr);
+                        } catch (...) {
+                            cur.reset();
+                        }
+                        // 按 (key, rid) 精确删除本行条目：先删旧键（当前记录对应的键），
+                        // 若当前键与新键不同再删新键残留。避免 key-only 删除误伤
+                        // 同 key 已提交行的条目。
+                        if (cur != nullptr) {
+                            delete_index_points_to(sm_manager_, tab_name,
+                                                   cur->data, log_rec.rid_);
+                            if (std::memcmp(cur->data, log_rec.new_value_.data,
+                                            fh->get_file_hdr().record_size) != 0) {
+                                delete_index_points_to(sm_manager_, tab_name,
+                                                       log_rec.new_value_.data, log_rec.rid_);
+                            }
+                        } else {
+                            delete_index_points_to(sm_manager_, tab_name,
+                                                   log_rec.old_value_.data, log_rec.rid_);
+                            delete_index_points_to(sm_manager_, tab_name,
+                                                   log_rec.new_value_.data, log_rec.rid_);
+                        }
                         // 写入 new_value
                         fh->update_record(log_rec.rid_, log_rec.new_value_.data, nullptr);
-                        // 插入 new_value 对应的索引 key（幂等：key 重复时 insert_entry 返回 IX_NO_PAGE）
-                        insert_into_indexes(sm_manager_, tab_name,
-                                            log_rec.rid_, log_rec.new_value_.data);
+                        // 确保 new_value 索引项指向本 rid（幂等收敛）
+                        ensure_index_points_to(sm_manager_, tab_name,
+                                               log_rec.new_value_.data, log_rec.rid_);
                     }
                     break;
                 }
@@ -923,6 +943,14 @@ void RecoveryManager::undo() {
                                                            &log_rec.insert_value_);
                             }
                         }
+                    } else {
+                        // 堆中本 rid 已无记录（物理删除已落盘 / slot 被复用者释放）：
+                        // 仍可能残留指向本 rid 的悬挂索引条目（例如 bulk_load 把该键
+                        // 分给了本行、随后本行被其它撤销删除）。登记候选，final 收敛
+                        // 负责清理悬挂项并把同键索引项交还给已提交行（对齐参考实现
+                        // remove_record_if_matches 的 heap-missing 分支）。
+                        add_index_repair_candidate(tab_name, log_rec.rid_,
+                                                   &log_rec.insert_value_);
                     }
                     break;
                 }
@@ -1125,6 +1153,7 @@ void RecoveryManager::repair_index_candidates() {
     }
     index_repair_candidates_.clear();
     std::cerr << "[Recovery] repair_index_candidates done. candidates=" << total
+              << " redirects=" << index_repair_redirects_
               << " elapsed_ms=" << std::chrono::duration_cast<std::chrono::milliseconds>(
                                        std::chrono::steady_clock::now() - t0)
                                        .count()
@@ -1190,6 +1219,13 @@ void RecoveryManager::reconcile_current_indexes(
             }
             if (!ensure_index_entry(sm_manager_, tab_name, index, stale_key, other)) {
                 add_index_repair_candidate(tab_name, other, nullptr);
+            } else {
+                ++index_repair_redirects_;
+                std::cerr << "[Recovery]   redirect: " << ix_name
+                          << " key_size=" << stale_key.size()
+                          << " ghost=(" << rid.page_no << "," << rid.slot_no << ")"
+                          << " -> committed=(" << other.page_no << "," << other.slot_no << ")"
+                          << std::endl;
             }
         }
     }

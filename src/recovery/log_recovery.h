@@ -152,4 +152,7 @@ private:
     // 已提交行。收敛失败时可重新入队候选（由 repair_index_candidates 多轮重试）。
     void reconcile_current_indexes(const std::string& tab_name, const Rid& rid,
                                    const std::vector<std::vector<char>>& stale_images);
+
+    // 统计：final 收敛中"把索引键重指向已提交行"的成功次数（验证/诊断用）
+    size_t index_repair_redirects_ = 0;
 };
