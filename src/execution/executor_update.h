@@ -320,12 +320,28 @@ class UpdateExecutor : public AbstractExecutor {
                 WriteBarrierGuard upd_barrier(upd_wal ? context_->log_mgr_ : nullptr);
 
                 // Update record（物理写；版本链已存在，并发读走版本链）
-                fh_->update_record(rid, new_rec.data, context_);
+                // keep_pinned=upd_wal：物理更新后目标页保持 pin，直到下方 WAL 追加 +
+                // set_page_lsn 完成才由 PinnedGuard 归还——关闭普通页驱逐窗口
+                // （驱逐按旧页 LSN 刷日志，若页在 set_page_lsn 前落盘、UPDATE 日志
+                // 仍在内存缓冲，SIGKILL 后该更新无法撤销 → 幽灵行残留）。
+                fh_->update_record(rid, new_rec.data, context_, upd_wal);
+
+                // RAII：归还 keep_pinned 留下的页 pin（WAL 段异常也不泄漏）。
+                struct PinnedGuard {
+                    BufferPoolManager *bpm;
+                    PageId pid;
+                    ~PinnedGuard() {
+                        if (bpm != nullptr) {
+                            bpm->unpin_page(pid, true);
+                        }
+                    }
+                };
+                PinnedGuard pin_guard{upd_wal ? sm_manager_->get_bpm() : nullptr,
+                                      PageId{fh_->GetFd(), upd_wal ? rid.page_no : INVALID_PAGE_ID}};
 
                 // WAL: 物理修改后立即写 UPDATE 日志 + 设置页 LSN（WAL-before-page）。
-                // 必须在 SSI 检查/索引旧键删除之前：此后页已 unpin，若被 CHECKPOINT 的
-                // flush_all_pages 或页驱逐落盘，而日志尚未写入 WAL，恢复时该行无日志可
-                // 重放/撤销（COUNT 多行）。提前写日志后，SSI abort 的行回滚由事务级
+                // 必须在 SSI 检查/索引旧键删除之前：此后页才可被驱逐，而驱逐会按新
+                // 页 LSN 精确刷日志段，新日志必先于页落盘。SSI abort 的行回滚由事务级
                 // undo 幂等兜底。
                 if (upd_wal) {
                     RmRecord old_rec_copy(*rec);

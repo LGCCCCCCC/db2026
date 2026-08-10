@@ -88,13 +88,30 @@ class InsertExecutor : public AbstractExecutor {
             // MVCC 下延迟可见：物理行先写入但对外不可见，待版本链建立后再发布。
             // 否则 ①物理插入 ②建索引 ③create_version 之间存在窗口，并发扫描会因
             // get_visible_version 返回 0（无版本链）而回退读物理文件，脏读到未提交插入。
-            rid_ = fh_->insert_record(rec.data, context_, reuse_check_ptr, mvcc_mode);
+            // keep_pinned=ins_wal：物理写后目标页保持 pin，直到下方 WAL 追加 +
+            // set_page_lsn 完成才由 PinnedGuard 归还——关闭普通页驱逐窗口
+            // （驱逐按旧页 LSN 刷日志，若页在 set_page_lsn 前落盘、WAL 记录仍在
+            // 内存缓冲，SIGKILL 后该 INSERT 日志永久丢失 → 幽灵行残留 COUNT 偏多）。
+            rid_ = fh_->insert_record(rec.data, context_, reuse_check_ptr, mvcc_mode, ins_wal);
+
+            // RAII：归还 keep_pinned 留下的页 pin。WAL 段任何异常（如日志缓冲
+            // 扩容失败）都会走析构归还，杜绝 pin 泄漏耗尽缓冲池（后续
+            // fetch_page/new_page 返回 nullptr 会使整个 server 崩溃）。
+            struct PinnedGuard {
+                BufferPoolManager *bpm;
+                PageId pid;
+                ~PinnedGuard() {
+                    if (bpm != nullptr) {
+                        bpm->unpin_page(pid, true);
+                    }
+                }
+            };
+            PinnedGuard pin_guard{ins_wal ? sm_manager_->get_bpm() : nullptr,
+                                  PageId{fh_->GetFd(), ins_wal ? rid_.page_no : INVALID_PAGE_ID}};
 
             // WAL: 物理修改后立即写 INSERT 日志 + 设置页 LSN（WAL-before-page）。
-            // 必须在索引插入/MVCC 检测之前：此后页已 unpin，若被 CHECKPOINT 的
-            // flush_all_pages 或页驱逐落盘，而日志尚未写入 WAL，恢复时该行无日志可
-            // 撤销（COUNT 多行，云端 post-crash +14/+11 签名）。提前写日志后，索引/
-            // MVCC 失败导致的行回滚由事务级 undo 幂等兜底。
+            // 必须在索引插入/MVCC 检测之前：此后页才可被驱逐，而驱逐会按新页 LSN
+            // 精确刷日志段（flush_log_to_disk_until），新行日志必先于页落盘。
             if (ins_wal) {
                 InsertLogRecord log_rec(context_->txn_->get_transaction_id(), rec, rid_, tab_name_);
                 log_rec.prev_lsn_ = context_->txn_->get_prev_lsn();

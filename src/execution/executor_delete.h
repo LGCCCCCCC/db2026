@@ -157,7 +157,24 @@ class DeleteExecutor : public AbstractExecutor {
                 }
                 
                 // Delete from record file
-                fh_->delete_record(rid, context_);
+                // keep_pinned=del_wal：物理删除后目标页保持 pin，直到下方 WAL 追加 +
+                // set_page_lsn 完成才由 PinnedGuard 归还——关闭普通页驱逐窗口
+                // （驱逐按旧页 LSN 刷日志，若页在 set_page_lsn 前落盘、DELETE 日志
+                // 仍在内存缓冲，SIGKILL 后该删除无法撤销 → 幽灵行残留）。
+                fh_->delete_record(rid, context_, del_wal);
+
+                // RAII：归还 keep_pinned 留下的页 pin（WAL 段异常也不泄漏）。
+                struct PinnedGuard {
+                    BufferPoolManager *bpm;
+                    PageId pid;
+                    ~PinnedGuard() {
+                        if (bpm != nullptr) {
+                            bpm->unpin_page(pid, true);
+                        }
+                    }
+                };
+                PinnedGuard pin_guard{del_wal ? sm_manager_->get_bpm() : nullptr,
+                                      PageId{fh_->GetFd(), del_wal ? rid.page_no : INVALID_PAGE_ID}};
                 
                 // WAL: 写DELETE日志（commit时统一刷盘）
                 if (del_wal) {

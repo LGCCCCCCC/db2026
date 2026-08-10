@@ -134,10 +134,16 @@ class RmFileHandle {
      * @param defer_visibility 为 true 时，新行登记为「待发布」，在 publish_insert 之前
      *        对 is_record/get_record 表现为不存在。MVCC 下由 InsertExecutor 传 true，
      *        待版本链建立后再发布，避免未提交插入被并发扫描脏读。
+     * @param keep_pinned 为 true 时，物理写完成后【不】unpin 目标页（pin_count 保持 ≥1），
+     *        由调用方在"WAL 日志追加 + set_page_lsn"完成之后显式 unpin。
+     *        用于关闭「物理写已落盘但 WAL 仍在内存缓冲」的页驱逐窗口：
+     *        驱逐路径按页 LSN 刷日志，若页在 set_page_lsn 前被普通（非检查点）驱逐落盘，
+     *        新行将无 WAL 记录可撤销 → SIGKILL 后幽灵行残留（post-crash COUNT 偏多）。
      */
     Rid insert_record(char *buf, Context *context,
                       const std::function<bool(const Rid &)> *can_reuse = nullptr,
-                      bool defer_visibility = false);
+                      bool defer_visibility = false,
+                      bool keep_pinned = false);
 
     /* 发布一条 defer_visibility 插入的记录，使其对外可见 */
     void publish_insert(const Rid &rid) {
@@ -147,9 +153,11 @@ class RmFileHandle {
 
     void insert_record(const Rid &rid, char *buf);
 
-    void delete_record(const Rid &rid, Context *context);
+    // keep_pinned 语义同 insert_record：为 true 时物理写后不 unpin 目标页，
+    // 由调用方在 WAL 日志追加 + set_page_lsn 完成后显式 unpin（关闭驱逐窗口）。
+    void delete_record(const Rid &rid, Context *context, bool keep_pinned = false);
 
-    void update_record(const Rid &rid, char *buf, Context *context);
+    void update_record(const Rid &rid, char *buf, Context *context, bool keep_pinned = false);
 
     RmPageHandle create_new_page_handle();
 

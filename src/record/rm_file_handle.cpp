@@ -89,7 +89,8 @@ void RmFileHandle::rebuild_file_hdr_from_disk() {
 
 Rid RmFileHandle::insert_record(char* buf, Context* context,
                                 const std::function<bool(const Rid&)>* can_reuse,
-                                bool defer_visibility) {
+                                bool defer_visibility,
+                                bool keep_pinned) {
     // 1. 沿空闲页链寻找一个"空闲且允许复用"的 slot
     // 2. 将buf复制到该slot
     // 3. 更新bitmap/num_records；页满时把该页从空闲链摘除
@@ -129,7 +130,13 @@ Rid RmFileHandle::insert_record(char* buf, Context* context,
             page_handle.page_hdr->next_free_page_no = RM_NO_PAGE;
         }
 
-        buffer_pool_manager_->unpin_page(PageId{fd_, page_no}, true);
+        // keep_pinned（executor 的 WAL-before-page 场景）：物理写后目标页保持
+        // pin（pin_count ≥1），由调用方在 WAL 日志追加 + set_page_lsn 之后显式
+        // unpin——关闭"物理写已完成但 WAL 记录仍在内存缓冲"的驱逐窗口
+        // （驱逐按旧页 LSN 刷日志，新行会无日志落盘 → SIGKILL 后幽灵行残留）。
+        if (!keep_pinned) {
+            buffer_pool_manager_->unpin_page(PageId{fd_, page_no}, true);
+        }
         diag_stamp("IR5 done fd=%d rid=(%d,%d) first_free=%d", fd_, page_no, slot_no,
                    file_hdr_.first_free_page_no);
         return Rid{page_no, slot_no};
@@ -264,7 +271,7 @@ void RmFileHandle::unlink_free_page(int page_no) {
  * @param {Rid&} rid 要删除的记录的记录号（位置）
  * @param {Context*} context
  */
-void RmFileHandle::delete_record(const Rid& rid, Context* context) {
+void RmFileHandle::delete_record(const Rid& rid, Context* context, bool keep_pinned) {
     // Todo:
     // 1. 获取指定记录所在的page handle
     // 2. 更新page_handle.page_hdr中的数据结构
@@ -297,7 +304,11 @@ void RmFileHandle::delete_record(const Rid& rid, Context* context) {
     }
     
     // 标记为脏页并unpin
-    buffer_pool_manager_->unpin_page(PageId{fd_, rid.page_no}, true);
+    // keep_pinned：调用方在 WAL 日志追加 + set_page_lsn 之后显式 unpin，
+    // 关闭"物理删除已发生、DELETE 日志仍在内存缓冲"的驱逐窗口（同 insert）。
+    if (!keep_pinned) {
+        buffer_pool_manager_->unpin_page(PageId{fd_, rid.page_no}, true);
+    }
 }
 
 
@@ -307,7 +318,7 @@ void RmFileHandle::delete_record(const Rid& rid, Context* context) {
  * @param {char*} buf 新记录的数据
  * @param {Context*} context
  */
-void RmFileHandle::update_record(const Rid& rid, char* buf, Context* context) {
+void RmFileHandle::update_record(const Rid& rid, char* buf, Context* context, bool keep_pinned) {
     // Todo:
     // 1. 获取指定记录所在的page handle
     // 2. 更新记录
@@ -325,7 +336,11 @@ void RmFileHandle::update_record(const Rid& rid, char* buf, Context* context) {
     memcpy(page_handle.get_slot(rid.slot_no), buf, file_hdr_.record_size);
     
     // 标记为脏页并unpin
-    buffer_pool_manager_->unpin_page(PageId{fd_, rid.page_no}, true);
+    // keep_pinned：调用方在 WAL 日志追加 + set_page_lsn 之后显式 unpin，
+    // 关闭"物理更新已发生、UPDATE 日志仍在内存缓冲"的驱逐窗口（同 insert）。
+    if (!keep_pinned) {
+        buffer_pool_manager_->unpin_page(PageId{fd_, rid.page_no}, true);
+    }
 }
 
 /**
