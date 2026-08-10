@@ -794,61 +794,6 @@ void RecoveryManager::collect_committed_update_offsets() {
     }
 }
 
-// ============================================================
-// 预扫描：收集每个 rid 的全部 INSERT 历史（日志序），供 undo DELETE 判定归属
-//
-// 场景：T0(commit) INSERT X @ slot R → T1(未提交) DELETE X → T2(commit) INSERT Y
-// 复用 slot R → SIGKILL。恢复期 undo DELETE 发现 slot R 已被 Y 占用且字节不同，
-// 无法用 memcmp 判定 X 是否应恢复。正确判据：插入 X 的那条 INSERT（slot R 上、
-// 本 DELETE 之前最近一条）是否来自已提交事务——是则 X 是已提交行，必须恢复到
-// 新空闲 slot；否则 X 属未提交事务，由该事务的 undo INSERT 收敛，不得复活幽灵。
-// 纯 key 表（如 new_orders）字节完全相同，必须按日志序而非内容判定。
-// ============================================================
-void RecoveryManager::collect_rid_insert_history() {
-    rid_insert_history_.clear();
-
-    int size = static_cast<int>(log_image_.size());
-    if (size <= LOG_HEADER_SIZE) return;
-
-    // 第一遍：确定哪些事务已提交
-    std::set<txn_id_t> committed;
-    int offset = 0;
-    while (offset + LOG_HEADER_SIZE <= size) {
-        LogRecord header;
-        header.deserialize(log_image_.data() + offset);
-        if (header.log_tot_len_ < LOG_HEADER_SIZE ||
-            static_cast<int64_t>(offset) + header.log_tot_len_ > size) {
-            break;
-        }
-        if (header.log_type_ == LogType::commit) {
-            committed.insert(header.log_tid_);
-        }
-        offset += header.log_tot_len_;
-    }
-
-    // 第二遍：按日志序追加每 rid 的 INSERT 历史（offset 递增有序）
-    offset = 0;
-    while (offset + LOG_HEADER_SIZE <= size) {
-        LogRecord header;
-        header.deserialize(log_image_.data() + offset);
-        if (header.log_tot_len_ < LOG_HEADER_SIZE ||
-            static_cast<int64_t>(offset) + header.log_tot_len_ > size) {
-            break;
-        }
-        if (header.log_type_ == LogType::INSERT) {
-            InsertLogRecord log_rec;
-            log_rec.deserialize(log_image_.data() + offset);
-            std::string tab_name(log_rec.table_name_, log_rec.table_name_size_);
-            if (sm_manager_->db_.is_table(tab_name)) {
-                auto* fh = sm_manager_->fhs_.at(tab_name).get();
-                rid_insert_history_[{fh->GetFd(), log_rec.rid_.page_no, log_rec.rid_.slot_no}]
-                    .emplace_back(offset, committed.count(header.log_tid_) > 0);
-            }
-        }
-        offset += header.log_tot_len_;
-    }
-}
-
 void RecoveryManager::undo() {
     size_t error_count = 0;
     const auto t0 = std::chrono::steady_clock::now();
@@ -861,9 +806,6 @@ void RecoveryManager::undo() {
     // checkpoint（redo_base_ == 0）时也提供保护依据（redo 阶段只能收集重放过的
     // 已提交 INSERT，且按"最后写入者"时间序判定与 redo 阶段收集一致）。
     collect_committed_insert_rids();
-    // 全量 WAL 的 rid INSERT 历史：供 undo DELETE 判定"原 slot 被复用时被删行
-    // 是否由已提交事务插入"。必须在整个 WAL（含 checkpoint 前）上扫描。
-    collect_rid_insert_history();
 
     for (int i = static_cast<int>(log_entries_.size()) - 1; i >= 0; --i) {
         auto& entry = log_entries_[i];
@@ -899,6 +841,10 @@ void RecoveryManager::undo() {
                     // 仅当 slot 中当前记录正是本事务插入的记录时才撤销（删除）：
                     // 若 slot 已被其它（已提交）事务复用，删除会误伤已提交行，
                     // 这正是云端"关键点查询返回 0 行"（SQL result shape mismatch）的根因。
+                    // 先确保页面存在：崩溃时文件头 num_pages 可能落后于实际分配
+                    // （页头未落盘），is_record_safe 会把本 rid 所在页误判为"无记录"，
+                    // 导致未提交行漏删残留（恢复后 COUNT 多行）。与 redo INSERT 对齐。
+                    ensure_page_exists(fh, log_rec.rid_.page_no);
                     if (is_record_safe(buffer_pool_manager_, fh, log_rec.rid_)) {
                         auto cur = fh->get_record(log_rec.rid_, nullptr);
                         if (cur != nullptr &&
@@ -957,7 +903,7 @@ void RecoveryManager::undo() {
                 case LogType::DELETE: {
                     // undo DELETE = 重新插入记录。对齐参考实现的 restore_record_if_matches：
                     //   缺失（slot 空闲）→ 原位置恢复；已是 desired → 幂等跳过；
-                    //   被其他记录占用 → 需判定被删行归属后决定恢复或跳过。
+                    //   被其他记录占用 → 只做索引收敛，绝不向新 slot 插入堆行。
                     DeleteLogRecord log_rec;
                     log_rec.deserialize(log_buf);
                     std::string tab_name(log_rec.table_name_, log_rec.table_name_size_);
@@ -975,18 +921,13 @@ void RecoveryManager::undo() {
                                                log_rec.delete_value_.data, log_rec.rid_);
                     } else {
                         // 原 slot 被占用：仅当占用者正是被删值本身（物理删除未落盘）时
-                        // 幂等补齐索引。若被其他记录占用，说明该 slot 已被后来的事务复用
-                        // （典型：已提交 NewOrder 复用了"已中止 INSERT + 已中止 DELETE"
-                        // 释放的 slot）。此时不能一律跳过：被删行若由已提交事务插入
-                        // （T0 commit INSERT X → T1 未提交 DELETE X → T2 commit INSERT Y
-                        // 复用 slot），撤销本 DELETE 必须恢复 X——但原 slot 已属已提交的 Y，
-                        // 只能恢复到新空闲 slot 并重建索引，否则已提交行 X 永久丢失
-                        // （恢复后 COUNT/点查少行的根因）。反之若被删行由未提交事务插入
-                        // （该事务 INSERT 后又 DELETE），其最终归属由该事务的 undo INSERT
-                        // 收敛，此处必须跳过，否则会"复活"一行本不存在的幽灵记录
-                        // （恢复后 COUNT 多行的根因）。判定依据：slot 上、本 DELETE 日志
-                        // 之前最近一条 INSERT 是否来自已提交事务（纯 key 表 memcmp 无法
-                        // 区分归属，必须按日志序判定）。
+                        // 幂等补齐索引。若被其他记录占用，说明该 slot 已被后来的事务复用，
+                        // 只登记候选并做索引收敛，绝不向新 slot 插入堆行（对齐参考实现
+                        // restore_record_if_matches：current 与 desired/after_image 均不
+                        // 匹配时仅 reconcile 索引）。原方案"被删行由已提交事务插入 →
+                        // 恢复到新空闲 slot"依赖 rid_insert_history_ 的日志序归属判定，
+                        // 一旦失准会凭空复活一行幽灵记录（恢复后 COUNT 多行，云端
+                        // post-crash new_orders 多 2 行的最可疑根因），故整体移除。
                         auto cur = fh->get_record(log_rec.rid_, nullptr);
                         size_t rec_size = fh->get_file_hdr().record_size;
                         if (cur != nullptr &&
@@ -995,34 +936,12 @@ void RecoveryManager::undo() {
                             ensure_index_points_to(sm_manager_, tab_name,
                                                    log_rec.delete_value_.data, log_rec.rid_);
                         } else {
-                            // 二分查找本 DELETE 之前（offset 严格小于 entry.offset）的
-                            // 最后一条 INSERT，判定其事务是否已提交。
-                            auto hist_key = std::tuple<int, int, int>{
-                                fh->GetFd(), log_rec.rid_.page_no, log_rec.rid_.slot_no};
-                            auto hist_it = rid_insert_history_.find(hist_key);
-                            if (hist_it != rid_insert_history_.end()) {
-                                auto& hist = hist_it->second;  // offset 递增有序
-                                int lo = 0, hi = static_cast<int>(hist.size());
-                                while (lo < hi) {
-                                    int mid = (lo + hi) / 2;
-                                    if (hist[mid].first < entry.offset) {
-                                        lo = mid + 1;
-                                    } else {
-                                        hi = mid;
-                                    }
-                                }
-                                if (lo > 0 && hist[lo - 1].second) {
-                                    // 被删行由已提交事务插入：恢复到新空闲 slot
-                                    Rid new_rid = fh->insert_record(
-                                        log_rec.delete_value_.data, nullptr);
-                                    // 方案3：记录候选，final 收敛兜底索引
-                                    add_index_repair_candidate(tab_name, new_rid,
-                                                               &log_rec.delete_value_);
-                                    ensure_index_points_to(sm_manager_, tab_name,
-                                                           log_rec.delete_value_.data,
-                                                           new_rid);
-                                }
-                            }
+                            // 原 slot 已被其他记录占用：登记候选，final 收敛负责清理
+                            // 指向本 rid 的悬挂索引项（若本行确为已提交行，其堆行由
+                            // 原 slot 的字节匹配分支或后续 ensure 保证存在，此处不再
+                            // 创建新堆行，避免幽灵记录导致恢复后 COUNT 多行）。
+                            add_index_repair_candidate(tab_name, log_rec.rid_,
+                                                       &log_rec.delete_value_);
                         }
                     }
                     break;
