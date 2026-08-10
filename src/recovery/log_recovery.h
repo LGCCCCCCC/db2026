@@ -122,4 +122,34 @@ private:
     // 全量 WAL 扫描结果：rid(fd,page,slot) → 按日志序递增的 (INSERT 日志偏移, 事务是否已提交)。
     // undo DELETE 的原 slot 复用判定依据（见 collect_rid_insert_history / undo DELETE 分支）。
     std::map<std::tuple<int, int, int>, std::vector<std::pair<int, bool>>> rid_insert_history_;
+
+    // ==================== 方案3：final 堆派生索引收敛兜底 ====================
+    // 崩溃后索引由 bulk_load keep-first 全量重建，同 key 并发对（两个事务并发读到
+    // 同一 d_next_o_id，插入相同 o_id，一个中止一个提交）中索引键可能被分给已中止
+    // 事务的行；undo 删除该行及其索引项后，已提交行在索引中彻底消失（Post-crash
+    // NewOrder 链不变式 expected=3231/actual=3007 的根因方向）。undo 全部结束后
+    // 对撤销过程中触碰过的行做一次"从堆派生索引"的收敛：活行确保其索引项存在、
+    // 死行清理悬挂项并把同键索引项交还给已提交行。
+
+    // 待收敛候选：rid(fd,page,slot) → 撤销过程中删除/恢复的行及其日志镜像。
+    struct IndexRepairCandidate {
+        std::string table_name;
+        Rid rid;
+        std::vector<std::vector<char>> stale_images;  // 该 rid 在日志中的记录镜像（用于派生其索引键）
+    };
+    std::map<std::tuple<int, int, int>, IndexRepairCandidate> index_repair_candidates_;
+
+    // 全量 WAL 中"已提交 INSERT 的索引键 → rid"映射（键 = 索引名 + '\x1f' + 索引键字节）。
+    // 供收敛兜底把被中止行占用的索引键重指向同键的已提交行。
+    std::unordered_map<std::string, Rid> committed_insert_key_rids_;
+
+    void add_index_repair_candidate(const std::string& tab_name, const Rid& rid,
+                                    const RmRecord* stale_image);
+    // undo 全部完成后执行：对每个候选行，从堆记录派生其索引键并收敛索引
+    // （活行确保索引项存在、死行清理悬挂项并把同键索引项交还给已提交行）。
+    void repair_index_candidates();
+    // 单候选行收敛：活行 → 确保其索引项；死行 → 删除指向本 rid 的悬挂项并重指向
+    // 已提交行。收敛失败时可重新入队候选（由 repair_index_candidates 多轮重试）。
+    void reconcile_current_indexes(const std::string& tab_name, const Rid& rid,
+                                   const std::vector<std::vector<char>>& stale_images);
 };
