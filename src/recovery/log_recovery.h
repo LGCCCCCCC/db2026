@@ -66,11 +66,13 @@ private:
     // 返回文件偏移 offset 处的日志起始指针；越界返回 nullptr。
     const char* log_at(int offset, int need_bytes) const;
 
-    // 全量扫描整个 WAL（含 checkpoint 前），收集"已提交 INSERT 的索引键 → rid"映射
-    // （committed_insert_key_rids_），供 undo 后 final 收敛把被中止行占用的索引键
-    // 重指向同键的已提交行。slot 归属保护判定已改由 redo 阶段收集
-    // （latest_committed_offsets_，对齐参考实现）。
-    void collect_committed_insert_rids();
+    // 全量扫描整个 WAL（含 checkpoint 前），收集两张恢复辅助映射：
+    //   1) latest_committed_offsets_：已提交 INSERT/DELETE/UPDATE 的 rid → WAL 偏移
+    //      （覆盖写入保留最后一条），供 undo 三分支判定"该 rid 上是否存在晚于本日志
+    //      的已提交操作"——纯 key 表字节相同无法用 memcmp 区分归属，必须按日志时间序保护；
+    //   2) committed_insert_key_rids_：已提交 INSERT 的索引键 → rid，供 undo 后 final
+    //      收敛把被中止行占用的索引键重指向同键的已提交行。
+    void collect_committed_maps();
 
     LogBuffer buffer_;
     DiskManager* disk_manager_;
@@ -96,14 +98,16 @@ private:
     lsn_t max_lsn_ = INVALID_LSN;        // 日志中出现的最大 LSN
 
     // rid(fd,page,slot) → 该 rid 上"最后一条已提交操作"（INSERT/DELETE/UPDATE）的
-    // WAL 偏移，redo 阶段按重放顺序覆盖写入（对齐参考实现 latest_committed_offsets_
-    // 语义）。解决纯 key 表（如 new_orders：仅 3 个 int 列）的 slot 复用问题：多个
-    // 中止事务与已提交事务可能向同一 slot 插入记录，undo 的 memcmp 无法区分归属。
-    // undo INSERT/DELETE/UPDATE 统一判定"本事务日志之后是否已有已提交写入"：有 →
-    // 当前物理状态由已提交事务决定，仅做索引收敛，不动堆；无 → 本事务是 rid 上
-    // 最后写入者，按字节匹配撤销。注意：本映射只覆盖 checkpoint 之后（redo 重放
-    // 范围），与参考实现一致；checkpoint 前已落盘的已提交数据由 CHECKPOINT 的
-    // flush_all_pages 保证在盘，无需保护。
+    // WAL 偏移，undo 开始前由 collect_committed_maps() 从【全量 WAL】扫描收集
+    // （覆盖写入保留最后一条，对齐参考实现 latest_committed_offsets_ 语义，并扩展
+    // 到 checkpoint 前）。解决纯 key 表（如 new_orders / stock.s_order_cnt）的 slot
+    // 归属问题：多个中止事务与已提交事务可能向同一 slot 写入字节完全相同的记录，
+    // undo 的 memcmp 无法区分归属。undo INSERT/DELETE/UPDATE 统一判定"本事务日志
+    // 之后是否已有已提交写入"：有 → 当前物理状态由已提交事务决定，仅做索引收敛，
+    // 不动堆；无 → 本事务是 rid 上最后写入者，按字节匹配撤销。注意：必须覆盖全量
+    // WAL——本恢复器会撤销 checkpoint 前已中止事务的日志，若保护映射只覆盖
+    // checkpoint 之后，撤销会误回滚 checkpoint 前已提交写入（SUM(stock.s_order_cnt)
+    // 大幅偏低 / COUNT 偏差的根因）。
     std::map<std::tuple<int, int, int>, int> latest_committed_offsets_;
 
     // ==================== 方案3：final 堆派生索引收敛兜底 ====================

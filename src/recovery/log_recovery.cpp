@@ -605,13 +605,9 @@ void RecoveryManager::redo() {
                     // ensure_index_points_to 先清掉不指向本行的旧条目再插入。
                     ensure_index_points_to(sm_manager_, tab_name,
                                            log_rec.insert_value_.data, log_rec.rid_);
-                    // 升级版第 3 步：redo 阶段对"该 rid 上最后一条已提交操作"统一
-                    // 覆盖记录（INSERT/DELETE/UPDATE 三类都计入，天然保留最后一条，
-                    // 对齐参考实现 latest_committed_offsets_ 语义）。undo 三分支据此
-                    // 按日志时间序判定"本事务日志之后是否已有已提交写入"：有 → 当前
-                    // 物理状态由已提交事务决定，仅做索引收敛，不动堆。
-                    latest_committed_offsets_[{fh->GetFd(), log_rec.rid_.page_no, log_rec.rid_.slot_no}] =
-                        entry.offset;
+                    // slot 归属保护映射（latest_committed_offsets_）已由 undo 开始前
+                    // 的 collect_committed_maps() 从全量 WAL 收集（含 checkpoint 前），
+                    // redo 阶段不再逐条维护。
                     break;
                 }
                 case LogType::DELETE: {
@@ -629,9 +625,7 @@ void RecoveryManager::redo() {
                         // slot 仍有记录，说明物理删除未持久化，执行删除
                         fh->delete_record(log_rec.rid_, nullptr);
                     }
-                    // 升级版第 3 步：已提交 DELETE 计入"该 rid 上最后一条已提交操作"
-                    latest_committed_offsets_[{fh->GetFd(), log_rec.rid_.page_no, log_rec.rid_.slot_no}] =
-                        entry.offset;
+                    // slot 归属保护映射由 collect_committed_maps() 全量收集。
                     break;
                 }
                 case LogType::UPDATE: {
@@ -672,9 +666,7 @@ void RecoveryManager::redo() {
                         ensure_index_points_to(sm_manager_, tab_name,
                                                log_rec.new_value_.data, log_rec.rid_);
                     }
-                    // 升级版第 3 步：已提交 UPDATE 计入"该 rid 上最后一条已提交操作"
-                    latest_committed_offsets_[{fh->GetFd(), log_rec.rid_.page_no, log_rec.rid_.slot_no}] =
-                        entry.offset;
+                    // slot 归属保护映射由 collect_committed_maps() 全量收集。
                     break;
                 }
                 default:
@@ -699,13 +691,21 @@ void RecoveryManager::redo() {
 // undo 阶段
 // ============================================================
 
-void RecoveryManager::collect_committed_insert_rids() {
-    // 升级版第 3 步：slot 归属保护判定（latest_committed_offsets_）改由 redo 阶段
-    // 按重放顺序收集，本函数只保留方案3 需要的数据——全量 WAL 中"已提交 INSERT 的
-    // 索引键 → rid"映射。供 undo 后 final 收敛把被中止行占用的索引键重指向同键的
-    // 已提交行（同 key 并发对：两个事务读到同一 d_next_o_id 插入相同 o_id，一个
-    // 中止一个提交，索引键被分给中止行 → 已提交行在索引中丢失）。
+void RecoveryManager::collect_committed_maps() {
+    // slot 归属保护映射 latest_committed_offsets_ 必须覆盖【整个 WAL】（含 checkpoint
+    // 前），而不能只覆盖 redo 重放范围（checkpoint 后）。
+    // 背景：undo 阶段会撤销全量 WAL 中 undo_list_ 事务的日志，其中包含 checkpoint 前
+    // 已中止的事务——checkpoint 的 flush_all_pages 会把它们内存回滚前的物理状态一并刷盘，
+    // 因此这些日志必须被撤销。纯 key 表（new_orders / stock.s_order_cnt 等 int 列）
+    // 字节完全相同，撤销时 memcmp 无法区分记录归属：若该 rid 上存在"晚于本日志"的已提交
+    // 写入（无论 checkpoint 前还是后），当前物理值必属已提交事务，撤销会误回滚已提交数据
+    // （SUM(stock.s_order_cnt) 大幅偏低 / COUNT 偏差的根因）。故从全量 WAL 收集已提交
+    // INSERT/DELETE/UPDATE 的 rid → 偏移（覆盖写入天然保留最后一条），对齐参考实现
+    // latest_committed_offsets_ 语义并扩展到全量日志。
+    // 本函数同时收集方案3 需要的数据——全量 WAL 中"已提交 INSERT 的索引键 → rid"映射，
+    // 供 undo 后 final 收敛把被中止行占用的索引键重指向同键的已提交行（同 key 并发对）。
     committed_insert_key_rids_.clear();
+    latest_committed_offsets_.clear();
 
     // 直接复用 analyze 阶段载入的全量 WAL 镜像（image_base_ == 0）
     int size = static_cast<int>(log_image_.size());
@@ -727,7 +727,8 @@ void RecoveryManager::collect_committed_insert_rids() {
         offset += header.log_tot_len_;
     }
 
-    // 第二遍：收集已提交 INSERT 的索引键 → rid（覆盖写入，同键天然保留最后一次）
+    // 第二遍：收集已提交事务的（INSERT/DELETE/UPDATE）rid → 偏移（覆盖写入，天然
+    // 保留该 rid 上最后一条已提交操作），以及已提交 INSERT 的索引键 → rid。
     offset = 0;
     while (offset + LOG_HEADER_SIZE <= size) {
         LogRecord header;
@@ -736,19 +737,51 @@ void RecoveryManager::collect_committed_insert_rids() {
             static_cast<int64_t>(offset) + header.log_tot_len_ > size) {
             break;
         }
-        if (committed.count(header.log_tid_) &&
-            header.log_type_ == LogType::INSERT) {
-            InsertLogRecord log_rec;
-            log_rec.deserialize(log_image_.data() + offset);
-            std::string tab_name(log_rec.table_name_, log_rec.table_name_size_);
-            if (sm_manager_->db_.is_table(tab_name)) {
+        if (!committed.count(header.log_tid_)) {
+            offset += header.log_tot_len_;
+            continue;
+        }
+        std::string tab_name;
+        Rid rid;
+        const char* insert_data = nullptr;
+        switch (header.log_type_) {
+            case LogType::INSERT: {
+                InsertLogRecord log_rec;
+                log_rec.deserialize(log_image_.data() + offset);
+                tab_name.assign(log_rec.table_name_, log_rec.table_name_size_);
+                rid = log_rec.rid_;
+                insert_data = log_rec.insert_value_.data;
+                break;
+            }
+            case LogType::DELETE: {
+                DeleteLogRecord log_rec;
+                log_rec.deserialize(log_image_.data() + offset);
+                tab_name.assign(log_rec.table_name_, log_rec.table_name_size_);
+                rid = log_rec.rid_;
+                break;
+            }
+            case LogType::UPDATE: {
+                UpdateLogRecord log_rec;
+                log_rec.deserialize(log_image_.data() + offset);
+                tab_name.assign(log_rec.table_name_, log_rec.table_name_size_);
+                rid = log_rec.rid_;
+                break;
+            }
+            default:
+                break;
+        }
+        if (!tab_name.empty() && sm_manager_->db_.is_table(tab_name)) {
+            auto* fh = sm_manager_->fhs_.at(tab_name).get();
+            latest_committed_offsets_[{fh->GetFd(), rid.page_no, rid.slot_no}] =
+                offset;
+            if (header.log_type_ == LogType::INSERT) {
                 TabMeta& tab = sm_manager_->db_.get_table(tab_name);
                 for (auto& index : tab.indexes) {
                     std::string ix_name =
                         sm_manager_->get_ix_manager()->get_index_name(tab_name, index.cols);
-                    auto ikey = make_index_key(index, log_rec.insert_value_.data);
+                    auto ikey = make_index_key(index, insert_data);
                     committed_insert_key_rids_[ix_name + "\x1f" +
-                        std::string(ikey.begin(), ikey.end())] = log_rec.rid_;
+                        std::string(ikey.begin(), ikey.end())] = rid;
                 }
             }
         }
@@ -765,11 +798,13 @@ void RecoveryManager::undo() {
     const auto t0 = std::chrono::steady_clock::now();
     index_repair_candidates_.clear();
 
-    // 预收集：全量 WAL 中"已提交 INSERT 的索引键 → rid"映射，供 undo 后 final
-    // 收敛把被中止行占用的索引键重指向同键的已提交行（方案3，见
-    // collect_committed_insert_rids）。slot 归属保护判定（latest_committed_offsets_）
-    // 已改由 redo 阶段按重放顺序收集（对齐参考实现），见 redo()。
-    collect_committed_insert_rids();
+    // 预收集（全量 WAL，含 checkpoint 前）：
+    //   1) latest_committed_offsets_：已提交 INSERT/DELETE/UPDATE 的 rid → WAL 偏移，
+    //      供 undo 三分支按日志时间序判定"本事务日志之后是否已有已提交写入"，
+    //      避免撤销误回滚已提交数据（SUM(stock.s_order_cnt) 偏低 / COUNT 偏差根因）；
+    //   2) committed_insert_key_rids_：已提交 INSERT 的索引键 → rid，供 undo 后
+    //      final 收敛把被中止行占用的索引键重指向同键的已提交行（方案3）。
+    collect_committed_maps();
 
     for (int i = static_cast<int>(log_entries_.size()) - 1; i >= 0; --i) {
         auto& entry = log_entries_[i];
