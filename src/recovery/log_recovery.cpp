@@ -611,6 +611,61 @@ void RecoveryManager::collect_committed_update_offsets() {
     }
 }
 
+// ============================================================
+// 预扫描：收集每个 rid 的全部 INSERT 历史（日志序），供 undo DELETE 判定归属
+//
+// 场景：T0(commit) INSERT X @ slot R → T1(未提交) DELETE X → T2(commit) INSERT Y
+// 复用 slot R → SIGKILL。恢复期 undo DELETE 发现 slot R 已被 Y 占用且字节不同，
+// 无法用 memcmp 判定 X 是否应恢复。正确判据：插入 X 的那条 INSERT（slot R 上、
+// 本 DELETE 之前最近一条）是否来自已提交事务——是则 X 是已提交行，必须恢复到
+// 新空闲 slot；否则 X 属未提交事务，由该事务的 undo INSERT 收敛，不得复活幽灵。
+// 纯 key 表（如 new_orders）字节完全相同，必须按日志序而非内容判定。
+// ============================================================
+void RecoveryManager::collect_rid_insert_history() {
+    rid_insert_history_.clear();
+
+    int size = static_cast<int>(log_image_.size());
+    if (size <= LOG_HEADER_SIZE) return;
+
+    // 第一遍：确定哪些事务已提交
+    std::set<txn_id_t> committed;
+    int offset = 0;
+    while (offset + LOG_HEADER_SIZE <= size) {
+        LogRecord header;
+        header.deserialize(log_image_.data() + offset);
+        if (header.log_tot_len_ < LOG_HEADER_SIZE ||
+            static_cast<int64_t>(offset) + header.log_tot_len_ > size) {
+            break;
+        }
+        if (header.log_type_ == LogType::commit) {
+            committed.insert(header.log_tid_);
+        }
+        offset += header.log_tot_len_;
+    }
+
+    // 第二遍：按日志序追加每 rid 的 INSERT 历史（offset 递增有序）
+    offset = 0;
+    while (offset + LOG_HEADER_SIZE <= size) {
+        LogRecord header;
+        header.deserialize(log_image_.data() + offset);
+        if (header.log_tot_len_ < LOG_HEADER_SIZE ||
+            static_cast<int64_t>(offset) + header.log_tot_len_ > size) {
+            break;
+        }
+        if (header.log_type_ == LogType::INSERT) {
+            InsertLogRecord log_rec;
+            log_rec.deserialize(log_image_.data() + offset);
+            std::string tab_name(log_rec.table_name_, log_rec.table_name_size_);
+            if (sm_manager_->db_.is_table(tab_name)) {
+                auto* fh = sm_manager_->fhs_.at(tab_name).get();
+                rid_insert_history_[{fh->GetFd(), log_rec.rid_.page_no, log_rec.rid_.slot_no}]
+                    .emplace_back(offset, committed.count(header.log_tid_) > 0);
+            }
+        }
+        offset += header.log_tot_len_;
+    }
+}
+
 void RecoveryManager::undo() {
     size_t error_count = 0;
     const auto t0 = std::chrono::steady_clock::now();
@@ -624,6 +679,9 @@ void RecoveryManager::undo() {
     if (redo_base_ > 0) {
         collect_committed_insert_rids();
     }
+    // 全量 WAL 的 rid INSERT 历史：供 undo DELETE 判定"原 slot 被复用时被删行
+    // 是否由已提交事务插入"。必须在整个 WAL（含 checkpoint 前）上扫描。
+    collect_rid_insert_history();
 
     for (int i = static_cast<int>(log_entries_.size()) - 1; i >= 0; --i) {
         auto& entry = log_entries_[i];
@@ -695,7 +753,9 @@ void RecoveryManager::undo() {
                     break;
                 }
                 case LogType::DELETE: {
-                    // undo DELETE = 重新插入记录
+                    // undo DELETE = 重新插入记录。对齐参考实现的 restore_record_if_matches：
+                    //   缺失（slot 空闲）→ 原位置恢复；已是 desired → 幂等跳过；
+                    //   被其他记录占用 → 需判定被删行归属后决定恢复或跳过。
                     DeleteLogRecord log_rec;
                     log_rec.deserialize(log_buf);
                     std::string tab_name(log_rec.table_name_, log_rec.table_name_size_);
@@ -704,27 +764,57 @@ void RecoveryManager::undo() {
                     auto* fh = sm_manager_->fhs_.at(tab_name).get();
                     ensure_page_exists(fh, log_rec.rid_.page_no);
                     if (!is_record_safe(buffer_pool_manager_, fh, log_rec.rid_)) {
-                        // 原 slot 仍空闲：恢复原位置
+                        // 原 slot 仍空闲（被删记录的物理删除已落盘）：恢复原位置
                         fh->insert_record(log_rec.rid_, log_rec.delete_value_.data);
                         ensure_index_points_to(sm_manager_, tab_name,
                                                log_rec.delete_value_.data, log_rec.rid_);
                     } else {
-                        // 原 slot 被占用：很可能是"未提交 DELETE 释放的 slot 已被其它
-                        // 已提交 INSERT 复用"。该事务的删除必须撤销 —— 被删除的已提交行
-                        // 必须恢复，否则恢复后 COUNT 少 1、关键点查询返回 0 行。
-                        // 若当前占用者正是被删除的记录本身（物理删除未落盘），数据已恢复，
-                        // 只需幂等补齐索引；否则将其恢复到新的空闲 slot（不能覆盖已提交行）。
+                        // 原 slot 被占用：仅当占用者正是被删值本身（物理删除未落盘）时
+                        // 幂等补齐索引。若被其他记录占用，说明该 slot 已被后来的事务复用
+                        // （典型：已提交 NewOrder 复用了"已中止 INSERT + 已中止 DELETE"
+                        // 释放的 slot）。此时不能一律跳过：被删行若由已提交事务插入
+                        // （T0 commit INSERT X → T1 未提交 DELETE X → T2 commit INSERT Y
+                        // 复用 slot），撤销本 DELETE 必须恢复 X——但原 slot 已属已提交的 Y，
+                        // 只能恢复到新空闲 slot 并重建索引，否则已提交行 X 永久丢失
+                        // （恢复后 COUNT/点查少行的根因）。反之若被删行由未提交事务插入
+                        // （该事务 INSERT 后又 DELETE），其最终归属由该事务的 undo INSERT
+                        // 收敛，此处必须跳过，否则会"复活"一行本不存在的幽灵记录
+                        // （恢复后 COUNT 多行的根因）。判定依据：slot 上、本 DELETE 日志
+                        // 之前最近一条 INSERT 是否来自已提交事务（纯 key 表 memcmp 无法
+                        // 区分归属，必须按日志序判定）。
                         auto cur = fh->get_record(log_rec.rid_, nullptr);
                         size_t rec_size = fh->get_file_hdr().record_size;
-                        if (cur == nullptr ||
-                            std::memcmp(cur->data, log_rec.delete_value_.data, rec_size) != 0) {
-                            Rid new_rid = fh->insert_record(log_rec.delete_value_.data, nullptr);
-                            ensure_index_points_to(sm_manager_, tab_name,
-                                                   log_rec.delete_value_.data, new_rid);
-                        } else {
+                        if (cur != nullptr &&
+                            std::memcmp(cur->data, log_rec.delete_value_.data, rec_size) == 0) {
                             // 记录已在原位置，补齐可能缺失的索引项（确保指向本行 rid）
                             ensure_index_points_to(sm_manager_, tab_name,
                                                    log_rec.delete_value_.data, log_rec.rid_);
+                        } else {
+                            // 二分查找本 DELETE 之前（offset 严格小于 entry.offset）的
+                            // 最后一条 INSERT，判定其事务是否已提交。
+                            auto hist_key = std::tuple<int, int, int>{
+                                fh->GetFd(), log_rec.rid_.page_no, log_rec.rid_.slot_no};
+                            auto hist_it = rid_insert_history_.find(hist_key);
+                            if (hist_it != rid_insert_history_.end()) {
+                                auto& hist = hist_it->second;  // offset 递增有序
+                                int lo = 0, hi = static_cast<int>(hist.size());
+                                while (lo < hi) {
+                                    int mid = (lo + hi) / 2;
+                                    if (hist[mid].first < entry.offset) {
+                                        lo = mid + 1;
+                                    } else {
+                                        hi = mid;
+                                    }
+                                }
+                                if (lo > 0 && hist[lo - 1].second) {
+                                    // 被删行由已提交事务插入：恢复到新空闲 slot
+                                    Rid new_rid = fh->insert_record(
+                                        log_rec.delete_value_.data, nullptr);
+                                    ensure_index_points_to(sm_manager_, tab_name,
+                                                           log_rec.delete_value_.data,
+                                                           new_rid);
+                                }
+                            }
                         }
                     }
                     break;

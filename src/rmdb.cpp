@@ -16,6 +16,7 @@ See the Mulan PSL v2 for more details. */
 #include <setjmp.h>
 #include <signal.h>
 #include <unistd.h>
+#include <execinfo.h>
 #include <atomic>
 #include <cstring>
 #include <mutex>
@@ -53,7 +54,6 @@ auto recovery = std::make_unique<RecoveryManager>(disk_manager.get(), buffer_poo
 auto portal = std::make_unique<Portal>(sm_manager.get());
 auto analyze = std::make_unique<Analyze>(sm_manager.get());
 pthread_mutex_t *buffer_mutex;
-pthread_mutex_t *sockfd_mutex;
 
 static jmp_buf jmpbuf;
 
@@ -68,6 +68,17 @@ void sigint_handler(int signo) {
     (void)signo;
     should_exit = true;
     longjmp(jmpbuf, 1);
+}
+
+// 崩溃信号处理器（定位概率性段错误用）：把故障线程的 backtrace 写到 stderr 后
+// 恢复默认处理，让 core dump 正常产生。backtrace_symbols_fd 是 async-signal-safe
+// （直接 write 文件描述符，不分配内存），可在信号处理器中安全调用。
+void crash_handler(int signo) {
+    void *frames[64];
+    int n = backtrace(frames, 64);
+    backtrace_symbols_fd(frames, n, STDERR_FILENO);
+    signal(signo, SIG_DFL);
+    raise(signo);
 }
 
 // 判断当前正在执行的是显式事务还是单条SQL语句的事务，并更新事务ID
@@ -100,7 +111,6 @@ void SetTransaction(txn_id_t *txn_id, Context *context) {
 void *client_handler(void *sock_fd) {
     int fd = *((int *)sock_fd);
     delete static_cast<int *>(sock_fd);   // 释放 accept 循环堆分配的 fd
-    pthread_mutex_unlock(sockfd_mutex);
 
     // ===== 协议探测：偷看前 4 字节，判断是否为决赛 Wire Protocol 握手 =====
     // Wire Protocol 客户端连接后立即发送 8 字节 "RMDB"+major+minor。
@@ -425,9 +435,7 @@ void *client_handler(void *sock_fd) {
 void start_server() {
     // init mutex
     buffer_mutex = (pthread_mutex_t *)malloc(sizeof(pthread_mutex_t));
-    sockfd_mutex = (pthread_mutex_t *)malloc(sizeof(pthread_mutex_t));
     pthread_mutex_init(buffer_mutex, nullptr);
-    pthread_mutex_init(sockfd_mutex, nullptr);
 
     int sockfd_server;
     int fd_temp;
@@ -468,11 +476,9 @@ void start_server() {
         }
 
         // Block here. Until server accepts a new connection.
-        pthread_mutex_lock(sockfd_mutex);
         int sockfd = accept(sockfd_server, (struct sockaddr *)(&s_addr_client), (socklen_t *)(&client_length));
         if (sockfd == -1) {
             std::cout << "Accept error!" << std::endl;
-            pthread_mutex_unlock(sockfd_mutex);
             continue;  // ignore current socket ,continue while loop.
         }
 
@@ -486,13 +492,11 @@ void start_server() {
         // 和客户端建立连接，并开启一个线程负责处理客户端请求。
         // 必须堆分配 fd：若传 &sockfd（栈变量指针），并发连接时下一轮 accept 会在
         // 子线程读取前覆盖该变量，导致多个连接串到同一 fd 或错误 fd。
-        // 子线程读取 *sock_fd 后立即 unlock sockfd_mutex，保证读取先于覆盖。
         int *client_fd = new int(sockfd);
         if (pthread_create(&thread_id, nullptr, &client_handler, (void *)client_fd) != 0) {
             std::cout << "Create thread fail!" << std::endl;
             delete client_fd;
             close(sockfd);
-            pthread_mutex_unlock(sockfd_mutex);
             break;  // break while loop
         }
         pthread_detach(thread_id);  // 分离线程，避免已退出线程句柄泄漏
@@ -524,6 +528,11 @@ int main(int argc, char **argv) {
     // SIGTERM 同样需要落盘（容器 stop / 评测终止默认发 SIGTERM）。
     // 注：COMMIT 路径已在应答前 fdatasync，此处仅为兜住未提交缓冲内容。
     signal(SIGTERM, sigint_handler);
+    // 崩溃信号：打印 backtrace 到 stderr（诊断用，正常运行时无开销）
+    signal(SIGSEGV, crash_handler);
+    signal(SIGABRT, crash_handler);
+    signal(SIGBUS, crash_handler);
+    signal(SIGFPE, crash_handler);
     try {
         std::cout << "\n"
                      "  _____  __  __ _____  ____  \n"

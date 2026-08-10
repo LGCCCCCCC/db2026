@@ -12,9 +12,11 @@ See the Mulan PSL v2 for more details. */
 
 #include <cfloat>
 #include <climits>
+#include <cstdint>
 #include <cstring>
 #include <memory>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 #include "execution_defs.h"
@@ -62,6 +64,22 @@ private:
     size_t cursor_ = 0;
     bool fast_no_chains_ = false;              // 本表无版本链：索引条目即提交数据
 
+    // 索引流本次已访问的 rid 集合（仅在需要补充扫描时维护）：补充扫描用
+    // "该 rid 是否已被索引流覆盖" 作为去重判据，而非物理存在性。
+    // 原因：并发 DELETE 在 delete_entry（摘索引条目）到 delete_record（物理删除）
+    // 之间存在窗口——行"物理仍在但索引条目已摘除"。此时若按 fh_->is_record
+    // 判定，补充扫描会把这条本快照可见的行误判为"普通扫描已处理"而丢弃
+    // （索引流漏读，MIN/COUNT 语义分叉的直接根因）；反之若索引流已访问过该 rid
+    // 而物理删除在扫描后完成，按物理存在性判定又会重复计数。因此统一按
+    // "索引流覆盖"集合去重（对齐参考库 visible_index_records 的 seen 语义）。
+    std::unordered_set<uint64_t> index_rids_;
+    bool needs_collect_ = false;               // 需要补充扫描（有版本链且有未稳定条目）
+
+    static uint64_t rid_key(const Rid &r) {
+        return (static_cast<uint64_t>(static_cast<uint32_t>(r.page_no)) << 32) |
+               static_cast<uint32_t>(r.slot_no);
+    }
+
     // 取 rid 的 MVCC 可见版本；不可见返回 false。
     bool fetch_visible_record(const Rid &rid, std::unique_ptr<RmRecord> &out) {
         if (fast_no_chains_) {
@@ -106,22 +124,18 @@ private:
     // 补充记录：快照开始后其他事务删除并提交、本快照仍应可见（索引条目已移除），
     // 返回满足全部查询条件的 (rid, 可见记录)。与 SeqScan 的 get_visible_absent_records 语义一致。
     std::vector<std::pair<Rid, RmRecord>> collect_visible_absent() {
-        if (fast_no_chains_ || context_ == nullptr || context_->mvcc_mgr_ == nullptr ||
-            context_->txn_ == nullptr || !is_mvcc_level(context_->txn_->get_isolation_level())) {
+        if (!needs_collect_) {
             return {};
         }
-        // 本表无任何未稳定版本链 ⇒ 补充必为空集，直接跳过 O(全表 deleted_rids 集合) 的遍历。
-        // 语义等价性：beginTuple 时刻集合为空 ⇒ 此刻构建补充也必为空；与 beginTuple 同时发生的
-        // 并发删/改无论是否走本门控都存在相同竞速窗口，行为等价。
-        if (!context_->mvcc_mgr_->table_has_unsettled_entries(tab_name_)) {
-            return {};
-        }
+        // is_present = "该 rid 已被索引流覆盖"（index_rids_ 去重），而非物理存在性。
+        // 见 index_rids_ 成员注释：W2 窗口（索引已摘、物理仍在）的行必须补回，
+        // 而索引流已访问过的行不得重复计数。
         return context_->mvcc_mgr_->get_visible_absent_records(
             tab_name_,
             context_->txn_->get_transaction_id(),
             context_->txn_->get_start_ts(),
             context_->txn_->get_active_at_begin(),
-            [this](const Rid& r) { return fh_->is_record(r); },
+            [this](const Rid& r) { return index_rids_.count(rid_key(r)) > 0; },
             [this](const char* data) {
                 return conds_.empty() || eval_conds_on_record(data, full_cols_, conds_);
             });
@@ -141,13 +155,16 @@ private:
             if (prefix_bytes_ > 0 && memcmp(cur.data(), prefix_.data(), prefix_bytes_) != 0) {
                 break;  // 已越过本分区范围
             }
+            Rid rid = scan.rid();
+            if (needs_collect_) {
+                index_rids_.insert(rid_key(rid));
+            }
             if (index_only) {
                 // 无残余条件且无版本链：索引条目即提交数据，直接计数
                 ++count;
                 scan.next();
                 continue;
             }
-            Rid rid = scan.rid();
             std::unique_ptr<RmRecord> rec;
             if (fetch_visible_record(rid, rec) &&
                 (residual_conds_.empty() ||
@@ -255,6 +272,13 @@ public:
 
         fast_no_chains_ = (context_ == nullptr || context_->mvcc_mgr_ == nullptr ||
                            !context_->mvcc_mgr_->table_has_version_chains(tab_name_));
+        needs_collect_ = !fast_no_chains_ && context_ != nullptr && context_->mvcc_mgr_ != nullptr &&
+                         context_->txn_ != nullptr &&
+                         is_mvcc_level(context_->txn_->get_isolation_level()) &&
+                         context_->mvcc_mgr_->table_has_unsettled_entries(tab_name_);
+        if (needs_collect_) {
+            index_rids_.clear();
+        }
 
         int count = count_visible_entries();
         memcpy(output_tuple_.data, &count, sizeof(int));

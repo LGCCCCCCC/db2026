@@ -930,66 +930,78 @@ public:
         }
 
         if (my_versions.empty()) {
-            // 没有反向索引信息（兼容旧数据），回退到全量遍历所有分片
-            for (auto& shard : shards_) {
-                std::lock_guard<std::mutex> lock(shard.latch);
-                for (auto& [tab_name, rid_map] : shard.store) {
-                    for (auto& [rid, versions] : rid_map) {
-                        for (auto& ver : versions) {
-                            if (ver.created_by == txn_id && ver.create_ts == INVALID_TS) {
-                                ver.create_ts = commit_ts;
-                            }
-                            if (ver.deleted_by == txn_id && ver.delete_ts == INVALID_TS) {
-                                ver.delete_ts = commit_ts;
-                            }
-                        }
-                    }
-                }
-            }
+            // 无反向索引登记 ⟺ 本事务未产生任何 MVCC 写（所有写路径——create_version
+            // 及 mark_delete 各分支——都无条件登记 txn_versions_）。此时无需发布任何
+            // 时间戳，直接返回。【性能关键】排名期"写意向冲突"在批执行前即 abort，
+            // 写集为空却会走到这里；旧实现回退到全量遍历 64 分片（O(全库版本链)），
+            // 每次读提交/意向冲突 abort 都付出全库扫描代价，是 abort 热点的最大单一
+            // 来源（对齐参考实现：空写集 commit/abort 不做任何版本处理）。
             return;
         }
 
-        // 逐个 (tab_name, rid) 处理：路由到分片锁，短暂持锁
-        for (auto& [tab_name, rid] : my_versions) {
-            auto& shard = shards_[shard_for(tab_name, rid)];
+        // 逐个 (tab_name, rid) 处理：按 (分片, 表, rid) 排序分组 → 每个分片只加锁
+        // 一次，组内相邻去重（重复登记只处理一次）。TPC-C 写集高度集中（district/
+        // stock 单页热点 → 同一分片），锁获取从 O(写集) 降到 O(触及分片数)。
+        std::sort(my_versions.begin(), my_versions.end(),
+                  [this](const std::pair<std::string, Rid>& a,
+                         const std::pair<std::string, Rid>& b) {
+                      const size_t sa = shard_for(a.first, a.second);
+                      const size_t sb = shard_for(b.first, b.second);
+                      if (sa != sb) return sa < sb;
+                      return a < b;
+                  });
+
+        for (size_t i = 0; i < my_versions.size();) {
+            const size_t sidx = shard_for(my_versions[i].first, my_versions[i].second);
+            auto& shard = shards_[sidx];
             std::lock_guard<std::mutex> lock(shard.latch);
-            auto tab_it = shard.store.find(tab_name);
-            if (tab_it == shard.store.end()) continue;
-            auto rid_it = tab_it->second.find(rid);
-            if (rid_it == tab_it->second.end()) continue;
+            std::pair<std::string, Rid>* prev = nullptr;
+            do {
+                auto& entry = my_versions[i];
+                if (prev == nullptr || !(*prev == entry)) {
+                    prev = &entry;
+                    const auto& [tab_name, rid] = entry;
+                    auto tab_it = shard.store.find(tab_name);
+                    if (tab_it == shard.store.end()) continue;
+                    auto rid_it = tab_it->second.find(rid);
+                    if (rid_it == tab_it->second.end()) continue;
 
-            // 更新时间戳
-            for (auto& ver : rid_it->second) {
-                if (ver.created_by == txn_id && ver.create_ts == INVALID_TS) {
-                    ver.create_ts = commit_ts;
-                }
-                if (ver.deleted_by == txn_id && ver.delete_ts == INVALID_TS) {
-                    ver.delete_ts = commit_ts;
-                }
-            }
-
-            // 无并发事务时立即清理版本链，防止 version_store_ 无限增长
-            if (no_concurrent_txns) {
-                auto& versions = rid_it->second;
-                if (!versions.empty()) {
-                    const auto& latest = versions.back();
-                    if (latest.delete_ts != INVALID_TS) {
-                        // 最新版本已提交删除，整条从 map 移除
-                        tab_it->second.erase(rid_it);
-                        // 同步清理删除索引
-                        auto di = shard.deleted_rids.find(tab_name);
-                        if (di != shard.deleted_rids.end()) {
-                            di->second.erase(rid);
-                            if (di->second.empty()) shard.deleted_rids.erase(di);
+                    // 更新时间戳
+                    for (auto& ver : rid_it->second) {
+                        if (ver.created_by == txn_id && ver.create_ts == INVALID_TS) {
+                            ver.create_ts = commit_ts;
                         }
-                    } else if (versions.size() > 1) {
-                        // 只保留最新版本
-                        RecordVersion latest_copy = versions.back();
-                        versions.clear();
-                        versions.push_back(std::move(latest_copy));
+                        if (ver.deleted_by == txn_id && ver.delete_ts == INVALID_TS) {
+                            ver.delete_ts = commit_ts;
+                        }
+                    }
+
+                    // 无并发事务时立即清理版本链，防止 version_store_ 无限增长
+                    if (no_concurrent_txns) {
+                        auto& versions = rid_it->second;
+                        if (!versions.empty()) {
+                            const auto& latest = versions.back();
+                            if (latest.delete_ts != INVALID_TS) {
+                                // 最新版本已提交删除，整条从 map 移除
+                                tab_it->second.erase(rid_it);
+                                // 同步清理删除索引
+                                auto di = shard.deleted_rids.find(tab_name);
+                                if (di != shard.deleted_rids.end()) {
+                                    di->second.erase(rid);
+                                    if (di->second.empty()) shard.deleted_rids.erase(di);
+                                }
+                            } else if (versions.size() > 1) {
+                                // 只保留最新版本
+                                RecordVersion latest_copy = versions.back();
+                                versions.clear();
+                                versions.push_back(std::move(latest_copy));
+                            }
+                        }
                     }
                 }
-            }
+                ++i;
+            } while (i < my_versions.size() &&
+                     shard_for(my_versions[i].first, my_versions[i].second) == sidx);
         }
 
         // 退役队列模型：把本事务写过的版本按 commit_ts 登记退役，
@@ -1511,72 +1523,70 @@ public:
         }
 
         if (my_versions.empty()) {
-            // 兼容回退：全量遍历所有分片
-            for (auto& shard : shards_) {
-                std::lock_guard<std::mutex> lock(shard.latch);
-                for (auto& [tab_name, rid_map] : shard.store) {
-                    for (auto& [rid, versions] : rid_map) {
-                        versions.erase(
-                            std::remove_if(versions.begin(), versions.end(),
-                                [txn_id](const RecordVersion& v) { return v.created_by == txn_id; }),
-                            versions.end());
-                        for (auto& ver : versions) {
-                            if (ver.deleted_by == txn_id) {
-                                ver.deleted_by = INVALID_TXN_ID;
-                                ver.delete_ts = INVALID_TS;
+            // 无反向索引登记 ⟺ 本事务未产生任何 MVCC 写（所有写路径都无条件登记
+            // txn_versions_）。此时无需清理任何版本链，直接返回。【性能关键】排名期
+            // "写意向冲突"在批执行前即 abort（未创建任何版本），旧实现回退到全量
+            // 遍历 64 分片（O(全库版本链) 的 remove_if），每次冲突 abort 都付出全库
+            // 扫描代价 —— 这是 abort 热点（gprof 8.8s / 32% CPU）的最大单一来源。
+            // 对齐参考实现：空写集 abort 不做任何版本处理。
+            return;
+        }
+
+        // 按 (分片, 表, rid) 排序：分片组连续 → 每个分片只加锁一次；组内相邻去重
+        // （同一 (表,rid) 可能被重复登记，如 INSERT+DELETE 同行的组合写集）。
+        // TPC-C 写集高度集中（district/stock 单页热点 → 同一分片），锁获取次数从
+        // O(写集) 降到 O(触及分片数)，显著缓解热点分片锁争用。
+        std::sort(my_versions.begin(), my_versions.end(),
+                  [this](const std::pair<std::string, Rid>& a,
+                         const std::pair<std::string, Rid>& b) {
+                      const size_t sa = shard_for(a.first, a.second);
+                      const size_t sb = shard_for(b.first, b.second);
+                      if (sa != sb) return sa < sb;
+                      return a < b;
+                  });
+
+        for (size_t i = 0; i < my_versions.size();) {
+            const size_t sidx = shard_for(my_versions[i].first, my_versions[i].second);
+            auto& shard = shards_[sidx];
+            std::lock_guard<std::mutex> lock(shard.latch);
+            std::pair<std::string, Rid>* prev = nullptr;
+            do {
+                auto& entry = my_versions[i];
+                // 去重：重复登记只处理一次（组内按完整键有序，重复项相邻）
+                if (prev == nullptr || !(*prev == entry)) {
+                    prev = &entry;
+                    const auto& [tab_name, rid] = entry;
+                    auto tab_it = shard.store.find(tab_name);
+                    if (tab_it != shard.store.end()) {
+                        auto rid_it = tab_it->second.find(rid);
+                        if (rid_it != tab_it->second.end()) {
+                            auto& versions = rid_it->second;
+                            if (!versions.empty()) {
+                                // 单趟：擦除本事务创建且未提交的版本 + 撤销本事务的
+                                // 删除标记。对齐参考实现（a2a07）的 abort 语义：立即
+                                // 撤销未提交效果、不留"幽灵层"，保证 chain_all_settled_
+                                // before 不被未提交层长期阻塞（否则补漏登记永不收敛）。
+                                versions.erase(
+                                    std::remove_if(versions.begin(), versions.end(),
+                                        [txn_id](RecordVersion& v) {
+                                            if (v.created_by == txn_id) return true;
+                                            if (v.deleted_by == txn_id) {
+                                                v.deleted_by = INVALID_TXN_ID;
+                                                v.delete_ts = INVALID_TS;
+                                            }
+                                            return false;
+                                        }),
+                                    versions.end());
+                                if (versions.empty()) {
+                                    tab_it->second.erase(rid_it);  // 空链从 store 移除
+                                }
                             }
                         }
                     }
                 }
-            }
-            return;
-        }
-
-        for (auto& [tab_name, rid] : my_versions) {
-            auto& shard = shards_[shard_for(tab_name, rid)];
-            std::lock_guard<std::mutex> lock(shard.latch);
-            auto tab_it = shard.store.find(tab_name);
-            if (tab_it == shard.store.end()) continue;
-            auto rid_it = tab_it->second.find(rid);
-            if (rid_it == tab_it->second.end()) continue;
-            auto& versions = rid_it->second;
-            // 移除该事务创建的版本
-            versions.erase(
-                std::remove_if(versions.begin(), versions.end(),
-                    [txn_id](const RecordVersion& v) { return v.created_by == txn_id; }),
-                versions.end());
-            // 清除该事务的删除标记
-            bool still_has_delete = false;
-            for (auto& ver : versions) {
-                if (ver.deleted_by == txn_id) {
-                    ver.deleted_by = INVALID_TXN_ID;
-                    ver.delete_ts = INVALID_TS;
-                }
-                if (ver.deleted_by != INVALID_TXN_ID || ver.delete_ts != INVALID_TS) {
-                    still_has_delete = true;
-                }
-            }
-            // 如果该 rid 的版本链中不再有任何删除标记，从 deleted_rids_ 中移除
-            if (!still_has_delete) {
-                auto di = shard.deleted_rids.find(tab_name);
-                if (di != shard.deleted_rids.end()) {
-                    di->second.erase(rid);
-                    if (di->second.empty()) shard.deleted_rids.erase(di);
-                }
-            }
-            // 版本链已空：该 rid 不再有可补漏的版本，清理键级登记。非空链不清理
-            // （可能含其他事务的版本，残留也只是候选，查询侧会重新计算可见性过滤）。
-            if (versions.empty()) {
-                auto cci = shard.changed_col_rids.find(tab_name);
-                if (cci != shard.changed_col_rids.end()) {
-                    for (auto cmit = cci->second.begin(); cmit != cci->second.end(); ) {
-                        cmit->second.erase(rid);
-                        if (cmit->second.empty()) cmit = cci->second.erase(cmit);
-                        else ++cmit;
-                    }
-                    if (cci->second.empty()) shard.changed_col_rids.erase(cci);
-                }
-            }
+                ++i;
+            } while (i < my_versions.size() &&
+                     shard_for(my_versions[i].first, my_versions[i].second) == sidx);
         }
     }
 
@@ -1652,11 +1662,18 @@ public:
     }
 
     /**
-     * 收集本表"物理上已不存在但对当前事务快照仍可见"的记录。
-     * 用于补充 SeqScan：当其他事务删除并提交了某记录，物理 slot 已释放，
-     * 但当前事务（旧快照）按 MVCC 规则仍应看到该记录。
+     * 收集本表"索引/物理上已不存在但对当前事务快照仍可见"的记录。
+     * 用于补充 SeqScan / IndexScan / 索引聚合执行器：当其他事务删除并提交了某记录，
+     * 物理 slot 已释放（或索引条目已摘除），但当前事务（旧快照）按 MVCC 规则仍应
+     * 看到该记录。
      *
-     * @param is_present 回调：判断某 rid 是否物理存在（物理存在的由普通扫描负责）
+     * @param is_present 回调：判断某 rid 是否已由调用方的主扫描覆盖。
+     *        物理扫描（SeqScan）传入"物理存在"（fh_->is_record），因为其主扫描覆盖
+     *        所有物理存在的行；索引流扫描（IndexScan / 索引聚合执行器）必须传入
+     *        "索引流已访问过该 rid"的集合判据——删除执行存在 delete_entry（摘索引）
+     *        到 delete_record（物理删除）之间的窗口，物理存在性无法代表索引流覆盖，
+     *        按物理存在性过滤会漏读窗口内本快照可见的行，同时无法防止"索引流已见、
+     *        物理后删"造成的重复计数。
      */
     std::vector<std::pair<Rid, RmRecord>> get_visible_absent_records(
             const std::string& tab_name, txn_id_t txn_id,

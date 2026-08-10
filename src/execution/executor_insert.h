@@ -76,22 +76,32 @@ class InsertExecutor : public AbstractExecutor {
             reuse_check = [mgr, tab](const Rid &r) { return mgr->is_rid_reusable(*tab, r); };
             reuse_check_ptr = &reuse_check;
         }
-        // MVCC 下延迟可见：物理行先写入但对外不可见，待版本链建立后再发布。
-        // 否则 ①物理插入 ②建索引 ③create_version 之间存在窗口，并发扫描会因
-        // get_visible_version 返回 0（无版本链）而回退读物理文件，脏读到未提交插入。
-        rid_ = fh_->insert_record(rec.data, context_, reuse_check_ptr, mvcc_mode);
+        // WAL-before-page 屏障：物理插入 → WAL 追加 → 设页 LSN 全段持共享锁，
+        // 与 STATIC_CHECKPOINT 的独占屏障互斥。否则并发 CHECKPOINT 的
+        // flush_all_pages 可能在 WAL 记录追加前把携带新行的脏页落盘，SIGKILL
+        // 后该 INSERT 日志永久丢失、恢复无法撤销 → 未提交行残留（COUNT 多行）。
+        const bool ins_wal = (context_ != nullptr && context_->log_mgr_ != nullptr &&
+                              context_->txn_ != nullptr);
+        {
+            WriteBarrierGuard ins_barrier(ins_wal ? context_->log_mgr_ : nullptr);
 
-        // WAL: 物理修改后立即写 INSERT 日志 + 设置页 LSN（WAL-before-page）。
-        // 必须在索引插入/MVCC 检测之前：此后页已 unpin，若被 CHECKPOINT 的
-        // flush_all_pages 或页驱逐落盘，而日志尚未写入 WAL，恢复时该行无日志可
-        // 撤销（COUNT 多行，云端 post-crash +14/+11 签名）。提前写日志后，索引/
-        // MVCC 失败导致的行回滚由事务级 undo 幂等兜底。
-        if (context_->log_mgr_ != nullptr && context_->txn_ != nullptr) {
-            InsertLogRecord log_rec(context_->txn_->get_transaction_id(), rec, rid_, tab_name_);
-            log_rec.prev_lsn_ = context_->txn_->get_prev_lsn();
-            lsn_t lsn = context_->log_mgr_->add_log_to_buffer(&log_rec);
-            context_->txn_->set_prev_lsn(lsn);
-            sm_manager_->get_bpm()->set_page_lsn(PageId{fh_->GetFd(), rid_.page_no}, lsn);
+            // MVCC 下延迟可见：物理行先写入但对外不可见，待版本链建立后再发布。
+            // 否则 ①物理插入 ②建索引 ③create_version 之间存在窗口，并发扫描会因
+            // get_visible_version 返回 0（无版本链）而回退读物理文件，脏读到未提交插入。
+            rid_ = fh_->insert_record(rec.data, context_, reuse_check_ptr, mvcc_mode);
+
+            // WAL: 物理修改后立即写 INSERT 日志 + 设置页 LSN（WAL-before-page）。
+            // 必须在索引插入/MVCC 检测之前：此后页已 unpin，若被 CHECKPOINT 的
+            // flush_all_pages 或页驱逐落盘，而日志尚未写入 WAL，恢复时该行无日志可
+            // 撤销（COUNT 多行，云端 post-crash +14/+11 签名）。提前写日志后，索引/
+            // MVCC 失败导致的行回滚由事务级 undo 幂等兜底。
+            if (ins_wal) {
+                InsertLogRecord log_rec(context_->txn_->get_transaction_id(), rec, rid_, tab_name_);
+                log_rec.prev_lsn_ = context_->txn_->get_prev_lsn();
+                lsn_t lsn = context_->log_mgr_->add_log_to_buffer(&log_rec);
+                context_->txn_->set_prev_lsn(lsn);
+                sm_manager_->get_bpm()->set_page_lsn(PageId{fh_->GetFd(), rid_.page_no}, lsn);
+            }
         }
 
         // RAII：无论正常返回还是任意路径抛异常，都会发布（对已回滚的 rid 是无害的空操作），
@@ -116,7 +126,13 @@ class InsertExecutor : public AbstractExecutor {
             page_id_t insert_result = ih->insert_entry(key, rid_, context_->txn_);
             delete[] key;
             if (insert_result == IX_NO_PAGE) {
-                // 唯一性约束冲突，回滚已插入的记录
+                // 唯一性约束冲突：这是并发事务之间的正常写写冲突（典型如 NewOrder
+                // 并发读到相同 d_next_o_id 撞同一 (o_w_id,o_d_id,o_id)），必须返回
+                // 可重试的 TransactionAbortException，让上层（tester 的 AUTO_ABORT）
+                // 重试整个事务后重新读到已递增的序号。若抛 InternalError 会被 tester
+                // 判为不可重试 ERROR，32 客户端高并发下 NewOrder 撞车概率不低，
+                // 排名期必 FAIL。
+                // 回滚已插入的记录
                 fh_->delete_record(rid_, context_);
                 // 回滚已成功插入的前面几个索引
                 for (size_t k = 0; k < i; ++k) {
@@ -132,7 +148,8 @@ class InsertExecutor : public AbstractExecutor {
                     rollback_ih->delete_entry(rollback_key, rid_, context_->txn_);
                     delete[] rollback_key;
                 }
-                throw InternalError("Duplicate key violates unique index constraint");
+                throw TransactionAbortException(context_->txn_->get_transaction_id(),
+                                                AbortReason::UNIQUE_KEY_CONFLICT);
             }
         }
         
