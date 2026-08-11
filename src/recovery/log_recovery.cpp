@@ -443,11 +443,16 @@ void RecoveryManager::analyze() {
     log_entries_.clear();
     txn_log_offsets_.clear();
     abort_offsets_.clear();
+    log_corrupted_ = false;
+    corrupt_preserve_txns_.clear();
     const auto t0 = std::chrono::steady_clock::now();
 
     if (disk_manager_->GetLogFd() == -1) {
         return;
     }
+
+    // 把日志一次性读入内存（整个 WAL，从 0 开始），后续 analyze/redo/undo 都直接定位
+    load_log_into_memory(0);
 
     // checkpoint 偏移（db.log.ckpt）只决定 redo 的重放起点；事务归属分析
     // （redo_list_/undo_list_）和 undo 必须覆盖整个 WAL——CHECKPOINT 的
@@ -459,51 +464,84 @@ void RecoveryManager::analyze() {
         if (ckpt_in.is_open()) {
             ckpt_in >> start_offset;
             ckpt_in.close();
-            redo_base_ = start_offset;
             std::cerr << "[Recovery] analyze: checkpoint start_offset=" << start_offset << std::endl;
         } else {
             std::cerr << "[Recovery] analyze: no checkpoint, scan from 0" << std::endl;
         }
     }
-
-    // 把日志一次性读入内存（整个 WAL，从 0 开始），后续 analyze/redo/undo 都直接定位
-    load_log_into_memory(0);
-
-    // 检查 offset 处是否是一条结构合法的日志记录头：
-    // log_type 取值合法 + 记录总长合理 + 整条记录完整落在日志镜像内。
-    auto is_valid_header_at = [&](int offset) -> bool {
-        const char* header_buf = log_at(offset, LOG_HEADER_SIZE);
-        if (header_buf == nullptr) return false;
-        LogRecord header;
-        header.deserialize(header_buf);
-        if (header.log_tot_len_ < LOG_HEADER_SIZE ||
-            header.log_tot_len_ > LOG_BUFFER_SIZE) return false;
-        if (header.log_type_ < LogType::UPDATE ||
-            header.log_type_ > LogType::CHECKPOINT) return false;
-        if (log_at(offset, header.log_tot_len_) == nullptr) return false;
-        return true;
-    };
+    // ckpt 偏移钳制（对齐参考库 read_checkpoint_offset 的 min 钳制）：偏移非法
+    // （<0 或大于 WAL 实际大小）时回退 0——全量重放，宁可多放不少放，避免
+    // redo_base_ 使全部已提交记录被 `entry.offset < redo_base_` 跳过而丢失。
+    {
+        int wal_size = static_cast<int>(log_image_.size());
+        if (start_offset < 0 || start_offset > wal_size) {
+            std::cerr << "[Recovery] analyze: invalid checkpoint offset=" << start_offset
+                      << " (wal_size=" << wal_size << "), fall back to 0 (full replay)" << std::endl;
+            redo_base_ = 0;
+        } else {
+            redo_base_ = start_offset;
+        }
+    }
 
     int offset = 0;
 
-    // 起点校验：日志文件总是从 0 开始的合法记录边界（每次启动重建）。仅当整个
-    // 文件为空或头部损坏时跳过恢复。
-    if (!log_image_.empty() && !is_valid_header_at(offset)) {
-        std::cerr << "[Recovery] analyze: invalid first log header, skip recovery" << std::endl;
-        return;
-    }
-
+    // 逐条扫描整个 WAL。对损坏记录区分两种情况（对齐参考库 validate_log_record 的
+    // 显式报错语义，但不放弃已扫描记录的恢复价值）：
+    //   · 尾部残尾（torn tail）：进程被杀时写盘中断，文件在记录中途结束——仅丢弃
+    //     该残尾，之前记录照常处理；
+    //   · 中部损坏：损坏记录之后仍有数据，说明 WAL 中部已不可信——显式记录错误并
+    //     停止扫描；对"损坏点前 BEGIN 已见但 COMMIT 未见、且无 ABORT 证明"的事务，
+    //     其 COMMIT 记录可能已随损坏区丢失，undo 阶段不再物理撤销它们（宁可保留
+    //     其页效果，避免误删已提交更新）。
+    std::unordered_set<txn_id_t> aborted_before_corrupt_;
     while (true) {
         const char* header_buf = log_at(offset, LOG_HEADER_SIZE);
-        if (header_buf == nullptr) break;
+        if (header_buf == nullptr) break;  // 正常到达 WAL 末尾
 
         LogRecord header;
         header.deserialize(header_buf);
 
+        // 结构合法性：记录总长合理 + log_type 取值合法 + 整条记录完整落在日志镜像内
+        bool bad = false;
         if (header.log_tot_len_ < LOG_HEADER_SIZE ||
             header.log_tot_len_ > LOG_BUFFER_SIZE) {
-            std::cerr << "[Recovery] analyze: bad log at offset=" << offset
-                      << " tot_len=" << header.log_tot_len_ << std::endl;
+            bad = true;
+        } else if (header.log_type_ < LogType::UPDATE ||
+                   header.log_type_ > LogType::CHECKPOINT) {
+            bad = true;
+        } else if (log_at(offset, header.log_tot_len_) == nullptr) {
+            bad = true;
+        }
+
+        if (bad) {
+            // 尾部残尾判定：损坏记录声称的区间到达/越过文件末尾（文件在记录中途
+            // 结束），或其后剩余字节连一个记录头都装不下。
+            bool torn_tail = false;
+            if (header.log_tot_len_ >= LOG_HEADER_SIZE) {
+                torn_tail = (static_cast<size_t>(offset) + header.log_tot_len_ >=
+                             log_image_.size());
+            } else {
+                torn_tail = (log_image_.size() - static_cast<size_t>(offset) <
+                             static_cast<size_t>(LOG_HEADER_SIZE));
+            }
+            if (torn_tail) {
+                std::cerr << "[Recovery] analyze: torn tail at offset=" << offset
+                          << " tot_len=" << header.log_tot_len_
+                          << ", drop trailing partial record" << std::endl;
+            } else {
+                std::cerr << "[Recovery] analyze: CORRUPTION at offset=" << offset
+                          << " tot_len=" << header.log_tot_len_
+                          << " type=" << static_cast<int>(header.log_type_)
+                          << ", stop scan and preserve open txn effects" << std::endl;
+                log_corrupted_ = true;
+                // 快照损坏点前未决事务（无 ABORT 证明）：COMMIT 可能已随损坏区丢失，
+                // undo 阶段跳过其物理撤销。已 abort 事务（有 ABORT 记录）仍正常撤销。
+                for (txn_id_t tid : undo_list_) {
+                    if (!aborted_before_corrupt_.count(tid)) {
+                        corrupt_preserve_txns_.insert(tid);
+                    }
+                }
+            }
             break;
         }
 
@@ -538,6 +576,7 @@ void RecoveryManager::analyze() {
                 // 对齐参考库：记录 ABORT 偏移。redo 阶段在此位置内联撤销该事务
                 // （先于其后已提交记录的重放，保 RID 复用序），再将其移出 undo_list_。
                 abort_offsets_.push_back(offset);
+                aborted_before_corrupt_.insert(header.log_tid_);
                 break;
             case LogType::CHECKPOINT:
                 break;
@@ -1202,6 +1241,10 @@ void RecoveryManager::undo() {
         // undo_list_ 现在只含崩溃中断（无 ABORT 标记）的事务：
         // 已 abort 事务由 redo 阶段内联撤销并从 undo_list_ 移除。
         if (undo_list_.find(entry.txn_id) == undo_list_.end()) continue;
+        // WAL 中部损坏保护：损坏点前未决事务的 COMMIT 记录可能已随损坏区丢失
+        // （analyze 中已快照 corrupt_preserve_txns_），不执行物理撤销——宁可保留
+        // 其页效果，避免误删已提交更新（对齐参考库：中部损坏显式报错，不静默撤销）。
+        if (log_corrupted_ && corrupt_preserve_txns_.count(entry.txn_id)) continue;
         try {
             undo_log_record(entry.offset);
         } catch (std::exception& e) {

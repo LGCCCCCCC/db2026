@@ -1730,9 +1730,10 @@ static bool handle_exec_batch(int fd, const std::string &payload, uint8_t flags,
     // 官方模式（每句一批）下 COMMIT 单独成批、批内无写操作，P2a 的"最后一个写操作后
     // 释放"永远触发不了，意向会一直持有到 COMMIT op + fsync + 响应编码全部完成
     // （单行热点下每次 COMMIT 的 fdatasync ~5.5ms 都被计入热点 key 的持有期，提交率
-    // 被钉死在 ~1/事务耗时 ≈ 130/s）。在 COMMIT op 执行前释放：下一写者可在上一事务
-    // 发布版本后（commit 先发布版本再 fsync，见 TransactionManager::commit）立即开始
-    // 执行，fsync 被后续事务的执行时间覆盖（对齐 a2a07 的行占用语义）。
+    // 被钉死在 ~1/事务耗时 ≈ 130/s）。在 COMMIT op 执行前释放：commit() 先刷盘
+    // 再发布版本（COMMIT 记录的 fdatasync 在版本发布前完成，见 TransactionManager::commit），
+    // 此处提前释放的意向在"上一事务版本发布后"立即放行下一写者，fdatasync 不再计入
+    // 热点 key 的持有期（对齐 a2a07 的行占用语义）。
     // 正确性由 MVCC mark_delete 兜底：上一事务未发布时其版本仍带未提交标记，早到的
     // 写者在 mark_delete 处冲突 abort（不会双写）；已发布则直接获胜。WAL 顺序不变：
     // commit record 仍在本事务全部数据记录之后追加，早到的 W2 若在发布前执行会在
