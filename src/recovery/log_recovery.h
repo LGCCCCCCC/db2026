@@ -119,6 +119,16 @@ private:
     // 大幅偏低 / COUNT 偏差的根因）。
     std::map<std::tuple<int, int, int>, int> latest_committed_offsets_;
 
+    // rid(fd,page,slot) → 该 rid 上"最后一条已提交写入"的值镜像（与
+    // latest_committed_offsets_ 同步覆盖；INSERT → insert_value_、DELETE →
+    // delete_value_、UPDATE → new_value_）。同值双胞胎保护：并发下 aborted 事务
+    // 基于旧快照写入的 new_value 可能与更早的已提交写入字节完全相同（如
+    // stock.s_order_cnt 自增），撤销时 memcmp 无法区分当前物理值归属，若只按
+    // "晚于本日志的已提交写入"判定会误回滚已提交效果（SUM(stock.s_order_cnt)
+    // 系统性减半的根因）。本镜像使 undo 分支能识别"早于本日志但字节相同的已提交
+    // 写入"，一并跳过物理撤销。
+    std::map<std::tuple<int, int, int>, std::vector<char>> latest_committed_values_;
+
     // ==================== 方案3：final 堆派生索引收敛兜底 ====================
     // 崩溃后索引由 bulk_load keep-first 全量重建，同 key 并发对（两个事务并发读到
     // 同一 d_next_o_id，插入相同 o_id，一个中止一个提交）中索引键可能被分给已中止

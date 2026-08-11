@@ -802,6 +802,7 @@ void RecoveryManager::collect_committed_maps() {
     // 供 undo 后 final 收敛把被中止行占用的索引键重指向同键的已提交行（同 key 并发对）。
     committed_insert_key_rids_.clear();
     latest_committed_offsets_.clear();
+    latest_committed_values_.clear();  // 与 latest_committed_offsets_ 同步重建（同值双胞胎保护镜像）
 
     // 直接复用 analyze 阶段载入的全量 WAL 镜像（image_base_ == 0）
     int size = static_cast<int>(log_image_.size());
@@ -840,6 +841,7 @@ void RecoveryManager::collect_committed_maps() {
         std::string tab_name;
         Rid rid;
         const char* insert_data = nullptr;
+        const char* written_value = nullptr;  // 该已提交记录写入堆的值镜像（同值双胞胎保护）
         switch (header.log_type_) {
             case LogType::INSERT: {
                 InsertLogRecord log_rec;
@@ -847,6 +849,7 @@ void RecoveryManager::collect_committed_maps() {
                 tab_name.assign(log_rec.table_name_, log_rec.table_name_size_);
                 rid = log_rec.rid_;
                 insert_data = log_rec.insert_value_.data;
+                written_value = log_rec.insert_value_.data;
                 break;
             }
             case LogType::DELETE: {
@@ -854,6 +857,7 @@ void RecoveryManager::collect_committed_maps() {
                 log_rec.deserialize(log_image_.data() + offset);
                 tab_name.assign(log_rec.table_name_, log_rec.table_name_size_);
                 rid = log_rec.rid_;
+                written_value = log_rec.delete_value_.data;
                 break;
             }
             case LogType::UPDATE: {
@@ -861,6 +865,7 @@ void RecoveryManager::collect_committed_maps() {
                 log_rec.deserialize(log_image_.data() + offset);
                 tab_name.assign(log_rec.table_name_, log_rec.table_name_size_);
                 rid = log_rec.rid_;
+                written_value = log_rec.new_value_.data;
                 break;
             }
             default:
@@ -868,8 +873,16 @@ void RecoveryManager::collect_committed_maps() {
         }
         if (!tab_name.empty() && sm_manager_->db_.is_table(tab_name)) {
             auto* fh = sm_manager_->fhs_.at(tab_name).get();
-            latest_committed_offsets_[{fh->GetFd(), rid.page_no, rid.slot_no}] =
-                offset;
+            auto row_key = std::tuple<int, int, int>{fh->GetFd(), rid.page_no, rid.slot_no};
+            latest_committed_offsets_[row_key] = offset;
+            // 同步保存最后一条已提交写入的值镜像（同值双胞胎保护）：并发下 aborted
+            // 事务的写入值与已提交写入字节相同时，撤销时 memcmp 无法区分当前物理值
+            // 归属，必须据此跳过物理撤销，否则误回滚已提交写入（SUM(stock.s_order_cnt)
+            // 系统性减半的根因）。
+            if (written_value != nullptr) {
+                latest_committed_values_[row_key].assign(
+                    written_value, written_value + fh->get_file_hdr().record_size);
+            }
             if (header.log_type_ == LogType::INSERT) {
                 TabMeta& tab = sm_manager_->db_.get_table(tab_name);
                 for (auto& index : tab.indexes) {
@@ -921,12 +934,31 @@ void RecoveryManager::undo_log_record(int offset) {
                     // （恢复后 COUNT 多行，云端 post-crash new_orders 签名）。
                     auto pit = latest_committed_offsets_.find(
                         {fh->GetFd(), log_rec.rid_.page_no, log_rec.rid_.slot_no});
-                    if (pit != latest_committed_offsets_.end() &&
-                        pit->second > offset) {
-                        // slot 已被更晚的已提交写入接管：跳过物理撤销。仍登记候选——
-                        // 本（已中止）行可能残留索引项（bulk_load keep-first 把同键分给
-                        // 了本行），或同键已提交行因 keep-first 被挤出索引，final 收敛
-                        // 负责清理/重定向（Post-crash NewOrder 链 expected≠actual 根因）。
+                    // 保护判定：跳过物理撤销当且仅当
+                    //   (a) 该 rid 上存在晚于本日志的已提交写入（slot 已被接管）；或
+                    //   (b) 早于本日志的已提交写入与本次撤销目标字节相同（同值双胞胎：
+                    //       并发下 aborted 事务基于旧快照写入的 insert_value 与已提交
+                    //       行字节完全相同，memcmp 无法区分归属，撤销会误删已提交行）。
+                    bool insert_protected = false;
+                    if (pit != latest_committed_offsets_.end()) {
+                        insert_protected = pit->second > offset;
+                        if (!insert_protected) {
+                            auto vit = latest_committed_values_.find(
+                                {fh->GetFd(), log_rec.rid_.page_no, log_rec.rid_.slot_no});
+                            if (vit != latest_committed_values_.end() &&
+                                vit->second.size() == fh->get_file_hdr().record_size &&
+                                std::memcmp(vit->second.data(), log_rec.insert_value_.data,
+                                            fh->get_file_hdr().record_size) == 0) {
+                                insert_protected = true;
+                            }
+                        }
+                    }
+                    if (insert_protected) {
+                        // slot 已被更晚的已提交写入接管，或与已提交写入同值：跳过物理
+                        // 撤销。仍登记候选——本（已中止）行可能残留索引项（bulk_load
+                        // keep-first 把同键分给了本行），或同键已提交行因 keep-first 被
+                        // 挤出索引，final 收敛负责清理/重定向（Post-crash NewOrder 链
+                        // expected≠actual 根因）。
                         add_index_repair_candidate(tab_name, log_rec.rid_,
                                                    &log_rec.insert_value_);
                         break;
@@ -1012,8 +1044,23 @@ void RecoveryManager::undo_log_record(int offset) {
                     auto del_key = std::tuple<int, int, int>{
                         fh->GetFd(), log_rec.rid_.page_no, log_rec.rid_.slot_no};
                     auto del_pit = latest_committed_offsets_.find(del_key);
-                    if (del_pit != latest_committed_offsets_.end() &&
-                        del_pit->second > offset) {
+                    // 保护判定：晚于本日志的已提交写入，或早于本日志但字节相同的已提交
+                    // 写入（同值双胞胎：本 DELETE 的目标行字节与已提交 DELETE 相同，
+                    // 撤销恢复原行会复活已提交删除效果/幽灵行），均跳过物理撤销。
+                    bool delete_protected = false;
+                    if (del_pit != latest_committed_offsets_.end()) {
+                        delete_protected = del_pit->second > offset;
+                        if (!delete_protected) {
+                            auto vit = latest_committed_values_.find(del_key);
+                            if (vit != latest_committed_values_.end() &&
+                                vit->second.size() == fh->get_file_hdr().record_size &&
+                                std::memcmp(vit->second.data(), log_rec.delete_value_.data,
+                                            fh->get_file_hdr().record_size) == 0) {
+                                delete_protected = true;
+                            }
+                        }
+                    }
+                    if (delete_protected) {
                         add_index_repair_candidate(tab_name, log_rec.rid_,
                                                    &log_rec.delete_value_);
                         break;
@@ -1079,10 +1126,27 @@ void RecoveryManager::undo_log_record(int offset) {
                     auto update_key = std::tuple<int, int, int>{
                         fh->GetFd(), log_rec.rid_.page_no, log_rec.rid_.slot_no};
                     auto up_it = latest_committed_offsets_.find(update_key);
-                    if (up_it != latest_committed_offsets_.end() &&
-                        up_it->second > offset) {
-                        // slot 已被更晚的已提交写入接管：跳过物理撤销，仍登记候选，
-                        // final 收敛兜底索引（同上）。
+                    // 保护判定：晚于本日志的已提交写入，或早于本日志但写入字节相同的
+                    // 已提交写入（同值双胞胎：aborted 事务基于旧快照写入的 new_value
+                    // 与已提交写入字节完全相同，memcmp 无法区分当前物理值归属，撤销
+                    // 恢复 old_value 会误回滚已提交的自增——SUM(stock.s_order_cnt)
+                    // 系统性减半的根因），均跳过物理撤销。
+                    bool update_protected = false;
+                    if (up_it != latest_committed_offsets_.end()) {
+                        update_protected = up_it->second > offset;
+                        if (!update_protected) {
+                            auto vit = latest_committed_values_.find(update_key);
+                            if (vit != latest_committed_values_.end() &&
+                                vit->second.size() == fh->get_file_hdr().record_size &&
+                                std::memcmp(vit->second.data(), log_rec.new_value_.data,
+                                            fh->get_file_hdr().record_size) == 0) {
+                                update_protected = true;
+                            }
+                        }
+                    }
+                    if (update_protected) {
+                        // slot 已被更晚的已提交写入接管，或与已提交写入同值：跳过物理
+                        // 撤销，仍登记候选，final 收敛兜底索引（同上）。
                         add_index_repair_candidate(tab_name, log_rec.rid_,
                                                    &log_rec.old_value_);
                         add_index_repair_candidate(tab_name, log_rec.rid_,
