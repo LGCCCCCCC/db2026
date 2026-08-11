@@ -213,12 +213,17 @@ void TransactionManager::commit(Transaction* txn, LogManager* log_manager) {
         return;
     }
     
-    // WAL: 写 COMMIT 日志，并在返回前完成可核验的稳定化。
+    // WAL: 写 COMMIT 日志，并在发布版本之前完成稳定化（fdatasync）。
     //
-    // 决赛强制要求（持久化审计契约）：COMMIT 成功应答前，对应 WAL commit record
-    // 必须已被同一 ACK 窗口内的稳定化操作覆盖——先在 WAL 上产生返回值 > 0 的新写入，
-    // 再由作用于同一存储对象的 fdatasync 覆盖该写入。
-    // 不能延后到 checkpoint、正常关库或后台同步，否则功能测试直接失败且不进入性能评分。
+    // 持久化审计契约（决赛强制）：COMMIT 成功应答前，对应 WAL commit record 必须
+    // 已落盘。更进一步，**版本发布（MVCC commit_versions + last_commit_ts 推进，
+    // 即"对 live 查询可见"的临界点）必须发生在落盘之后**：
+    // 若版本先发布而日志未落盘，崩溃落在"版本已发布 → fdatasync 完成"窗口内的
+    // 事务会出现"崩溃前 live 查询可见其效果、崩溃后恢复全部丢失"（post-crash
+    // 检查失败：Stock order_cnt expected=6/actual=0、SUM 系统性偏低）。并行档位
+    // 下该窗口被组提交等待窗 + 慢盘 fdatasync 拉长到毫秒级，而 live 查询可自由
+    // 插入，因此只在并行下暴露；串行档位窗口≈0 所以无错。
+    // 参考实现 src-68c3 的 coordinate_durable_commit 保证同样的"先落盘后发布"。
     //
     // 组提交由 flush_and_sync() 内部实现：多个并发事务的 commit record 可能被同一次
     // write + fdatasync 覆盖，但每个事务在自己 ACK 之前都已确认同步完成。
@@ -228,19 +233,18 @@ void TransactionManager::commit(Transaction* txn, LogManager* log_manager) {
     // 无需记录其提交。Payment/NewOrder 热点下 32 连接高提交率，若每条 commit 都
     // fdatasync，云端慢盘上 WAL I/O 会成为批次响应延迟的瓶颈（warmup 60s 超时）；
     // 只读批次跳过刷盘后，fsync 频率与真实写事务数成正比而非与总事务数成正比。
-    // 写事务的持久化审计契约（COMMIT 应答前 commit record 已稳定化）不受影响。
     const bool has_writes = txn->get_write_set() != nullptr && !txn->get_write_set()->empty();
     if (log_manager != nullptr && has_writes) {
         CommitLogRecord log_rec(txn->get_transaction_id());
         log_rec.prev_lsn_ = txn->get_prev_lsn();
         lsn_t lsn = log_manager->add_log_to_buffer(&log_rec);
         txn->set_prev_lsn(lsn);
-        // fdatasync 不在此处执行：延后到版本发布 + 释放行锁之后（见 commit 尾部）。
-        // WAL 追加顺序不变：本事务全部数据记录 < commit record < 后续事务记录。
-        // commit record 已进入待刷缓冲，后续任何刷盘（本事务尾部 fsync、其它事务
-        // 的 flush、页面驱逐的 WAL-before-page）都可能连带覆盖它——提前落盘无害，
-        // 只会把本事务判定为已提交（redo_list_），与"提交决定在 fsync 完成时作出"
-        // 的 WAL 语义一致。
+        // 关键：先落盘，再发布版本。flush_and_sync() 走组提交（writer_loop 等待窗
+        // 合并多事务的 fsync），阻塞等待本事务 commit record 及其之前全部数据记录
+        // 落盘后才返回。落盘先于版本发布保证：任何被 live 查询（last_commit_ts）
+        // 观察到的事务，其 WAL 日志必然已持久化，崩溃恢复后 redo 必然重放，
+        // 不会出现"live 可见但恢复丢失"。
+        log_manager->flush_and_sync();
     }
     
     // MVCC: 分配提交时间戳并提交所有版本
@@ -297,22 +301,7 @@ void TransactionManager::commit(Transaction* txn, LogManager* log_manager) {
         write_set->clear();
     }
     
-    // 更新事务状态（不再需要第二次 flush_log_to_disk）
-    // WAL: COMMIT 记录 fdatasync 延后到版本发布 + 解锁之后执行（对齐 a2a07 语义）。
-    // 动机（单行热点提交差 3 倍的根因）：fsync 在云端慢盘上耗时 ~5.5ms。原实现把它
-    // 放在版本发布之前，这 5.5ms 内行版本链仍带未提交标记、行写锁未释放——下一个事务
-    // 必须等 fsync 完成才能开始执行，行占用窗口 = 单事务耗时 6.34ms（提交率 ~129/s）。
-    // 延后后：版本已发布、行已可写，下一个事务可在本事务 fsync 期间立即执行，fsync
-    // 被后续事务的执行时间覆盖（a2a07 行占用窗口 ≈ 纯执行时间，提交率 ~405/s）。
-    // 持久化契约不变：
-    //   1) commit record 仍在本函数返回（COMMIT 应答）前完成稳定化；
-    //   2) WAL 追加顺序不变（本事务数据记录 < commit record < 后续事务记录），
-    //      崩溃时 commit record 未落盘 → 本事务进 undo_list_，其已落盘效果由 undo
-    //      幂等撤销；已落盘（含被其它事务刷盘连带覆盖）→ redo 按 WAL 顺序重放；
-    //   3) WAL-before-page 不受影响：页面驱逐按页 LSN 刷日志段，WAL 只可能超前于页。
-    if (log_manager != nullptr && has_writes) {
-        log_manager->flush_and_sync();
-    }
+    // 更新事务状态（commit record 的 fdatasync 已在版本发布之前完成，见 commit 头部）。
     txn->set_state(TransactionState::COMMITTED);
 
     // 对齐参考实现：事务结束时释放 checkpoint gate 共享锁，
