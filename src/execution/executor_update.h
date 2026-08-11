@@ -311,7 +311,7 @@ class UpdateExecutor : public AbstractExecutor {
                 context_->txn_->append_write_record(wr);
             }
 
-            // WAL-before-page 屏障：物理修改 → WAL 追加 → 设页 LSN 全段持共享锁，
+            // WAL-before-page 屏障：WAL 追加 → 物理修改 → 设页 LSN 全段持共享锁，
             // 与 STATIC_CHECKPOINT 的独占屏障互斥，杜绝并发检查点在 WAL 记录追加前
             // 把携带新值的脏页落盘（SIGKILL 后该日志永久丢失、恢复无法撤销）。
             const bool upd_wal = (context_ != nullptr && context_->log_mgr_ != nullptr &&
@@ -319,11 +319,28 @@ class UpdateExecutor : public AbstractExecutor {
             {
                 WriteBarrierGuard upd_barrier(upd_wal ? context_->log_mgr_ : nullptr);
 
+                // WAL 先写（对齐参考库 src-68c3 executor_update.h 的
+                // write_update_log → fh_->update_record 顺序）：UPDATE 日志先入待刷
+                // 缓冲，再做物理写。严格 WAL-before-page：任何页落盘路径（驱逐 /
+                // checkpoint）都必然晚于日志进入缓冲；崩溃时日志在 → redo/undo 按
+                // WAL 判定，物理页是否落盘不影响一致性。原"物理写 → WAL"顺序靠
+                // WriteBarrierGuard + PinnedGuard 挡 checkpoint/驱逐窗口，语义等价
+                // 但依赖屏障时序；对齐后消除该依赖，与参考实现持久化契约一致。
+                lsn_t upd_lsn = INVALID_LSN;
+                if (upd_wal) {
+                    RmRecord old_rec_copy(*rec);
+                    UpdateLogRecord log_rec(context_->txn_->get_transaction_id(),
+                                           old_rec_copy, new_rec, rid, tab_name_);
+                    log_rec.prev_lsn_ = context_->txn_->get_prev_lsn();
+                    upd_lsn = context_->log_mgr_->add_log_to_buffer(&log_rec);
+                    context_->txn_->set_prev_lsn(upd_lsn);
+                }
+
                 // Update record（物理写；版本链已存在，并发读走版本链）
-                // keep_pinned=upd_wal：物理更新后目标页保持 pin，直到下方 WAL 追加 +
-                // set_page_lsn 完成才由 PinnedGuard 归还——关闭普通页驱逐窗口
-                // （驱逐按旧页 LSN 刷日志，若页在 set_page_lsn 前落盘、UPDATE 日志
-                // 仍在内存缓冲，SIGKILL 后该更新无法撤销 → 幽灵行残留）。
+                // keep_pinned=upd_wal：物理更新后目标页保持 pin，直到下方 set_page_lsn
+                // 完成才由 PinnedGuard 归还——关闭普通页驱逐窗口（驱逐按旧页 LSN 刷
+                // 日志段，若页在 set_page_lsn 前落盘、UPDATE 日志仍在内存缓冲，
+                // SIGKILL 后该更新无法撤销 → 幽灵行残留）。
                 fh_->update_record(rid, new_rec.data, context_, upd_wal);
 
                 // RAII：归还 keep_pinned 留下的页 pin（WAL 段异常也不泄漏）。
@@ -339,18 +356,11 @@ class UpdateExecutor : public AbstractExecutor {
                 PinnedGuard pin_guard{upd_wal ? sm_manager_->get_bpm() : nullptr,
                                       PageId{fh_->GetFd(), upd_wal ? rid.page_no : INVALID_PAGE_ID}};
 
-                // WAL: 物理修改后立即写 UPDATE 日志 + 设置页 LSN（WAL-before-page）。
-                // 必须在 SSI 检查/索引旧键删除之前：此后页才可被驱逐，而驱逐会按新
-                // 页 LSN 精确刷日志段，新日志必先于页落盘。SSI abort 的行回滚由事务级
+                // 设置页 LSN：物理写后立即标记，此后页才可被驱逐，而驱逐会按新页
+                // LSN 精确刷日志段，新日志必先于页落盘。SSI abort 的行回滚由事务级
                 // undo 幂等兜底。
                 if (upd_wal) {
-                    RmRecord old_rec_copy(*rec);
-                    UpdateLogRecord log_rec(context_->txn_->get_transaction_id(),
-                                           old_rec_copy, new_rec, rid, tab_name_);
-                    log_rec.prev_lsn_ = context_->txn_->get_prev_lsn();
-                    lsn_t lsn = context_->log_mgr_->add_log_to_buffer(&log_rec);
-                    context_->txn_->set_prev_lsn(lsn);
-                    sm_manager_->get_bpm()->set_page_lsn(PageId{fh_->GetFd(), rid.page_no}, lsn);
+                    sm_manager_->get_bpm()->set_page_lsn(PageId{fh_->GetFd(), rid.page_no}, upd_lsn);
                 }
             }
 
