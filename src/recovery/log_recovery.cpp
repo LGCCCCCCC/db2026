@@ -635,37 +635,56 @@ void RecoveryManager::redo() {
                     if (!sm_manager_->db_.is_table(tab_name)) break;
 
                     auto* fh = sm_manager_->fhs_.at(tab_name).get();
-                    if (is_record_safe(buffer_pool_manager_, fh, log_rec.rid_)) {
-                        // 读出当前物理记录（可能是 old_value 也可能已经是 new_value）
-                        std::unique_ptr<RmRecord> cur;
-                        try {
-                            cur = fh->get_record(log_rec.rid_, nullptr);
-                        } catch (...) {
-                            cur.reset();
-                        }
-                        // 按 (key, rid) 精确删除本行条目：先删旧键（当前记录对应的键），
-                        // 若当前键与新键不同再删新键残留。避免 key-only 删除误伤
-                        // 同 key 已提交行的条目。
-                        if (cur != nullptr) {
-                            delete_index_points_to(sm_manager_, tab_name,
-                                                   cur->data, log_rec.rid_);
-                            if (std::memcmp(cur->data, log_rec.new_value_.data,
-                                            fh->get_file_hdr().record_size) != 0) {
-                                delete_index_points_to(sm_manager_, tab_name,
-                                                       log_rec.new_value_.data, log_rec.rid_);
-                            }
-                        } else {
-                            delete_index_points_to(sm_manager_, tab_name,
-                                                   log_rec.old_value_.data, log_rec.rid_);
+                    // 对齐参考库 restore_record：目标行所在页可能因文件头 num_pages 未
+                    // 落盘而"不存在"，先 ensure_page_exists（与 redo INSERT / undo
+                    // INSERT/DELETE 分支一致）。否则 is_record_safe 会把该页误判为无
+                    // 记录，整条已提交 UPDATE 被静默跳过——已提交的 c_payment_cnt +1
+                    // 在恢复后丢失（post-crash SUM 差 1 的直接根因）。
+                    ensure_page_exists(fh, log_rec.rid_.page_no);
+                    if (!is_record_safe(buffer_pool_manager_, fh, log_rec.rid_)) {
+                        // 行不存在（物理插入/更新未落盘、slot 空闲）：直接按新值插入。
+                        // 对齐参考库 restore_record 的 current==nullptr 分支
+                        // （ensure_page_exists + insert_record(desired)）。
+                        // 索引维护：先清理可能指向本 rid 的旧键悬挂项，再确保新键
+                        // 指向本 rid（与 redo INSERT 分支一致）。
+                        delete_index_points_to(sm_manager_, tab_name,
+                                               log_rec.old_value_.data, log_rec.rid_);
+                        delete_index_points_to(sm_manager_, tab_name,
+                                               log_rec.new_value_.data, log_rec.rid_);
+                        fh->insert_record(log_rec.rid_, log_rec.new_value_.data);
+                        ensure_index_points_to(sm_manager_, tab_name,
+                                               log_rec.new_value_.data, log_rec.rid_);
+                        break;
+                    }
+                    // 读出当前物理记录（可能是 old_value 也可能已经是 new_value）
+                    std::unique_ptr<RmRecord> cur;
+                    try {
+                        cur = fh->get_record(log_rec.rid_, nullptr);
+                    } catch (...) {
+                        cur.reset();
+                    }
+                    // 按 (key, rid) 精确删除本行条目：先删旧键（当前记录对应的键），
+                    // 若当前键与新键不同再删新键残留。避免 key-only 删除误伤
+                    // 同 key 已提交行的条目。
+                    if (cur != nullptr) {
+                        delete_index_points_to(sm_manager_, tab_name,
+                                               cur->data, log_rec.rid_);
+                        if (std::memcmp(cur->data, log_rec.new_value_.data,
+                                        fh->get_file_hdr().record_size) != 0) {
                             delete_index_points_to(sm_manager_, tab_name,
                                                    log_rec.new_value_.data, log_rec.rid_);
                         }
-                        // 写入 new_value
-                        fh->update_record(log_rec.rid_, log_rec.new_value_.data, nullptr);
-                        // 确保 new_value 索引项指向本 rid（幂等收敛）
-                        ensure_index_points_to(sm_manager_, tab_name,
+                    } else {
+                        delete_index_points_to(sm_manager_, tab_name,
+                                               log_rec.old_value_.data, log_rec.rid_);
+                        delete_index_points_to(sm_manager_, tab_name,
                                                log_rec.new_value_.data, log_rec.rid_);
                     }
+                    // 写入 new_value
+                    fh->update_record(log_rec.rid_, log_rec.new_value_.data, nullptr);
+                    // 确保 new_value 索引项指向本 rid（幂等收敛）
+                    ensure_index_points_to(sm_manager_, tab_name,
+                                           log_rec.new_value_.data, log_rec.rid_);
                     // slot 归属保护映射由 collect_committed_maps() 全量收集。
                     break;
                 }

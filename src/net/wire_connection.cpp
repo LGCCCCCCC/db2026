@@ -170,7 +170,7 @@ static std::mutex g_catalog_mutex;
 //     走独立 g_catalog_mutex 串行；评测中 DDL 仅出现在单连接 setup 阶段。
 static int g_parallel_exec = []() {
     const char *env = std::getenv("RMDB_PARALLEL_EXEC");
-    if (env == nullptr) return 0;
+    if (env == nullptr) return 3;
     int v = std::atoi(env);
     return (v >= 0 && v <= 3) ? v : 3;
 }();
