@@ -120,6 +120,36 @@ static void publish_restart_offset(int64_t checkpoint_offset) {
     }
 }
 
+// ============================================================
+// 检查点主体（显式 CREATE STATIC_CHECKPOINT 与后台自动 checkpoint 共用）
+// ============================================================
+// 前置条件：调用方已持有 checkpoint gate（新事务已冻结、存量事务已排空），
+// 保证 [写 CHECKPOINT 日志 → 刷全部脏页 → 发布恢复起点] 期间无在途事务，
+// WAL 前缀与落盘页面集合严格一致。
+void run_checkpoint_with_gate(LogManager* log_mgr, SmManager* sm_manager) {
+    // 独占写屏障：与所有写执行器的共享屏障（WriteBarrierGuard）互斥。双保险——
+    // gate 已保证无在途事务，此屏障保证不存在"物理已改、WAL 尚未追加/尚未设页
+    // LSN"的在途写路径，flush_all_pages 落盘的每一页其 WAL 记录都已先在盘
+    // （WAL-before-page）。
+    std::lock_guard<std::shared_mutex> ckpt_barrier(log_mgr->checkpoint_barrier());
+
+    // (1) 写 CHECKPOINT 日志（内部先刷待刷缓冲 → 记录写前偏移 → 追加 CHECKPOINT
+    //     记录，由后台 writer 线程 write_log + fdatasync 落盘），返回检查点之后
+    //     的偏移（恢复起点，恢复时跳过 CHECKPOINT 记录本身后继续）。
+    int after_ckpt_offset = log_mgr->write_checkpoint_log();
+
+    // (2) 将所有缓冲池中的脏页刷入磁盘（数据页 + 索引页 + 文件头 + db.meta，
+    //     顺序为"页先头"，见 SmManager::flush_all_pages 注释）。
+    sm_manager->flush_all_pages();
+
+    // (3) 把检查点之后的偏移原子发布到重启文件（db.log.ckpt，tmp+rename：
+    //     SIGKILL 不可能留下半写偏移）。
+    publish_restart_offset(after_ckpt_offset);
+
+    // (4) 更新自动 checkpoint 的 WAL 增量基线（后台线程据此判断何时再触发）。
+    record_checkpoint_offset(after_ckpt_offset);
+}
+
 // 主要负责执行DDL语句
 void QlManager::run_mutli_query(std::shared_ptr<Plan> plan, Context *context){
     if (auto x = std::dynamic_pointer_cast<DDLPlan>(plan)) {
@@ -231,8 +261,9 @@ void QlManager::run_cmd_utility(std::shared_ptr<Plan> plan, txn_id_t *txn_id, Co
                 //   2) 请求 checkpoint 活跃事务 gate：冻结新事务 + 等待所有连接存量
                 //      事务排空。gate 独占期间无任何在途事务，WAL 前缀与落盘页面集合
                 //      严格一致；
-                //   3) 刷日志缓冲 → 写 CHECKPOINT 记录 → 刷全部脏页 → 原子发布恢复
-                //      起点偏移。
+                //   3) 检查点主体由 run_checkpoint_with_gate 完成（独占写屏障 → 写
+                //      CHECKPOINT 日志 → 刷全部脏页 → 原子发布恢复起点偏移），与后台
+                //      自动 checkpoint 共用同一序列。
                 if (context->log_mgr_ != nullptr) {
                     // 1) 拒绝显式活跃事务（checkpoint 语句自身的隐式事务是命令载体，
                     //    不算活跃事务）
@@ -251,29 +282,8 @@ void QlManager::run_cmd_utility(std::shared_ptr<Plan> plan, txn_id_t *txn_id, Co
                     }
 
                     auto ckpt_gate = txn_mgr_->request_checkpoint_gate();
-
-                    // 独占屏障：与所有写执行器的共享屏障互斥。保证
-                    // [刷日志缓冲 → 刷全部脏页 → 写 db.log.ckpt] 期间不存在
-                    // "物理已改、WAL 尚未追加/尚未设页 LSN" 的在途写路径，
-                    // flush_all_pages 落盘的每一页其 WAL 记录都已先在盘
-                    // （WAL-before-page）。gate 已保证无在途事务，此屏障双保险。
-                    std::lock_guard<std::shared_mutex> ckpt_barrier(
-                        context->log_mgr_->checkpoint_barrier());
-
-                    // (1)(2)(3) 原子完成：刷日志缓冲 → 记录 CHECKPOINT 写入前偏移
-                    // → 写入并刷盘 CHECKPOINT 记录，返回检查点之后的偏移（恢复起点）。
-                    // 必须整体持日志锁：否则并发事务在"读偏移"与"写 CHECKPOINT 记录"
-                    // 之间追加日志，会使返回的偏移指向某条日志记录中间，
-                    // 恢复时 analyze 从错误偏移解析失败、丢日志。
-                    int after_ckpt_offset = context->log_mgr_->write_checkpoint_log();
-
-                    // (4) 将所有缓冲池中的脏页刷入磁盘（数据页 + 索引页 + 文件头 + db.meta）
-                    sm_manager_->flush_all_pages();
-
-                    // (5) 把检查点日志之后的偏移原子发布到重启文件（db.log.ckpt）。
-                    //     恢复时从此偏移开始扫描，跳过 CHECKPOINT 记录本身后继续。
-                    //     tmp+rename 原子发布：SIGKILL 不可能留下半写偏移。
-                    publish_restart_offset(after_ckpt_offset);
+                    // 3) 检查点主体（与后台自动 checkpoint 共用）
+                    run_checkpoint_with_gate(context->log_mgr_, sm_manager_);
 
                     // ckpt_gate 在此作用域末尾析构（释放独占 gate + 复位
                     // checkpoint_requested_）。注意：绝不能在本作用域内重新获取

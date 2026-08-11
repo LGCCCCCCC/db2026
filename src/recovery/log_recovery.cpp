@@ -443,8 +443,6 @@ void RecoveryManager::analyze() {
     log_entries_.clear();
     txn_log_offsets_.clear();
     abort_offsets_.clear();
-    log_corrupted_ = false;
-    corrupt_preserve_txns_.clear();
     const auto t0 = std::chrono::steady_clock::now();
 
     if (disk_manager_->GetLogFd() == -1) {
@@ -485,15 +483,13 @@ void RecoveryManager::analyze() {
 
     int offset = 0;
 
-    // 逐条扫描整个 WAL。对损坏记录区分两种情况（对齐参考库 validate_log_record 的
-    // 显式报错语义，但不放弃已扫描记录的恢复价值）：
+    // 逐条扫描整个 WAL。对损坏记录区分两种情况（对齐参考库 WalScanner 的判定）：
     //   · 尾部残尾（torn tail）：进程被杀时写盘中断，文件在记录中途结束——仅丢弃
     //     该残尾，之前记录照常处理；
-    //   · 中部损坏：损坏记录之后仍有数据，说明 WAL 中部已不可信——显式记录错误并
-    //     停止扫描；对"损坏点前 BEGIN 已见但 COMMIT 未见、且无 ABORT 证明"的事务，
-    //     其 COMMIT 记录可能已随损坏区丢失，undo 阶段不再物理撤销它们（宁可保留
-    //     其页效果，避免误删已提交更新）。
-    std::unordered_set<txn_id_t> aborted_before_corrupt_;
+    //   · 中部损坏：损坏记录之后仍有数据，说明 WAL 中部已不可信——显式抛异常拒绝
+    //     启动（对齐参考库 analyze 的 CORRUPTION 分支 throw InternalError）。宁可
+    //     重启失败也不静默放行：若继续扫描，损坏点后的已提交 COMMIT 记录不可见，
+    //     其事务会被误判未提交而撤销 / 或完全不重放（post-crash 已提交更新成批丢失）。
     while (true) {
         const char* header_buf = log_at(offset, LOG_HEADER_SIZE);
         if (header_buf == nullptr) break;  // 正常到达 WAL 末尾
@@ -529,18 +525,17 @@ void RecoveryManager::analyze() {
                           << " tot_len=" << header.log_tot_len_
                           << ", drop trailing partial record" << std::endl;
             } else {
+                // 中部损坏（损坏点后仍有数据）：对齐参考库 analyze 的 CORRUPTION
+                // 分支，显式抛异常拒绝启动——不允许静默继续，避免损坏点后的已提交
+                // COMMIT 记录不可见导致已提交更新成批丢失（expected≠actual）。
                 std::cerr << "[Recovery] analyze: CORRUPTION at offset=" << offset
                           << " tot_len=" << header.log_tot_len_
                           << " type=" << static_cast<int>(header.log_type_)
-                          << ", stop scan and preserve open txn effects" << std::endl;
-                log_corrupted_ = true;
-                // 快照损坏点前未决事务（无 ABORT 证明）：COMMIT 可能已随损坏区丢失，
-                // undo 阶段跳过其物理撤销。已 abort 事务（有 ABORT 记录）仍正常撤销。
-                for (txn_id_t tid : undo_list_) {
-                    if (!aborted_before_corrupt_.count(tid)) {
-                        corrupt_preserve_txns_.insert(tid);
-                    }
-                }
+                          << ", mid-file corruption, refuse to start" << std::endl;
+                throw InternalError("WAL corruption before bounded tail at offset " +
+                                    std::to_string(offset) + ": tot_len=" +
+                                    std::to_string(header.log_tot_len_) + " type=" +
+                                    std::to_string(static_cast<int>(header.log_type_)));
             }
             break;
         }
@@ -576,7 +571,6 @@ void RecoveryManager::analyze() {
                 // 对齐参考库：记录 ABORT 偏移。redo 阶段在此位置内联撤销该事务
                 // （先于其后已提交记录的重放，保 RID 复用序），再将其移出 undo_list_。
                 abort_offsets_.push_back(offset);
-                aborted_before_corrupt_.insert(header.log_tid_);
                 break;
             case LogType::CHECKPOINT:
                 break;
@@ -1241,10 +1235,8 @@ void RecoveryManager::undo() {
         // undo_list_ 现在只含崩溃中断（无 ABORT 标记）的事务：
         // 已 abort 事务由 redo 阶段内联撤销并从 undo_list_ 移除。
         if (undo_list_.find(entry.txn_id) == undo_list_.end()) continue;
-        // WAL 中部损坏保护：损坏点前未决事务的 COMMIT 记录可能已随损坏区丢失
-        // （analyze 中已快照 corrupt_preserve_txns_），不执行物理撤销——宁可保留
-        // 其页效果，避免误删已提交更新（对齐参考库：中部损坏显式报错，不静默撤销）。
-        if (log_corrupted_ && corrupt_preserve_txns_.count(entry.txn_id)) continue;
+        // 注：WAL 中部损坏在 analyze 已抛异常拒绝启动（对齐参考库），
+        // 故此处不存在"损坏点前未决事务需跳过物理撤销"的保护分支。
         try {
             undo_log_record(entry.offset);
         } catch (std::exception& e) {

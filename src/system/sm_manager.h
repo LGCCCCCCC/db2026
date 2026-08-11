@@ -55,23 +55,36 @@ class SmManager {
     DiskManager* get_disk_manager() { return disk_manager_; }
     
     // 刷所有脏页到磁盘（用于静态检查点）
+    // 对齐参考实现 checkpoint_database_with_gate 的刷盘顺序：先把所有数据页/索引页
+    // 落盘（页先），再刷文件头（头后），最后刷元数据——SIGKILL 崩溃不会留下
+    // "文件头指向 EOF 之外 / 未初始化结构页" 的中间态（参考实现注释：Persist all
+    // data and tree pages first so a SIGKILL can never leave the header pointing
+    // beyond EOF or at an uninitialized structural page）。
+    // 页的刷盘在 BufferPoolManager::flush_all_pages 内先 flush_log_to_disk_until
+    // （WAL-before-page），再逐脏页写盘。
     void flush_all_pages() {
-        // 刷新所有表数据文件
+        // 1) 所有表数据页
         for (auto& [tab_name, fh] : fhs_) {
             (void)tab_name;
-            int fd = fh->GetFd();
-            fh->flush_file_hdr();
-            buffer_pool_manager_->flush_all_pages(fd);
+            buffer_pool_manager_->flush_all_pages(fh->GetFd());
         }
-        // 刷新所有索引文件
+        // 2) 所有索引页
+        for (auto& [ix_name, ih] : ihs_) {
+            (void)ix_name;
+            buffer_pool_manager_->flush_all_pages(ih->GetFd());
+        }
+        // 3) 文件头（页已落盘，头不会指向未初始化的页）
+        for (auto& [tab_name, fh] : fhs_) {
+            (void)tab_name;
+            fh->flush_file_hdr();
+        }
         for (auto& [ix_name, ih] : ihs_) {
             (void)ix_name;
             ih->flush_file_hdr();
-            buffer_pool_manager_->flush_all_pages(ih->GetFd());
         }
-        // 刷新元数据
+        // 4) 元数据
         flush_meta();
-    }  
+    }
 
     bool is_dir(const std::string& db_name);
 

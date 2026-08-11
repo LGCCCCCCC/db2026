@@ -11,6 +11,7 @@ See the Mulan PSL v2 for more details. */
 #pragma once
 
 #include <cassert>
+#include <cstdint>
 #include <cstring>
 #include <memory>
 #include <string>
@@ -63,3 +64,15 @@ class QlManager {
     std::string value_to_str(const Value& val);
     std::string get_display_name(const std::string& table_name, const std::map<std::string, std::string>& table_to_alias);
 };
+
+class LogManager;
+
+// ===== 静态检查点（显式 SQL 与后台自动 checkpoint 共用）=====
+// 在调用方已持有 checkpoint gate（事务已排空、无在途事务）的前提下完成检查点主体：
+//   独占写屏障 → 写 CHECKPOINT 日志（后台 writer 落盘 + fdatasync）→ 刷全部脏页
+//   → 原子发布恢复起点偏移 → 记录自动 checkpoint 的 WAL 增量基线。
+// 供 QlManager::run_cmd_utility 的 T_StaticCheckpoint 与 rmdb.cpp 的
+// try_auto_checkpoint 共用，避免两处维护同一序列。
+void run_checkpoint_with_gate(LogManager* log_mgr, SmManager* sm_manager);
+// 记录最近一次成功检查点发布的后置偏移（自动 checkpoint 的 WAL 增量阈值判断基线）。
+void record_checkpoint_offset(int64_t after_ckpt_offset);

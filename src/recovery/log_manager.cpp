@@ -320,39 +320,42 @@ int LogManager::write_checkpoint_log() {
     rethrow_writer_error_unlocked();
 
     // (1) 先把待刷缓冲区已有内容落盘（含其它事务尚未刷出的记录）。
-    //     直接在锁内写盘（不走后台 writer 机制）：checkpoint 罕见且要求
-    //     偏移稳定，三步必须原子完成。writer 此刻处于等待状态（持 latch_ 才能
-    //     启动新一轮 flush），不存在并发写盘。
+    //     锁内直写盘（不走后台 writer）：此刻 writer 处于等待状态（持 latch_
+    //     才能启动新一轮 flush），不存在并发写盘；直写后 pending_buffer_ 清空，
+    //     保证 (2) 读到的文件偏移就是 CHECKPOINT 记录即将写入的位置。
+    //     这些字节不在此刻 fdatasync，但 (3) 中 writer 对 CHECKPOINT 的整文件
+    //     fdatasync 会一并覆盖；persist_lsn_ 只在 writer 真正落盘后推进。
     if (!pending_buffer_.empty()) {
         disk_manager_->write_log(pending_buffer_.data(),
                                  static_cast<int>(pending_buffer_.size()));
-        persist_lsn_ = global_lsn_.load() - 1;
         pending_buffer_.clear();
     }
 
-    // (2) 记录 CHECKPOINT 日志写入前的文件偏移。此刻持有 latch_，
-    //     所有日志文件的写入（write_log 的 SEEK_END + write）都在锁内进行，
-    //     因此该偏移稳定，不会与并发事务的追加交错。
+    // (2) 记录 CHECKPOINT 日志写入前的文件偏移。此刻持有 latch_ 且 pending_buffer_
+    //     为空，CHECKPOINT 记录必然从该偏移开始追加，偏移稳定、不与并发追加交错。
     int ckpt_log_offset = disk_manager_->get_log_file_size();
 
-    // (3) 写 CHECKPOINT 日志记录并立刻刷盘（该记录长度固定为 LOG_HEADER_SIZE）
+    // (3) 把 CHECKPOINT 记录追加进 pending_buffer_（与普通日志同路径），解锁后由
+    //     后台 writer 线程 write_log + fdatasync 原子落盘——对齐参考实现
+    //     add_log_to_buffer + flush_log_to_disk。CHECKPOINT 记录固定长
+    //     LOG_HEADER_SIZE，且此刻 pending_buffer_ 为空，追加后必然落在
+    //     [ckpt_log_offset, ckpt_log_offset + LOG_HEADER_SIZE)。
+    //     修复：旧实现直写盘且不 fdatasync，SIGKILL 打断时 WAL 中部残留半条
+    //     CHECKPOINT 记录，analyze 判中部损坏后静默丢弃其后已提交日志
+    //     （post-crash 已提交更新成批丢失，NewOrder district 链 expected≠actual）。
     CheckpointLogRecord ckpt_log;
     ckpt_log.lsn_ = global_lsn_.fetch_add(1);
     ckpt_log.log_tid_ = INVALID_TXN_ID;
     ckpt_log.prev_lsn_ = INVALID_LSN;
-    char tmp[LOG_HEADER_SIZE];
-    ckpt_log.serialize(tmp);
-    disk_manager_->write_log(tmp, ckpt_log.log_tot_len_);
-    persist_lsn_ = global_lsn_.load() - 1;
+    const size_t old_size = pending_buffer_.size();
+    pending_buffer_.resize(old_size + ckpt_log.log_tot_len_);
+    ckpt_log.serialize(pending_buffer_.data() + old_size);
     last_appended_lsn_ = ckpt_log.lsn_;
-    requested_lsn_ = INVALID_LSN;
 
-    // 唤醒可能在 flush_cv_ 上等待"persist 越过 target"的提交线程：
-    // 本函数直接写盘并推进了 persist_lsn_，它们的请求可能已在此被满足。
-    flush_cv_.notify_all();
-
-    // CHECKPOINT 记录本身无需 fdatasync：只有 db.log.ckpt 写入成功之后恢复才
-    // 会使用新起点，而该文件的写入发生在 flush_all_pages 之后（见执行端时序）。
+    lock.unlock();
+    // 由 writer 线程 write_log + fdatasync，完成后 persist_lsn_ 越过 ckpt_log.lsn_
+    flush_log_to_disk();
+    lock.lock();
 
     return ckpt_log_offset + ckpt_log.log_tot_len_;
 }

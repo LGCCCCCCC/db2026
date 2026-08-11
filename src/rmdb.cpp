@@ -18,11 +18,18 @@ See the Mulan PSL v2 for more details. */
 #include <unistd.h>
 #include <execinfo.h>
 #include <atomic>
+#include <cerrno>
+#include <chrono>
+#include <cstdlib>
+#include <cstdint>
 #include <cstring>
+#include <fstream>
 #include <mutex>
+#include <thread>
 
 #include "net/wire_connection.h"
 #include "net/wire_io.h"
+#include "execution/execution_manager.h"
 
 #include "errors.h"
 #include "optimizer/optimizer.h"
@@ -54,6 +61,84 @@ auto recovery = std::make_unique<RecoveryManager>(disk_manager.get(), buffer_poo
 auto portal = std::make_unique<Portal>(sm_manager.get());
 auto analyze = std::make_unique<Analyze>(sm_manager.get());
 pthread_mutex_t *buffer_mutex;
+
+// ===== 自动 checkpoint（对齐参考实现 try_auto_checkpoint / auto_checkpoint_bytes）=====
+// 后台线程每 100ms 检查一次 WAL 增量（当前逻辑末尾偏移 - 上次检查点发布偏移），
+// 超过 RMDB_AUTO_CHECKPOINT_BYTES 阈值（默认 1GB）即取 checkpoint gate 执行检查点，
+// 避免 WAL 无界增长把崩溃恢复的重放量拖出 90 秒重启预算。
+static std::atomic<int64_t> last_checkpoint_offset{0};
+
+int64_t auto_checkpoint_bytes() {
+    static const int64_t threshold = [] {
+        constexpr int64_t kDefaultBytes = 1LL * 1024 * 1024 * 1024;
+        const char *configured = std::getenv("RMDB_AUTO_CHECKPOINT_BYTES");
+        if (configured == nullptr || *configured == '\0') {
+            return kDefaultBytes;
+        }
+        char *end = nullptr;
+        errno = 0;
+        long long parsed = std::strtoll(configured, &end, 10);
+        if (errno != 0 || end == configured || *end != '\0' || parsed <= 0) {
+            return kDefaultBytes;
+        }
+        return static_cast<int64_t>(parsed);
+    }();
+    return threshold;
+}
+
+void record_checkpoint_offset(int64_t after_ckpt_offset) {
+    last_checkpoint_offset.store(after_ckpt_offset, std::memory_order_release);
+}
+
+// 上次检查点发布偏移（惰性初始化：首次调用时从 db.log.ckpt 读取；尚无检查点时为
+// 0，等价于"自 WAL 头起算增量"，与参考实现启动时置 recovery->checkpoint_offset()
+// 的语义一致）。
+static int64_t get_last_checkpoint_offset() {
+    int64_t v = last_checkpoint_offset.load(std::memory_order_acquire);
+    if (v > 0) return v;
+    int64_t published = 0;
+    std::ifstream ckpt_in(CHECKPOINT_META_NAME);
+    if (ckpt_in.is_open()) {
+        ckpt_in >> published;
+        ckpt_in.close();
+        if (published < 0) published = 0;
+    }
+    last_checkpoint_offset.store(published, std::memory_order_release);
+    return published;
+}
+
+// 自动 checkpoint 单次尝试。取 gate 前先按 WAL 增量粗判，取到 gate（事务排空）后
+// 再精判一次——期间可能有其它维护调用已完成检查点。任何异常静默返回 false：
+// gate RAII 已重新放行新事务，已有检查点 + 完整 WAL 仍是恢复依据，下轮重试。
+static bool try_auto_checkpoint() {
+    if (should_exit) {
+        return false;
+    }
+    try {
+        int64_t file_size = log_manager->get_persist_offset();
+        int64_t checkpoint = get_last_checkpoint_offset();
+        if (file_size < 0 || file_size - checkpoint < auto_checkpoint_bytes()) {
+            return false;
+        }
+
+        // 进度屏障而非 try-lock：冻结新事务、等存量事务排空后取得独占 gate
+        // （RAII 析构时重新放行，异常路径亦然）。
+        auto gate = txn_manager->request_checkpoint_gate();
+
+        // 取到 gate 后复查：粗判与独占之间可能有其它线程完成了检查点。
+        file_size = log_manager->get_persist_offset();
+        checkpoint = get_last_checkpoint_offset();
+        if (file_size < 0 || file_size - checkpoint < auto_checkpoint_bytes()) {
+            return false;
+        }
+
+        // 检查点主体（写屏障 + CHECKPOINT 日志 + 刷全部脏页 + 原子发布恢复起点）
+        run_checkpoint_with_gate(log_manager.get(), sm_manager.get());
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
 
 static jmp_buf jmpbuf;
 
@@ -436,6 +521,17 @@ void start_server() {
     // init mutex
     buffer_mutex = (pthread_mutex_t *)malloc(sizeof(pthread_mutex_t));
     pthread_mutex_init(buffer_mutex, nullptr);
+
+    // 后台自动 checkpoint 线程（对齐参考实现：每 100ms 检查 WAL 增量阈值）。
+    // 仅当 WAL 自上次检查点增长 ≥ RMDB_AUTO_CHECKPOINT_BYTES 时才动作（默认
+    // 1GB），正常负载下每轮只是读一次文件偏移，开销可忽略。进程退出时随进程终止，
+    // 与参考实现一致；try_auto_checkpoint 内部以 should_exit 提前让路。
+    std::thread([] {
+        for (;;) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            try_auto_checkpoint();
+        }
+    }).detach();
 
     int sockfd_server;
     int fd_temp;

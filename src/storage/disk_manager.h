@@ -15,6 +15,7 @@ See the Mulan PSL v2 for more details. */
 #include <unistd.h>    
 
 #include <atomic>
+#include <cstdint>
 #include <fstream>
 #include <iostream>
 #include <string>
@@ -87,6 +88,13 @@ class DiskManager {
     int get_log_file_size() {
         if (log_fd_ == -1) return 0;
         return lseek(log_fd_, 0, SEEK_END);
+    }
+
+    // 获取日志文件当前大小（int64 版本，自动 checkpoint 的 WAL 增量判断用——
+    // 长时间运行 WAL 可超过 2GB，int 版本会溢出截断）
+    int64_t get_log_file_size64() {
+        if (log_fd_ == -1) return 0;
+        return static_cast<int64_t>(lseek(log_fd_, 0, SEEK_END));
     }
 
     /**

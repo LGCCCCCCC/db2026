@@ -449,10 +449,13 @@ public:
     // B2-2：返回当前已持久化的最大 LSN（供 WAL-safe victim 预判等场景使用）
     lsn_t get_persist_lsn();
     // 原子完成静态检查点的日志侧工作：在持有 latch_ 期间完成
-    // "刷日志缓冲 → 记录写入前偏移 → 写入并刷盘 CHECKPOINT 记录"，
+    // "刷日志缓冲 → 记录写入前偏移 → 追加 CHECKPOINT 记录"，
+    // 随后解锁由后台 writer 线程对 CHECKPOINT 记录 write_log + fdatasync
+    // （对齐参考实现 add_log_to_buffer + flush_log_to_disk，避免 CHECKPOINT
+    // 直写盘且不 fdatasync、SIGKILL 打断留下中部损坏记录），
     // 返回 CHECKPOINT 记录之后的偏移（恢复时从此处开始扫描）。
-    // 必须在锁内完成三步：否则并发事务在"读偏移"与"写 CHECKPOINT 记录"
-    // 之间追加日志，会使返回的偏移指向某条日志记录中间，
+    // 读偏移与追加 CHECKPOINT 记录必须在锁内原子完成：否则并发事务在
+    // 两者之间追加日志，会使返回的偏移指向某条日志记录中间，
     // 恢复时 analyze 从错误偏移解析失败、丢日志。
     int write_checkpoint_log();
     // 把日志缓冲区写出并对 WAL 执行 fdatasync（COMMIT 应答前必须调用）。
@@ -486,10 +489,13 @@ public:
         immediate_flush_requested_ = false;
     }
 
-    // 返回当前日志文件已持久化的字节偏移（即下一条日志将写入的位置）
-    int get_persist_offset() {
+    // 返回日志逻辑末尾的 64 位偏移（磁盘文件大小 + 待刷缓冲字节数），即下一条日志
+    // 将写入的位置。供自动 checkpoint 的 WAL 增量阈值判断——长时间运行 WAL 可超过
+    // 2GB，int 版本会溢出截断。
+    int64_t get_persist_offset() {
         std::unique_lock<std::mutex> lock(latch_);
-        return disk_manager_->get_log_file_size() + static_cast<int>(pending_buffer_.size());
+        return disk_manager_->get_log_file_size64() +
+               static_cast<int64_t>(pending_buffer_.size());
     }
 
     // ===== 写路径 / 检查点 屏障（修复 WAL-before-page 竞态）=====

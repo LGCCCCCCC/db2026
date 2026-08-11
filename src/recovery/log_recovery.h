@@ -107,15 +107,6 @@ private:
     // 全量 WAL 中 ABORT 记录的偏移（WAL 顺序），供 redo 阶段按序内联撤销。
     std::vector<int> abort_offsets_;
 
-    // WAL 中部损坏标记（analyze 检测到"损坏记录之后仍有数据"时置位）。
-    // 参考库对齐：中部损坏显式报错而非静默 break，避免其后已提交 COMMIT 记录
-    // 不可见 → 已提交事务被误判未提交而撤销（post-crash 已提交更新丢失）。
-    bool log_corrupted_ = false;
-    // 中部损坏时快照的"损坏点前 BEGIN 已见但 COMMIT 未见、且无 ABORT 证明"的事务。
-    // 其 COMMIT 记录可能已随损坏区丢失：undo 阶段跳过这些事务的物理撤销，
-    // 宁可保留其页效果，避免误删已提交更新。
-    std::unordered_set<txn_id_t> corrupt_preserve_txns_;
-
     // rid(fd,page,slot) → 该 rid 上"最后一条已提交操作"（INSERT/DELETE/UPDATE）的
     // WAL 偏移，undo 开始前由 collect_committed_maps() 从【全量 WAL】扫描收集
     // （覆盖写入保留最后一条，对齐参考实现 latest_committed_offsets_ 语义，并扩展
