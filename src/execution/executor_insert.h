@@ -80,6 +80,17 @@ class InsertExecutor : public AbstractExecutor {
         // 与 STATIC_CHECKPOINT 的独占屏障互斥。否则并发 CHECKPOINT 的
         // flush_all_pages 可能在 WAL 记录追加前把携带新行的脏页落盘，SIGKILL
         // 后该 INSERT 日志永久丢失、恢复无法撤销 → 未提交行残留（COUNT 多行）。
+        //
+        // 【为何 INSERT 保持"物理插入 → WAL"而非 UPDATE/DELETE 的"WAL 先写"】
+        // INSERT 日志记录必须携带 rid，而 rid 由 insert_record 在空闲槽位遍历后
+        // 才确定（src-68c3 靠 insert_record 的槽位回调在"槽已保留、bitmap 未置位"
+        // 时写日志；本实现的 can_reuse 回调会被候选槽循环多次调用，不能复用）。
+        // 物理先写在这里是安全的：keep_pinned 使目标页在"物理写 → WAL → 设页
+        // LSN"全程 pin（不可驱逐），WriteBarrierGuard 挡 checkpoint，因此新行
+        // 在任何落盘路径前，WAL 记录必已进入日志缓冲；之后 set_page_lsn 使驱逐
+        // 按新页 LSN 先刷日志段（flush_log_to_disk_until）再落页 —— 与 WAL 先写
+        // 的落盘语义等价。UPDATE/DELETE 因 rid 写前已知，可直接对齐 WAL 先写，
+        // 不依赖 pin+屏障时序。
         const bool ins_wal = (context_ != nullptr && context_->log_mgr_ != nullptr &&
                               context_->txn_ != nullptr);
         {

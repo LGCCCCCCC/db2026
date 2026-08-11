@@ -126,7 +126,7 @@ class DeleteExecutor : public AbstractExecutor {
                 context_->txn_->append_write_record(wr);
             }
             
-            // WAL-before-page 屏障：索引维护 → 物理删除 → WAL 追加 → 设页 LSN
+            // WAL-before-page 屏障：WAL 追加 → 索引删除 → 物理删除 → 设页 LSN
             // 全段持共享锁，与 STATIC_CHECKPOINT 的独占屏障互斥，杜绝并发检查点
             // 在 DELETE 日志追加前把"已物理删除/已摘索引"的脏页落盘（SIGKILL 后
             // 该日志永久丢失、恢复无法撤销未提交删除）。
@@ -134,6 +134,22 @@ class DeleteExecutor : public AbstractExecutor {
                                   context_->txn_ != nullptr);
             {
                 WriteBarrierGuard del_barrier(del_wal ? context_->log_mgr_ : nullptr);
+
+                // WAL 先写（对齐参考库 src-68c3 executor_delete.h 的
+                // add_log_to_buffer → delete_entry → delete_record 顺序）：
+                // DELETE 日志（含被删行 pre-image）先入待刷缓冲，再做索引删除 +
+                // 物理删除。严格 WAL-before-page：任何页落盘路径（驱逐 / checkpoint）
+                // 都必然晚于日志进入缓冲；崩溃时日志在 → redo/undo 按 WAL 判定，
+                // 物理/索引页是否落盘不影响一致性。原"索引删 → 物理删 → WAL"顺序
+                // 靠 WriteBarrierGuard + PinnedGuard 挡 checkpoint/驱逐窗口，
+                // 语义等价但依赖屏障时序；对齐后消除该依赖，与参考实现持久化契约一致。
+                lsn_t del_lsn = INVALID_LSN;
+                if (del_wal) {
+                    DeleteLogRecord log_rec(context_->txn_->get_transaction_id(), *rec, rid, tab_name_);
+                    log_rec.prev_lsn_ = context_->txn_->get_prev_lsn();
+                    del_lsn = context_->log_mgr_->add_log_to_buffer(&log_rec);
+                    context_->txn_->set_prev_lsn(del_lsn);
+                }
 
                 // Delete from index first
                 for (auto &index : tab_.indexes) {
@@ -157,10 +173,10 @@ class DeleteExecutor : public AbstractExecutor {
                 }
                 
                 // Delete from record file
-                // keep_pinned=del_wal：物理删除后目标页保持 pin，直到下方 WAL 追加 +
-                // set_page_lsn 完成才由 PinnedGuard 归还——关闭普通页驱逐窗口
-                // （驱逐按旧页 LSN 刷日志，若页在 set_page_lsn 前落盘、DELETE 日志
-                // 仍在内存缓冲，SIGKILL 后该删除无法撤销 → 幽灵行残留）。
+                // keep_pinned=del_wal：物理删除后目标页保持 pin，直到下方 set_page_lsn
+                // 完成才由 PinnedGuard 归还——关闭普通页驱逐窗口（驱逐按旧页 LSN 刷
+                // 日志段，若页在 set_page_lsn 前落盘、DELETE 日志仍在内存缓冲，
+                // SIGKILL 后该删除无法撤销 → 幽灵行残留）。
                 fh_->delete_record(rid, context_, del_wal);
 
                 // RAII：归还 keep_pinned 留下的页 pin（WAL 段异常也不泄漏）。
@@ -176,14 +192,10 @@ class DeleteExecutor : public AbstractExecutor {
                 PinnedGuard pin_guard{del_wal ? sm_manager_->get_bpm() : nullptr,
                                       PageId{fh_->GetFd(), del_wal ? rid.page_no : INVALID_PAGE_ID}};
                 
-                // WAL: 写DELETE日志（commit时统一刷盘）
+                // 设置页 LSN：物理删除后立即标记，此后页才可被驱逐，而驱逐会按新页
+                // LSN 精确刷日志段，新日志必先于页落盘。
                 if (del_wal) {
-                    DeleteLogRecord log_rec(context_->txn_->get_transaction_id(), *rec, rid, tab_name_);
-                    log_rec.prev_lsn_ = context_->txn_->get_prev_lsn();
-                    lsn_t lsn = context_->log_mgr_->add_log_to_buffer(&log_rec);
-                    context_->txn_->set_prev_lsn(lsn);
-                    // B2-2：记录页最近修改的 WAL LSN，驱逐该脏页时按页精确刷日志段
-                    sm_manager_->get_bpm()->set_page_lsn(PageId{fh_->GetFd(), rid.page_no}, lsn);
+                    sm_manager_->get_bpm()->set_page_lsn(PageId{fh_->GetFd(), rid.page_no}, del_lsn);
                 }
             }
         }
