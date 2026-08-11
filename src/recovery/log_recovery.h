@@ -97,6 +97,15 @@ private:
     txn_id_t max_txn_id_ = 0;            // 日志中出现的最大事务 ID
     lsn_t max_lsn_ = INVALID_LSN;        // 日志中出现的最大 LSN
 
+    // 各未提交事务的数据记录 WAL 偏移（按 WAL 顺序）。redo 遇 ABORT 记录时按此
+    // 偏移逆序撤销该事务（对齐参考库 src-68c3：保 RID 复用序——已中止事务的物理
+    // 效果在重放其后已提交记录之前清除，已提交 INSERT 在复用的 slot 上得到干净空位，
+    // 避免 redo 覆盖路径与索引重定向的竞态残留）；COMMIT 记录处清除。
+    std::unordered_map<txn_id_t, std::vector<int>> txn_log_offsets_;
+
+    // 全量 WAL 中 ABORT 记录的偏移（WAL 顺序），供 redo 阶段按序内联撤销。
+    std::vector<int> abort_offsets_;
+
     // rid(fd,page,slot) → 该 rid 上"最后一条已提交操作"（INSERT/DELETE/UPDATE）的
     // WAL 偏移，undo 开始前由 collect_committed_maps() 从【全量 WAL】扫描收集
     // （覆盖写入保留最后一条，对齐参考实现 latest_committed_offsets_ 语义，并扩展
@@ -132,6 +141,14 @@ private:
 
     void add_index_repair_candidate(const std::string& tab_name, const Rid& rid,
                                     const RmRecord* stale_image);
+    // 撤销单条日志记录（按 WAL 偏移定位；供 redo 内联撤销 ABORT 事务与 undo 阶段
+    // 逆序回放共用）。使用 latest_committed_offsets_ 判定"本日志之后是否有已提交写入"。
+    void undo_log_record(int offset);
+    // undo 阶段收尾：对全量 WAL 中每个已提交 INSERT 的索引键，确保其索引项指向该
+    // 已提交行（若行仍在堆中且行内键未变）。直接保证"每个已提交 INSERT 都有索引项"，
+    // 兜底 bulk_load keep-first 把键分给中止行、且 undo 候选/重定向未覆盖时的成批丢失
+    // （Post-crash NewOrder 链不变式 expected=3268/actual=3010 的直接防护）。
+    size_t repair_committed_insert_keys();
     // undo 全部完成后执行：对每个候选行，从堆记录派生其索引键并收敛索引
     // （活行确保索引项存在、死行清理悬挂项并把同键索引项交还给已提交行）。
     void repair_index_candidates();

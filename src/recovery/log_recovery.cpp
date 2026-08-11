@@ -280,13 +280,17 @@ static bool delete_exact_index_entry(SmManager* sm_manager, const std::string& t
 // 已中止事务遗留的同 key 悬挂条目（指向旧 slot），此时直接 insert_entry 会
 // 因 key 重复而失败（被 insert_into_indexes 静默吞掉），已提交行将无索引项。
 // 这里先清理所有"不指向本行"的旧条目，再插入本行条目，保证幂等收敛。
+// 返回所有索引是否收敛（true = 全部索引的 key 均指向本 rid）。调用方在返回
+// false 时登记 repair 候选，由 final 收敛兜底（把被中止行占用的同键索引项
+// 重指向已提交行——bulk_load keep-first 把键分给中止行后的必修复路径）。
 // ============================================================
-static void ensure_index_points_to(SmManager* sm_manager,
+static bool ensure_index_points_to(SmManager* sm_manager,
                                    const std::string& tab_name,
                                    const char* rec_data,
                                    const Rid& rid) {
-    if (!sm_manager->db_.is_table(tab_name)) return;
+    if (!sm_manager->db_.is_table(tab_name)) return true;
     TabMeta& tab = sm_manager->db_.get_table(tab_name);
+    bool all_ok = true;
     for (auto& index : tab.indexes) {
         std::string ix_name = sm_manager->get_ix_manager()->get_index_name(tab_name, index.cols);
         auto it = sm_manager->ihs_.find(ix_name);
@@ -311,8 +315,13 @@ static void ensure_index_points_to(SmManager* sm_manager,
         if (inserted != IX_NO_PAGE) continue;
 
         // 慢路径：key 已存在（被同 key 悬挂条目占用），循环清理后重插。
-        // 循环清理旧条目：get_value 每次只返回一个 rid，需反复查询直至
-        // 条目全部指向本行（或清空）。正常情况至多清理一个悬挂条目。
+        // 对齐参考库 ensure_index_entry 的 other_live_owner 判定：仅清理
+        // "死行 / 行内键不同的陈旧条目"，绝不删除"活行且行内键仍等于本 key"
+        // 的同键已提交行条目（同 key 并发对中已提交行的唯一索引项）——
+        // 原实现用 key-only delete_entry(key, nullptr) 只删叶内第一个同键条目，
+        // 若该条目恰好属于已提交活行，会误删其索引项，恢复后 MAX/COUNT 走索引
+        // 缺已提交行（Post-crash NewOrder 链 expected≠actual 的根因方向）。
+        auto* fh = sm_manager->fhs_.at(tab_name).get();
         for (int guard = 0; guard < 8; ++guard) {
             std::vector<Rid> rids;
             try {
@@ -322,54 +331,47 @@ static void ensure_index_points_to(SmManager* sm_manager,
             }
             if (rids.empty()) break;
             has_mine = false;
+            bool progress = false;
             for (auto& r : rids) {
                 if (r.page_no == rid.page_no && r.slot_no == rid.slot_no) {
                     has_mine = true;
-                    break;
+                    continue;
+                }
+                // other_live_owner：其它活行且行内索引键仍等于 key → 保留其条目
+                bool live_same_key = false;
+                if (is_record_safe(sm_manager->get_bpm(), fh, r)) {
+                    try {
+                        auto other = fh->get_record(r, nullptr);
+                        if (other != nullptr && make_index_key(index, other->data) == key) {
+                            live_same_key = true;
+                        }
+                    } catch (...) {
+                    }
+                }
+                if (live_same_key) continue;
+                // 死行 / 陈旧条目：按 (key, r) 精确删除，绝不波及同 key 其它条目
+                try {
+                    ih->delete_entry(key.data(), r, nullptr);
+                    progress = true;
+                } catch (...) {
                 }
             }
             if (has_mine) break;
-            try {
-                ih->delete_entry(key.data(), nullptr);
-            } catch (...) {
-                break;
-            }
+            if (!progress) break;  // 无可清理条目（全部为 other_live_owner）：防死循环
         }
         if (!has_mine) {
             try {
-                ih->insert_entry(key.data(), rid, nullptr);
+                inserted = ih->insert_entry(key.data(), rid, nullptr);
             } catch (...) {
-                // 仍未插入成功（极端情况）：保持现状，避免恢复中断
+                inserted = IX_NO_PAGE;
             }
         }
+        if (has_mine || inserted != IX_NO_PAGE) continue;
+        // 该索引未能收敛（key 仍被同键活行占用、本行无索引项）：返回 false，
+        // 由调用方登记 repair 候选，final 收敛兜底重定向。
+        all_ok = false;
     }
-}
-
-// ============================================================
-// 辅助函数：从索引删除 key（幂等安全，key 不存在时忽略）
-// ============================================================
-static void delete_from_indexes(SmManager* sm_manager,
-                                const std::string& tab_name,
-                                const char* rec_data) {
-    if (!sm_manager->db_.is_table(tab_name)) return;
-    TabMeta& tab = sm_manager->db_.get_table(tab_name);
-    for (auto& index : tab.indexes) {
-        std::string ix_name = sm_manager->get_ix_manager()->get_index_name(tab_name, index.cols);
-        auto it = sm_manager->ihs_.find(ix_name);
-        if (it == sm_manager->ihs_.end()) continue;
-        auto* ih = it->second.get();
-        std::vector<char> key(index.col_tot_len);
-        int offset = 0;
-        for (int i = 0; i < index.col_num; ++i) {
-            memcpy(key.data() + offset, rec_data + index.cols[i].offset, index.cols[i].len);
-            offset += index.cols[i].len;
-        }
-        try {
-            ih->delete_entry(key.data(), nullptr);
-        } catch (...) {
-            // key 不存在：幂等跳过
-        }
-    }
+    return all_ok;
 }
 
 // ============================================================
@@ -439,6 +441,8 @@ void RecoveryManager::analyze() {
     redo_list_.clear();
     undo_list_.clear();
     log_entries_.clear();
+    txn_log_offsets_.clear();
+    abort_offsets_.clear();
     const auto t0 = std::chrono::steady_clock::now();
 
     if (disk_manager_->GetLogFd() == -1) {
@@ -515,10 +519,12 @@ void RecoveryManager::analyze() {
         switch (header.log_type_) {
             case LogType::begin:
                 undo_list_.insert(header.log_tid_);
+                txn_log_offsets_[header.log_tid_];  // 确保条目存在（数据记录稍后追加）
                 break;
             case LogType::commit:
                 undo_list_.erase(header.log_tid_);
                 redo_list_.insert(header.log_tid_);
+                txn_log_offsets_.erase(header.log_tid_);
                 break;
             case LogType::ABORT:
                 // 关键修复：已 abort 的事务不能从 undo_list_ 中移除。
@@ -529,10 +535,19 @@ void RecoveryManager::analyze() {
                 // ARIES 语义：只要没有 COMMIT 日志，undo 阶段就必须撤销该事务的
                 // 全部效果。undo 各分支（INSERT/DELETE/UPDATE）均按 slot 当前状态
                 // 幂等执行，重复撤销已回滚的事务是安全的。
+                // 对齐参考库：记录 ABORT 偏移。redo 阶段在此位置内联撤销该事务
+                // （先于其后已提交记录的重放，保 RID 复用序），再将其移出 undo_list_。
+                abort_offsets_.push_back(offset);
                 break;
             case LogType::CHECKPOINT:
                 break;
             default: {
+                // 数据记录：登记进 log_entries_（redo/undo 回放用）；同时登记进
+                // txn_log_offsets_（未提交事务的数据偏移，redo 内联撤销用）。
+                // 已提交事务的数据偏移在 COMMIT 处从 txn_log_offsets_ 移除。
+                if (!redo_list_.count(header.log_tid_)) {
+                    txn_log_offsets_[header.log_tid_].push_back(offset);
+                }
                 LogEntry entry;
                 entry.offset      = offset;
                 entry.log_type    = header.log_type_;
@@ -561,7 +576,46 @@ void RecoveryManager::analyze() {
 void RecoveryManager::redo() {
     size_t error_count = 0;
     const auto t0 = std::chrono::steady_clock::now();
+
+    // 内联撤销（遇 ABORT 立即按事务撤销）需要 latest_committed_offsets_ 保护
+    // （"该 rid 上是否已有晚于本日志的已提交写入"），该映射由 collect_committed_maps()
+    // 从全量 WAL 收集，必须在任何撤销动作之前就绪。redo 收集一次后 undo 阶段复用。
+    if (latest_committed_offsets_.empty()) {
+        collect_committed_maps();
+    }
+
+    // 对齐参考库 src-68c3：redo 顺序扫描时遇 ABORT 记录，立即逆序撤销该事务的全部
+    // 数据记录（此时其后已提交记录尚未重放，RID 复用序与运行时一致——已中止事务的
+    // 物理效果先清除，已提交 INSERT 在复用的 slot 上得到干净空位），随后将其移出
+    // undo_list_（undo 阶段不再重复撤销）。
+    auto process_abort_at = [&](int offset) {
+        if (offset < redo_base_) return;  // 预检点 ABORT：由 undo 阶段覆盖全量 WAL 处理
+        const char* hdr_buf = log_at(offset, LOG_HEADER_SIZE);
+        if (hdr_buf == nullptr) return;
+        LogRecord hdr;
+        hdr.deserialize(hdr_buf);
+        auto it = txn_log_offsets_.find(hdr.log_tid_);
+        if (it == txn_log_offsets_.end()) return;
+        for (auto off_it = it->second.rbegin(); off_it != it->second.rend(); ++off_it) {
+            try {
+                undo_log_record(*off_it);
+            } catch (std::exception& e) {
+                std::cerr << "[Recovery] redo-inline-undo exception offset=" << *off_it
+                          << " txn=" << hdr.log_tid_ << ": " << e.what() << std::endl;
+                ++error_count;
+            }
+        }
+        undo_list_.erase(hdr.log_tid_);
+        txn_log_offsets_.erase(it);
+    };
+
+    size_t abort_idx = 0;
     for (auto& entry : log_entries_) {
+        // 按 WAL 顺序处理位于本数据记录之前的 ABORT（log_entries_ 只含数据记录）
+        while (abort_idx < abort_offsets_.size() && abort_offsets_[abort_idx] < entry.offset) {
+            process_abort_at(abort_offsets_[abort_idx]);
+            ++abort_idx;
+        }
         if (redo_list_.find(entry.txn_id) == redo_list_.end()) continue;
         // checkpoint 之前的已提交数据在 CHECKPOINT 的 flush_all_pages 时已落盘，
         // 无需（也不应）重放：预检点 INSERT 重放只会浪费时间，且可能二次写入。
@@ -594,7 +648,16 @@ void RecoveryManager::redo() {
                         if (cur != nullptr &&
                             std::memcmp(cur->data, log_rec.insert_value_.data,
                                         fh->get_file_hdr().record_size) != 0) {
-                            delete_from_indexes(sm_manager_, tab_name, cur->data);
+                            // 精确删除"本 rid 自己的旧条目"（cur 在 log_rec.rid_ 上）：
+                            // 绝不能用 key-only 删除——旧行可能是已中止事务的悬挂行，
+                            // 其 key 可能恰好被另一个"同 key 并发对中的已提交行"占有，
+                            // key-only 删除会误删已提交行的唯一索引项（Post-crash
+                            // NewOrder 链 expected=3268/actual=3010 的成批丢失根因）。
+                            // 被覆盖的悬挂行由 undo 阶段登记 repair 候选（protected-skip
+                            // 或 slot 复用分支），final 收敛把其索引键交还给同键已提交行，
+                            // 此处不再登记（避免 redo 阶段候选爆炸拖慢 final 收敛）。
+                            delete_index_points_to(sm_manager_, tab_name,
+                                                   cur->data, log_rec.rid_);
                             fh->update_record(log_rec.rid_, log_rec.insert_value_.data, nullptr);
                         }
                     }
@@ -603,6 +666,9 @@ void RecoveryManager::redo() {
                     // insert_into_indexes 会因 key 重复而静默失败，已提交行将
                     // 在恢复后的索引扫描（MAX/COUNT）中丢失——云端 0 行根因之一。
                     // ensure_index_points_to 先清掉不指向本行的旧条目再插入。
+                    // 若 key 仍被同键活行（已中止行）占用、本行无索引项，该键的
+                    // 修复由 undo 阶段已中止行的候选 + final 收敛重定向完成，
+                    // 不在此登记（保持 final 收敛候选集 = undo 触碰行，性能可控）。
                     ensure_index_points_to(sm_manager_, tab_name,
                                            log_rec.insert_value_.data, log_rec.rid_);
                     // slot 归属保护映射（latest_committed_offsets_）已由 undo 开始前
@@ -652,8 +718,12 @@ void RecoveryManager::redo() {
                         delete_index_points_to(sm_manager_, tab_name,
                                                log_rec.new_value_.data, log_rec.rid_);
                         fh->insert_record(log_rec.rid_, log_rec.new_value_.data);
-                        ensure_index_points_to(sm_manager_, tab_name,
-                                               log_rec.new_value_.data, log_rec.rid_);
+                        // 仅 key 变化 UPDATE 可能 ensure 失败（新键被同键活行占用）：
+                        // 登记无镜像候选，final 收敛确保本活行的当前键入索引。
+                        if (!ensure_index_points_to(sm_manager_, tab_name,
+                                                    log_rec.new_value_.data, log_rec.rid_)) {
+                            add_index_repair_candidate(tab_name, log_rec.rid_, nullptr);
+                        }
                         break;
                     }
                     // 读出当前物理记录（可能是 old_value 也可能已经是 new_value）
@@ -683,8 +753,10 @@ void RecoveryManager::redo() {
                     // 写入 new_value
                     fh->update_record(log_rec.rid_, log_rec.new_value_.data, nullptr);
                     // 确保 new_value 索引项指向本 rid（幂等收敛）
-                    ensure_index_points_to(sm_manager_, tab_name,
-                                           log_rec.new_value_.data, log_rec.rid_);
+                    if (!ensure_index_points_to(sm_manager_, tab_name,
+                                                log_rec.new_value_.data, log_rec.rid_)) {
+                        add_index_repair_candidate(tab_name, log_rec.rid_, nullptr);
+                    }
                     // slot 归属保护映射由 collect_committed_maps() 全量收集。
                     break;
                 }
@@ -698,6 +770,11 @@ void RecoveryManager::redo() {
             ++error_count;
         }
         // log_buf 指向内存镜像，无需释放
+    }
+    // 处理日志末尾（最后一条数据记录之后）的 ABORT 记录
+    while (abort_idx < abort_offsets_.size()) {
+        process_abort_at(abort_offsets_[abort_idx]);
+        ++abort_idx;
     }
     std::cerr << "[Recovery] redo done." << (error_count ? " exceptions=" + std::to_string(error_count) : "")
               << " elapsed_ms=" << std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -812,29 +889,19 @@ void RecoveryManager::collect_committed_maps() {
 // undo 阶段
 // ============================================================
 
-void RecoveryManager::undo() {
-    size_t error_count = 0;
-    const auto t0 = std::chrono::steady_clock::now();
-    index_repair_candidates_.clear();
-
-    // 预收集（全量 WAL，含 checkpoint 前）：
-    //   1) latest_committed_offsets_：已提交 INSERT/DELETE/UPDATE 的 rid → WAL 偏移，
-    //      供 undo 三分支按日志时间序判定"本事务日志之后是否已有已提交写入"，
-    //      避免撤销误回滚已提交数据（SUM(stock.s_order_cnt) 偏低 / COUNT 偏差根因）；
-    //   2) committed_insert_key_rids_：已提交 INSERT 的索引键 → rid，供 undo 后
-    //      final 收敛把被中止行占用的索引键重指向同键的已提交行（方案3）。
-    collect_committed_maps();
-
-    for (int i = static_cast<int>(log_entries_.size()) - 1; i >= 0; --i) {
-        auto& entry = log_entries_[i];
-        if (undo_list_.find(entry.txn_id) == undo_list_.end()) continue;
-
-        // 直接指向内存中的日志镜像
-        const char* log_buf = log_at(entry.offset, static_cast<int>(entry.log_tot_len));
-        if (log_buf == nullptr) continue;
-
-        try {
-            switch (entry.log_type) {
+void RecoveryManager::undo_log_record(int offset) {
+    // 撤销单条数据记录（redo 内联撤销 ABORT 事务与 undo 阶段逆序回放共用）。
+    // 使用 latest_committed_offsets_（redo() 开头从全量 WAL 收集，覆盖 checkpoint 前）
+    // 判定"本日志之后是否已有已提交写入"，避免撤销误回滚已提交数据。
+    const char* hdr_buf = log_at(offset, LOG_HEADER_SIZE);
+    if (hdr_buf == nullptr) return;
+    LogRecord hdr;
+    hdr.deserialize(hdr_buf);
+    // LogType 枚举：UPDATE=0, INSERT=1, DELETE=2, begin, commit, ABORT, CHECKPOINT
+    if (hdr.log_type_ < LogType::UPDATE || hdr.log_type_ > LogType::DELETE) return;
+    const char* log_buf = log_at(offset, static_cast<int>(hdr.log_tot_len_));
+    if (log_buf == nullptr) return;
+    switch (hdr.log_type_) {
                 case LogType::INSERT: {
                     // undo INSERT = 删除该记录
                     InsertLogRecord log_rec;
@@ -855,7 +922,13 @@ void RecoveryManager::undo() {
                     auto pit = latest_committed_offsets_.find(
                         {fh->GetFd(), log_rec.rid_.page_no, log_rec.rid_.slot_no});
                     if (pit != latest_committed_offsets_.end() &&
-                        pit->second > entry.offset) {
+                        pit->second > offset) {
+                        // slot 已被更晚的已提交写入接管：跳过物理撤销。仍登记候选——
+                        // 本（已中止）行可能残留索引项（bulk_load keep-first 把同键分给
+                        // 了本行），或同键已提交行因 keep-first 被挤出索引，final 收敛
+                        // 负责清理/重定向（Post-crash NewOrder 链 expected≠actual 根因）。
+                        add_index_repair_candidate(tab_name, log_rec.rid_,
+                                                   &log_rec.insert_value_);
                         break;
                     }
                     // 仅当 slot 中当前记录正是本事务插入的记录时才撤销（删除）：
@@ -940,7 +1013,7 @@ void RecoveryManager::undo() {
                         fh->GetFd(), log_rec.rid_.page_no, log_rec.rid_.slot_no};
                     auto del_pit = latest_committed_offsets_.find(del_key);
                     if (del_pit != latest_committed_offsets_.end() &&
-                        del_pit->second > entry.offset) {
+                        del_pit->second > offset) {
                         add_index_repair_candidate(tab_name, log_rec.rid_,
                                                    &log_rec.delete_value_);
                         break;
@@ -951,8 +1024,11 @@ void RecoveryManager::undo() {
                         // 方案3：记录候选，final 收敛兜底索引
                         add_index_repair_candidate(tab_name, log_rec.rid_,
                                                    &log_rec.delete_value_);
-                        ensure_index_points_to(sm_manager_, tab_name,
-                                               log_rec.delete_value_.data, log_rec.rid_);
+                        if (!ensure_index_points_to(sm_manager_, tab_name,
+                                                    log_rec.delete_value_.data, log_rec.rid_)) {
+                            add_index_repair_candidate(tab_name, log_rec.rid_,
+                                                       &log_rec.delete_value_);
+                        }
                     } else {
                         // 原 slot 被占用：仅当占用者正是被删值本身（物理删除未落盘）时
                         // 幂等补齐索引。若被其他记录占用，说明该 slot 已被后来的事务复用，
@@ -967,8 +1043,11 @@ void RecoveryManager::undo() {
                         if (cur != nullptr &&
                             std::memcmp(cur->data, log_rec.delete_value_.data, rec_size) == 0) {
                             // 记录已在原位置，补齐可能缺失的索引项（确保指向本行 rid）
-                            ensure_index_points_to(sm_manager_, tab_name,
-                                                   log_rec.delete_value_.data, log_rec.rid_);
+                            if (!ensure_index_points_to(sm_manager_, tab_name,
+                                                        log_rec.delete_value_.data, log_rec.rid_)) {
+                                add_index_repair_candidate(tab_name, log_rec.rid_,
+                                                           &log_rec.delete_value_);
+                            }
                         } else {
                             // 原 slot 已被其他记录占用：登记候选，final 收敛负责清理
                             // 指向本 rid 的悬挂索引项（若本行确为已提交行，其堆行由
@@ -1001,7 +1080,13 @@ void RecoveryManager::undo() {
                         fh->GetFd(), log_rec.rid_.page_no, log_rec.rid_.slot_no};
                     auto up_it = latest_committed_offsets_.find(update_key);
                     if (up_it != latest_committed_offsets_.end() &&
-                        up_it->second > entry.offset) {
+                        up_it->second > offset) {
+                        // slot 已被更晚的已提交写入接管：跳过物理撤销，仍登记候选，
+                        // final 收敛兜底索引（同上）。
+                        add_index_repair_candidate(tab_name, log_rec.rid_,
+                                                   &log_rec.old_value_);
+                        add_index_repair_candidate(tab_name, log_rec.rid_,
+                                                   &log_rec.new_value_);
                         break;
                     }
                     // 仅当 slot 当前记录仍是本事务写入的 new_value 时才恢复旧值；
@@ -1021,8 +1106,11 @@ void RecoveryManager::undo() {
                                 add_index_repair_candidate(tab_name, log_rec.rid_,
                                                            &log_rec.new_value_);
                                 fh->update_record(log_rec.rid_, log_rec.old_value_.data, nullptr);
-                                ensure_index_points_to(sm_manager_, tab_name,
-                                                       log_rec.old_value_.data, log_rec.rid_);
+                                if (!ensure_index_points_to(sm_manager_, tab_name,
+                                                            log_rec.old_value_.data, log_rec.rid_)) {
+                                    add_index_repair_candidate(tab_name, log_rec.rid_,
+                                                               &log_rec.old_value_);
+                                }
                             }
                         }
                     }
@@ -1031,18 +1119,44 @@ void RecoveryManager::undo() {
                 default:
                     break;
             }
+}
+
+void RecoveryManager::undo() {
+    size_t error_count = 0;
+    const auto t0 = std::chrono::steady_clock::now();
+    // 注意：不在此清空 index_repair_candidates_——redo 阶段内联撤销 ABORT 事务时
+    // 已登记候选，此处清空会丢失这些候选。
+
+    // latest_committed_offsets_ 已在 redo() 开头从全量 WAL 收集（含 checkpoint 前）；
+    // 仅在 redo 未执行（如日志为空）时兜底收集。
+    if (latest_committed_offsets_.empty()) {
+        collect_committed_maps();
+    }
+
+    for (int i = static_cast<int>(log_entries_.size()) - 1; i >= 0; --i) {
+        auto& entry = log_entries_[i];
+        // undo_list_ 现在只含崩溃中断（无 ABORT 标记）的事务：
+        // 已 abort 事务由 redo 阶段内联撤销并从 undo_list_ 移除。
+        if (undo_list_.find(entry.txn_id) == undo_list_.end()) continue;
+        try {
+            undo_log_record(entry.offset);
         } catch (std::exception& e) {
             std::cerr << "[Recovery] undo exception offset=" << entry.offset
                       << " type=" << static_cast<int>(entry.log_type)
                       << " txn=" << entry.txn_id << ": " << e.what() << std::endl;
             ++error_count;
         }
-        // log_buf 指向内存镜像，无需释放
     }
 
     // 方案3：final 堆派生收敛兜底 —— undo 删除行/索引项后，把同 key 并发对中被
     // 中止行占用的索引键重指向同键的已提交行，并对撤销触碰过的行做一次索引收敛。
     repair_index_candidates();
+    // 兜底：对全量 WAL 中每个已提交 INSERT 的索引键，确保其索引项指向已提交行
+    // （修复 bulk_load keep-first 把键分给中止行、undo 候选/重定向未覆盖的成批丢失）。
+    size_t committed_failures = repair_committed_insert_keys();
+    if (committed_failures != 0) {
+        repair_index_candidates();  // ensure 失败已重新入队，多跑一轮收敛
+    }
 
     std::cerr << "[Recovery] undo done." << (error_count ? " exceptions=" + std::to_string(error_count) : "")
               << " elapsed_ms=" << std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -1177,12 +1291,79 @@ void RecoveryManager::reconcile_current_indexes(
                 add_index_repair_candidate(tab_name, other, nullptr);
             } else {
                 ++index_repair_redirects_;
-                std::cerr << "[Recovery]   redirect: " << ix_name
-                          << " key_size=" << stale_key.size()
-                          << " ghost=(" << rid.page_no << "," << rid.slot_no << ")"
-                          << " -> committed=(" << other.page_no << "," << other.slot_no << ")"
-                          << std::endl;
+                // 不逐条打印：万级重定向时 std::cerr 是 final 收敛的主要耗时
             }
         }
     }
+}
+
+// ============================================================
+// 方案3 兜底：全量 WAL 已提交 INSERT 键 → 已提交行的索引项收敛
+//
+// bulk_load keep-first 重建索引时，同 key 并发对（两个事务并发读到同一 d_next_o_id，
+// 插入相同 o_id，一个中止一个提交）的索引键可能被分给已中止事务的行；若该中止行的
+// undo 未登记候选、或候选的 final 重定向因某种竞态未收敛，已提交行将彻底失去索引项，
+// 恢复后 MAX/COUNT 走索引缺行（Post-crash NewOrder 链 expected=3268/actual=3010 的
+// 成批丢失）。本函数直接遍历全量 WAL 中每个已提交 INSERT 的索引键，确保索引项指向
+// 该已提交行（若行仍在堆中且行内键未变）——直接保证"每个已提交 INSERT 都有索引项"。
+// ============================================================
+size_t RecoveryManager::repair_committed_insert_keys() {
+    size_t failures = 0;
+    size_t repaired = 0;
+
+    // 索引名 → (表名, 文件句柄, 索引元数据) 的查找表（一次构建）
+    struct TabIx {
+        const std::string* tab_name;
+        RmFileHandle* fh;
+        const IndexMeta* meta;
+    };
+    std::unordered_map<std::string, TabIx> ix_tab;
+    for (auto& [tn, fh] : sm_manager_->fhs_) {
+        if (!sm_manager_->db_.is_table(tn)) continue;
+        auto& tab = sm_manager_->db_.get_table(tn);
+        for (auto& index : tab.indexes) {
+            ix_tab.emplace(sm_manager_->get_ix_manager()->get_index_name(tn, index.cols),
+                           TabIx{&tn, fh.get(), &index});
+        }
+    }
+
+    for (auto& [map_key, rid] : committed_insert_key_rids_) {
+        auto sep = map_key.find('\x1f');
+        if (sep == std::string::npos || sep + 1 >= map_key.size()) continue;
+        std::string ix_name = map_key.substr(0, sep);
+        std::vector<char> key(map_key.begin() + static_cast<std::ptrdiff_t>(sep) + 1,
+                              map_key.end());
+        auto tit = ix_tab.find(ix_name);
+        if (tit == ix_tab.end()) continue;
+        const TabIx& tix = tit->second;
+        auto* fh = tix.fh;
+
+        // 已提交行仍在堆中且行内索引键仍等于本键 → 确保其索引项存在。
+        if (!is_record_safe(buffer_pool_manager_, fh, rid)) {
+            // 行已被（已提交 DELETE）删除：清理可能残留的悬挂条目（幂等）
+            delete_exact_index_entry(sm_manager_, *tix.tab_name, *tix.meta, key, rid);
+            continue;
+        }
+        std::unique_ptr<RmRecord> rec;
+        try {
+            rec = fh->get_record(rid, nullptr);
+        } catch (...) {
+            continue;
+        }
+        if (rec == nullptr) continue;
+        if (make_index_key(*tix.meta, rec->data) != key) continue;  // 行内键已变：非本键 owner
+        if (!ensure_index_entry(sm_manager_, *tix.tab_name, *tix.meta, key, rid)) {
+            // ensure 失败（罕见）：登记候选，交由调用方再跑一轮收敛
+            add_index_repair_candidate(*tix.tab_name, rid, nullptr);
+            ++failures;
+        } else {
+            ++repaired;
+        }
+    }
+    if (repaired != 0 || failures != 0) {
+        std::cerr << "[Recovery] repair_committed_insert_keys done. keys="
+                  << committed_insert_key_rids_.size()
+                  << " repaired=" << repaired << " failures=" << failures << std::endl;
+    }
+    return failures;
 }
