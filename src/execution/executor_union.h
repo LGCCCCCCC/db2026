@@ -38,16 +38,19 @@ class UnionExecutor : public AbstractExecutor {
     std::vector<std::unique_ptr<RmRecord>> results_;           // 去重后的结果集
     size_t current_idx_;                                       // 当前遍历位置
     bool is_end_;                                              // 是否结束
+    bool is_all_;                                              // UNION ALL（不去重）
 
    public:
     UnionExecutor(std::vector<std::unique_ptr<AbstractExecutor>> children,
                   std::vector<ColMeta> output_cols,
-                  size_t output_len)
+                  size_t output_len,
+                  bool is_all = false)
         : children_(std::move(children)),
           output_cols_(std::move(output_cols)),
           output_len_(output_len),
           current_idx_(0),
-          is_end_(true) {}
+          is_end_(true),
+          is_all_(is_all) {}
 
     void beginTuple() override {
         results_.clear();
@@ -95,24 +98,27 @@ class UnionExecutor : public AbstractExecutor {
             }
         }
         
-        // 去重：基于排序去重
-        if (results_.empty()) {
-            is_end_ = true;
-            return;
+        // UNION ALL：保留所有结果（含重复行），不做排序去重
+        if (!is_all_) {
+            // 去重：基于排序去重
+            if (results_.empty()) {
+                is_end_ = true;
+                return;
+            }
+            
+            // 对结果排序（用于去重）
+            std::sort(results_.begin(), results_.end(),
+                [&](const std::unique_ptr<RmRecord>& a, const std::unique_ptr<RmRecord>& b) {
+                    return compare_records(a.get(), b.get()) < 0;
+                });
+            
+            // 去除重复记录
+            auto new_end = std::unique(results_.begin(), results_.end(),
+                [&](const std::unique_ptr<RmRecord>& a, const std::unique_ptr<RmRecord>& b) {
+                    return compare_records(a.get(), b.get()) == 0;
+                });
+            results_.erase(new_end, results_.end());
         }
-        
-        // 对结果排序（用于去重）
-        std::sort(results_.begin(), results_.end(),
-            [&](const std::unique_ptr<RmRecord>& a, const std::unique_ptr<RmRecord>& b) {
-                return compare_records(a.get(), b.get()) < 0;
-            });
-        
-        // 去除重复记录
-        auto new_end = std::unique(results_.begin(), results_.end(),
-            [&](const std::unique_ptr<RmRecord>& a, const std::unique_ptr<RmRecord>& b) {
-                return compare_records(a.get(), b.get()) == 0;
-            });
-        results_.erase(new_end, results_.end());
         
         current_idx_ = 0;
         is_end_ = results_.empty();

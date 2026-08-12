@@ -42,10 +42,12 @@ typedef enum PlanTag{
     T_IndexScan,
     T_NestLoop,
     T_SortMerge,    // sort merge join
+    T_HashJoin,     // hash join
     T_Sort,
     T_Projection,
     T_Filter,
     T_Aggregate,    // 新增：聚合
+    T_Distinct,     // 新增：DISTINCT 去重
     T_Union,        // 新增：Union集合算子
     T_SetIsolationLevel,  // 新增：设置隔离级别
     T_StaticCheckpoint,   // 新增：静态检查点
@@ -91,13 +93,14 @@ class ScanPlan : public Plan
 class JoinPlan : public Plan
 {
     public:
-        JoinPlan(PlanTag tag, std::shared_ptr<Plan> left, std::shared_ptr<Plan> right, std::vector<Condition> conds)
+        JoinPlan(PlanTag tag, std::shared_ptr<Plan> left, std::shared_ptr<Plan> right, std::vector<Condition> conds,
+                 JoinType join_type = INNER_JOIN)
         {
             Plan::tag = tag;
             left_ = std::move(left);
             right_ = std::move(right);
             conds_ = std::move(conds);
-            type = INNER_JOIN;
+            type = join_type;
             use_index_join_ = false;
         }
         ~JoinPlan(){}
@@ -212,15 +215,30 @@ class AggregatePlan : public Plan
 class LimitPlan : public Plan
 {
     public:
-        LimitPlan(std::shared_ptr<Plan> subplan, int limit)
+        LimitPlan(std::shared_ptr<Plan> subplan, int limit, int offset = 0)
         {
             Plan::tag = T_Sort;  // 复用已有 tag
             subplan_ = std::move(subplan);
             limit_ = limit;
+            offset_ = offset;
         }
         ~LimitPlan(){}
         std::shared_ptr<Plan> subplan_;
         int limit_;
+        int offset_ = 0;
+};
+
+// DISTINCT 去重计划节点
+class DistinctPlan : public Plan
+{
+    public:
+        DistinctPlan(std::shared_ptr<Plan> subplan)
+        {
+            Plan::tag = T_Distinct;
+            subplan_ = std::move(subplan);
+        }
+        ~DistinctPlan(){}
+        std::shared_ptr<Plan> subplan_;
 };
 
 // dml语句，包括insert; delete; update; select语句　
@@ -229,7 +247,9 @@ class DMLPlan : public Plan
     public:
         DMLPlan(PlanTag tag, std::shared_ptr<Plan> subplan,std::string tab_name,
                 std::vector<Value> values, std::vector<Condition> conds,
-                std::vector<SetClause> set_clauses)
+                std::vector<SetClause> set_clauses,
+                std::vector<std::vector<Value>> multi_values = {},
+                std::vector<std::string> insert_col_names = {})
         {
             Plan::tag = tag;
             subplan_ = std::move(subplan);
@@ -237,6 +257,8 @@ class DMLPlan : public Plan
             values_ = std::move(values);
             conds_ = std::move(conds);
             set_clauses_ = std::move(set_clauses);
+            multi_values_ = std::move(multi_values);
+            insert_col_names_ = std::move(insert_col_names);
         }
         ~DMLPlan(){}
         std::shared_ptr<Plan> subplan_;
@@ -244,6 +266,8 @@ class DMLPlan : public Plan
         std::vector<Value> values_;
         std::vector<Condition> conds_;
         std::vector<SetClause> set_clauses_;
+        std::vector<std::vector<Value>> multi_values_;   // 多行插入
+        std::vector<std::string> insert_col_names_;      // 指定插入列（空 = 全列）
 };
 
 // ddl语句, 包括create/drop table; create/drop index;
@@ -336,17 +360,20 @@ class UnionPlan : public Plan
     public:
         UnionPlan(std::vector<std::shared_ptr<Plan>> subplans,
                   std::vector<ColMeta> output_cols,
-                  size_t output_len)
+                  size_t output_len,
+                  bool is_all = false)
         {
             Plan::tag = T_Union;
             subplans_ = std::move(subplans);
             output_cols_ = std::move(output_cols);
             output_len_ = output_len;
+            is_all_ = is_all;
         }
         ~UnionPlan(){}
         std::vector<std::shared_ptr<Plan>> subplans_;  // 各分支的执行计划
         std::vector<ColMeta> output_cols_;              // 输出列元信息（统一后的类型）
         size_t output_len_;                            // 输出记录长度
+        bool is_all_ = false;                          // UNION ALL（不去重）
 };
 
 class plannerInfo{

@@ -33,6 +33,7 @@ class Planner {
 
     bool enable_nestedloop_join = true;
     bool enable_sortmerge_join = false;
+    bool enable_hash_join = false;
 
    public:
     Planner(SmManager *sm_manager) : sm_manager_(sm_manager) {}
@@ -43,6 +44,8 @@ class Planner {
     void set_enable_nestedloop_join(bool set_val) { enable_nestedloop_join = set_val; }
     
     void set_enable_sortmerge_join(bool set_val) { enable_sortmerge_join = set_val; }
+
+    void set_enable_hash_join(bool set_val) { enable_hash_join = set_val; }
     
    private:
     std::shared_ptr<Query> logical_optimization(std::shared_ptr<Query> query, Context *context);
@@ -51,6 +54,10 @@ class Planner {
     std::shared_ptr<Plan> make_one_rel(std::shared_ptr<Query> query);
 
     std::shared_ptr<Plan> generate_sort_plan(std::shared_ptr<Query> query, std::shared_ptr<Plan> plan);
+
+    // ORDER BY/LIMIT 索引下推（简化版）：单表 + 无聚合/DISTINCT + ORDER BY 单列 ASC 匹配索引首列时，
+    // 将底层 SeqScan 替换为 IndexScan（B+ 树天然升序）并跳过 SortPlan
+    bool try_order_by_index_pushdown(std::shared_ptr<Plan>& plan, std::shared_ptr<Query> query);
     
     std::shared_ptr<Plan> generate_select_plan(std::shared_ptr<Query> query, Context *context);
 
@@ -60,6 +67,14 @@ class Planner {
 
     // INLJ 检测：检查右表是否可以使用索引连接
     void check_index_join(std::shared_ptr<JoinPlan> join_plan);
+
+    // ===== WHERE 子查询（IN / EXISTS）改写为 SemiJoin / AntiJoin =====
+    // 从 query->conds 中提取子查询条件（返回提取的列表并从 conds 移除）
+    std::vector<Condition> extract_subquery_conds(std::shared_ptr<Query> query);
+    // 生成子查询 SemiJoin/AntiJoin 计划：outer_plan 为左子树，子查询计划为右子树
+    std::shared_ptr<Plan> build_subquery_semi_join(std::shared_ptr<Plan> outer_plan,
+                                                   std::shared_ptr<Query> query,
+                                                   const Condition& scond);
 
     // Helper functions for optimization
     std::shared_ptr<Plan> apply_projection_pushdown(std::shared_ptr<Plan> plan, const std::vector<TabCol>& required_cols);

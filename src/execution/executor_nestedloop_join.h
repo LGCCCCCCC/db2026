@@ -16,13 +16,20 @@ See the Mulan PSL v2 for more details. */
 #include "system/sm.h"
 
 /**
- * NestedLoopJoinExecutor: 嵌套循环连接
- * 
- * 执行逻辑（左表为外表/驱动表，右表为内表/被驱动表）：
- * for each tuple_r in left (外层):
- *     for each tuple_s in right (内层):
- *         if condition(r, s):
- *             output(r || s)
+ * NestedLoopJoinExecutor: 嵌套循环连接（支持 INNER / LEFT / RIGHT / FULL JOIN）
+ *
+ * 内连接（INNER）：流式路径，与原实现完全一致
+ *   for each tuple_r in left (外层):
+ *       for each tuple_s in right (内层):
+ *           if condition(r, s):
+ *               output(r || s)
+ *
+ * 外连接（LEFT/RIGHT/FULL）：物化路径
+ *   beginTuple 时物化左右两侧全部行；
+ *   LEFT  : 输出所有左行，无匹配左行补空右
+ *   RIGHT : 输出所有右行，无匹配右行补空左
+ *   FULL  : LEFT + RIGHT 的并集
+ *   占位行 = 全零填充（INT=0 / FLOAT=0.0 / CHAR=空格，等价 NULL 展示）
  */
 class NestedLoopJoinExecutor : public AbstractExecutor {
    private:
@@ -32,14 +39,29 @@ class NestedLoopJoinExecutor : public AbstractExecutor {
     std::vector<ColMeta> cols_;                 // join后获得的记录的字段
 
     std::vector<Condition> fed_conds_;          // join条件
+    JoinType join_type_;                        // 连接类型
     bool is_end_;
-    
+
+    // ===== 内连接（流式）状态 =====
     std::unique_ptr<RmRecord> left_rec_;        // 当前左表记录
     std::unique_ptr<RmRecord> right_rec_cache_; // 当前匹配的右表记录（缓存）
 
+    // ===== 外连接（物化）状态 =====
+    bool use_materialized_;                                  // 是否为外连接（物化路径）
+    std::vector<std::unique_ptr<RmRecord>> left_rows_;       // 左表全部行
+    std::vector<std::unique_ptr<RmRecord>> right_rows_;      // 右表全部行
+    std::vector<bool> right_matched_;                        // 右行是否已被匹配（RIGHT/FULL 扫尾用）
+    std::unique_ptr<RmRecord> null_left_;                    // 左占位行（全零）
+    std::unique_ptr<RmRecord> null_right_;                   // 右占位行（全零）
+    size_t left_idx_;                                        // 当前左行下标
+    size_t right_idx_;                                       // 当前右行下标
+    size_t unmatched_right_idx_;                             // 扫尾阶段右行下标
+    bool left_row_matched_;                                  // 当前左行是否已有匹配
+    int out_mode_;                                           // 0=none, 1=匹配对, 2=左+空右, 3=空左+右
+
    public:
-    NestedLoopJoinExecutor(std::unique_ptr<AbstractExecutor> left, std::unique_ptr<AbstractExecutor> right, 
-                            std::vector<Condition> conds) {
+    NestedLoopJoinExecutor(std::unique_ptr<AbstractExecutor> left, std::unique_ptr<AbstractExecutor> right,
+                            std::vector<Condition> conds, JoinType join_type = INNER_JOIN) {
         left_ = std::move(left);
         right_ = std::move(right);
         len_ = left_->tupleLen() + right_->tupleLen();
@@ -51,48 +73,133 @@ class NestedLoopJoinExecutor : public AbstractExecutor {
         cols_.insert(cols_.end(), right_cols.begin(), right_cols.end());
         is_end_ = false;
         fed_conds_ = std::move(conds);
+        join_type_ = join_type;
+        use_materialized_ = (join_type_ != INNER_JOIN);
+        left_idx_ = right_idx_ = unmatched_right_idx_ = 0;
+        left_row_matched_ = false;
+        out_mode_ = 0;
     }
 
     /**
-     * beginTuple: 初始化并找到第一条满足条件的记录
+     * beginTuple: 初始化
+     *  内连接：原流式逻辑，找到第一条满足条件的记录
+     *  外连接：物化左右两侧全部行，定位第一条输出
      */
     void beginTuple() override {
         is_end_ = false;
-        left_->beginTuple();
-        if (left_->is_end()) {
-            is_end_ = true;
+        left_idx_ = right_idx_ = unmatched_right_idx_ = 0;
+        left_row_matched_ = false;
+        out_mode_ = 0;
+
+        if (!use_materialized_) {
+            // ---- 内连接：原流式逻辑 ----
+            left_->beginTuple();
+            if (left_->is_end()) {
+                is_end_ = true;
+                return;
+            }
+            left_rec_ = left_->Next();
+            if (!left_rec_) {
+                is_end_ = true;
+                return;
+            }
+            right_->beginTuple();
+            find_next_match();
             return;
         }
-        left_rec_ = left_->Next();
-        if (!left_rec_) {
-            is_end_ = true;
-            return;
+
+        // ---- 外连接：物化左右两侧 ----
+        left_rows_.clear();
+        right_rows_.clear();
+        left_->beginTuple();
+        for (; !left_->is_end(); left_->nextTuple()) {
+            auto rec = left_->Next();
+            if (rec) left_rows_.push_back(std::move(rec));
         }
         right_->beginTuple();
-        
-        // 找到第一条满足条件的记录
-        find_next_match();
+        for (; !right_->is_end(); right_->nextTuple()) {
+            auto rec = right_->Next();
+            if (rec) right_rows_.push_back(std::move(rec));
+        }
+
+        // 占位行：RmRecord(int) 分配后不会清零，必须显式 memset 全零
+        null_left_ = std::make_unique<RmRecord>(left_->tupleLen());
+        null_right_ = std::make_unique<RmRecord>(right_->tupleLen());
+        memset(null_left_->data, 0, null_left_->size);
+        memset(null_right_->data, 0, null_right_->size);
+        right_matched_.assign(right_rows_.size(), false);
+
+        // 左表为空：
+        //  LEFT   -> 无输出，直接结束
+        //  RIGHT  -> 输出右表全部行（空左 + 右行）
+        //  FULL   -> 输出右表全部行（空左 + 右行）
+        if (left_rows_.empty() && join_type_ == LEFT_JOIN) {
+            is_end_ = true;
+            return;
+        }
+        locate_next_output();
     }
 
     void nextTuple() override {
         if (is_end_) return;
-        
-        // 移动内表指针
+
+        if (use_materialized_) {
+            // ---- 外连接：按已消费的输出类型推进指针 ----
+            switch (out_mode_) {
+                case 1:  // 匹配对已消费：继续找同一左行的下一个匹配
+                    right_idx_++;
+                    break;
+                case 2:  // 左+空右已消费：移动到下一左行
+                    left_idx_++;
+                    right_idx_ = 0;
+                    left_row_matched_ = false;
+                    break;
+                case 3:  // 空左+右已消费：扫尾右行下标 +1
+                    unmatched_right_idx_++;
+                    break;
+                default:
+                    break;
+            }
+            locate_next_output();
+            return;
+        }
+
+        // ---- 内连接：原流式逻辑 ----
         right_->nextTuple();
-        
-        // 继续查找下一条匹配
         find_next_match();
     }
 
     std::unique_ptr<RmRecord> Next() override {
         if (is_end_) return nullptr;
+
+        if (use_materialized_) {
+            // ---- 外连接：按 out_mode_ 组装输出 ----
+            if (out_mode_ == 0) return nullptr;
+            auto join_rec = std::make_unique<RmRecord>(len_);
+            switch (out_mode_) {
+                case 1:  // 匹配对
+                    memcpy(join_rec->data, left_rows_[left_idx_]->data, left_->tupleLen());
+                    memcpy(join_rec->data + left_->tupleLen(), right_rows_[right_idx_]->data, right_->tupleLen());
+                    break;
+                case 2:  // 左行 + 空右（LEFT/FULL 补行）
+                    memcpy(join_rec->data, left_rows_[left_idx_]->data, left_->tupleLen());
+                    memcpy(join_rec->data + left_->tupleLen(), null_right_->data, right_->tupleLen());
+                    break;
+                case 3:  // 空左 + 右行（RIGHT/FULL 补行）
+                    memcpy(join_rec->data, null_left_->data, left_->tupleLen());
+                    memcpy(join_rec->data + left_->tupleLen(), right_rows_[unmatched_right_idx_]->data, right_->tupleLen());
+                    break;
+                default:
+                    return nullptr;
+            }
+            return join_rec;
+        }
+
+        // ---- 内连接：原流式逻辑 ----
         if (!left_rec_ || !right_rec_cache_) return nullptr;
-        
-        // 拼接左右记录（使用缓存的右表记录）
         auto join_rec = std::make_unique<RmRecord>(len_);
         memcpy(join_rec->data, left_rec_->data, left_->tupleLen());
         memcpy(join_rec->data + left_->tupleLen(), right_rec_cache_->data, right_->tupleLen());
-        
         return join_rec;
     }
     
@@ -108,8 +215,52 @@ class NestedLoopJoinExecutor : public AbstractExecutor {
 
    private:
     /**
-     * 在当前位置开始，找到下一条满足所有join条件的记录对
-     * 遍历顺序：外层 left，内层 right
+     * 外连接：定位下一条输出（由 out_mode_ 指明输出类型）
+     * 遍历顺序：外层 left（按序），内层 right（每左行从头扫）
+     */
+    void locate_next_output() {
+        out_mode_ = 0;
+        while (true) {
+            if (left_idx_ < left_rows_.size()) {
+                // 阶段1：当前左行继续找匹配
+                while (right_idx_ < right_rows_.size()) {
+                    if (eval_join_conds(left_rows_[left_idx_].get(), right_rows_[right_idx_].get())) {
+                        right_matched_[right_idx_] = true;
+                        left_row_matched_ = true;
+                        out_mode_ = 1;   // 匹配对
+                        return;
+                    }
+                    right_idx_++;
+                }
+                // 当前左行无任何匹配：LEFT/FULL 补空右
+                if (!left_row_matched_ && (join_type_ == LEFT_JOIN || join_type_ == FULL_JOIN)) {
+                    out_mode_ = 2;       // 左行 + 空右
+                    return;
+                }
+                // 移动到下一左行
+                left_idx_++;
+                right_idx_ = 0;
+                left_row_matched_ = false;
+                continue;
+            }
+            // 阶段2：左表遍历完，RIGHT/FULL 扫尾输出未匹配右行
+            if (join_type_ == RIGHT_JOIN || join_type_ == FULL_JOIN) {
+                while (unmatched_right_idx_ < right_rows_.size()) {
+                    if (!right_matched_[unmatched_right_idx_]) {
+                        out_mode_ = 3;   // 空左 + 右行
+                        return;
+                    }
+                    unmatched_right_idx_++;
+                }
+            }
+            is_end_ = true;
+            return;
+        }
+    }
+
+    /**
+     * 内连接：在当前位置开始，找到下一条满足所有join条件的记录对
+     * 遍历顺序：外层 left，内层 right（原实现，保持不动）
      */
     void find_next_match() {
         while (!is_end_) {
@@ -140,7 +291,7 @@ class NestedLoopJoinExecutor : public AbstractExecutor {
     }
     
     /**
-     * 评估 join 条件
+     * 评估 join 条件（内连接与外连接共用）
      * left_rec 的列偏移从 0 开始
      * right_rec 的列偏移也从 0 开始（但在 cols_ 中被加了 left_->tupleLen() 的偏移）
      */
@@ -148,7 +299,6 @@ class NestedLoopJoinExecutor : public AbstractExecutor {
         if (fed_conds_.empty()) return true;
         
         for (auto &cond : fed_conds_) {
-            // 从合并的 cols_ 中查找左右列
             char *lhs_data = nullptr;
             ColType lhs_type;
             int lhs_len;

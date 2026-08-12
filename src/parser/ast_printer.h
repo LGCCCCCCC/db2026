@@ -135,6 +135,55 @@ private:
             print_node(x->lhs, offset);
             print_val(op2str(x->op), offset);
             print_node(x->rhs, offset);
+        } else if (auto x = std::dynamic_pointer_cast<BoolLit>(node)) {
+            std::cout << "BOOL_LIT\n";
+            print_val(x->val, offset);
+        } else if (auto x = std::dynamic_pointer_cast<BoundExpr>(node)) {
+            std::cout << "BOUND_EXPR\n";
+            if (x->col) print_node(x->col, offset);
+            if (!x->alias.empty()) {
+                std::cout << offset2string(offset) << "alias=" << x->alias << "\n";
+            }
+        } else if (auto x = std::dynamic_pointer_cast<HavingExpr>(node)) {
+            std::cout << "HAVING_EXPR\n";
+            if (x->lhs) print_node(x->lhs, offset);
+            print_val(op2str(x->op), offset);
+            if (x->rhs) print_node(x->rhs, offset);
+        } else if (auto x = std::dynamic_pointer_cast<AndExpr>(node)) {
+            std::cout << "AND\n";
+            print_node_list(x->children, offset);
+        } else if (auto x = std::dynamic_pointer_cast<OrExpr>(node)) {
+            std::cout << "OR\n";
+            print_node_list(x->children, offset);
+        } else if (auto x = std::dynamic_pointer_cast<NotExpr>(node)) {
+            std::cout << "NOT\n";
+            if (x->child) print_node(x->child, offset);
+        } else if (auto x = std::dynamic_pointer_cast<InExpr>(node)) {
+            std::cout << "IN\n";
+            print_node(x->col, offset);
+            for (auto &v : x->vals) print_node(v, offset);
+        } else if (auto x = std::dynamic_pointer_cast<BetweenExpr>(node)) {
+            std::cout << "BETWEEN\n";
+            print_node(x->col, offset);
+            if (x->lo) print_node(x->lo, offset);
+            if (x->hi) print_node(x->hi, offset);
+        } else if (auto x = std::dynamic_pointer_cast<LikeExpr>(node)) {
+            std::cout << "LIKE\n";
+            print_node(x->col, offset);
+            print_val(x->pattern, offset);
+        } else if (auto x = std::dynamic_pointer_cast<IsNullExpr>(node)) {
+            std::cout << (x->is_not ? "IS_NOT_NULL\n" : "IS_NULL\n");
+            print_node(x->col, offset);
+        } else if (auto x = std::dynamic_pointer_cast<SubQueryExpr>(node)) {
+            std::cout << "SUBQUERY\n";
+            if (x->col) print_node(x->col, offset);
+            if (x->subquery) print_node(x->subquery, offset);
+        } else if (auto x = std::dynamic_pointer_cast<UnionStmt>(node)) {
+            std::cout << (x->is_all ? "UNION_ALL\n" : "UNION\n");
+            for (auto &s : x->select_stmts) print_node(s, offset);
+        } else if (auto x = std::dynamic_pointer_cast<ExplainStmt>(node)) {
+            std::cout << "EXPLAIN\n";
+            if (x->sel_stmt) print_node(x->sel_stmt, offset);
         } else if (auto x = std::dynamic_pointer_cast<InsertStmt>(node)) {
             std::cout << "INSERT\n";
             print_val(x->tab_name, offset);

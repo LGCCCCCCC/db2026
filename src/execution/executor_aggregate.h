@@ -16,6 +16,7 @@ See the Mulan PSL v2 for more details. */
 #include "index/ix.h"
 #include "system/sm.h"
 #include <unordered_map>
+#include <set>
 
 struct AggregateKey {
     std::vector<Value> group_bys;
@@ -67,7 +68,8 @@ public:
         
         for (std::size_t i = 0; i < agg_types_.size(); ++i) {
             switch (agg_types_[i]) {
-                case AGG_COUNT: {
+                case AGG_COUNT:
+                case AGG_COUNT_DISTINCT: {
                     Value v;
                     v.set_int(1);
                     v.init_raw(sizeof(int));
@@ -132,6 +134,9 @@ public:
                 case AGG_COUNT:
                     result->values[i].int_val += 1;
                     memcpy(result->values[i].raw->data, &result->values[i].int_val, sizeof(int));
+                    break;
+                case AGG_COUNT_DISTINCT:
+                    // 去重逻辑由 distinct_sets_ 维护（见 insertCombine），这里不做累加
                     break;
                 case AGG_MAX: {
                     auto& lhs = result->values[i];
@@ -290,6 +295,19 @@ public:
                 }
             }
             avg_counts_[agg_key] = counts;
+
+            // 初始化 HAVING AVG 计数
+            std::vector<int> hcounts(having_conds_.size(), 0);
+            for (size_t i = 0; i < having_conds_.size(); ++i) {
+                if (having_conds_[i].agg_type == AGG_AVG) {
+                    hcounts[i] = 1;
+                }
+            }
+            avg_having_counts_[agg_key] = hcounts;
+
+            // 初始化 COUNT(DISTINCT) 集合（每列一个 set）
+            std::vector<std::set<std::string>> sets(agg_types_.size());
+            distinct_sets_[agg_key] = std::move(sets);
         } else {
             combineAggregateValues(&hash_table_[agg_key], agg_val);
             
@@ -299,15 +317,46 @@ public:
                     avg_counts_[agg_key][i]++;
                 }
             }
+
+            // 更新 HAVING AVG 计数
+            for (size_t i = 0; i < having_conds_.size(); ++i) {
+                if (having_conds_[i].agg_type == AGG_AVG) {
+                    avg_having_counts_[agg_key][i]++;
+                }
+            }
+        }
+
+        // COUNT(DISTINCT col)：无论是否首次插入，都收集去重集合
+        for (size_t i = 0; i < agg_types_.size(); ++i) {
+            if (agg_types_[i] == AGG_COUNT_DISTINCT) {
+                distinct_sets_[agg_key][i].insert(serialize_value(agg_val.values[i]));
+            }
         }
     }
 
 public:
     std::unordered_map<AggregateKey, AggregateValue, AggregateKeyHash, AggregateKeyEqual> hash_table_;
     std::unordered_map<AggregateKey, std::vector<int>, AggregateKeyHash, AggregateKeyEqual> avg_counts_;  // AVG 的计数
+    // HAVING 中 AVG 的组内行数（having_values 按 sum 累加，过滤时除以行数得到均值）
+    std::unordered_map<AggregateKey, std::vector<int>, AggregateKeyHash, AggregateKeyEqual> avg_having_counts_;
+    // COUNT(DISTINCT col)：每组每个聚合列的字符串集合（用于去重）
+    std::unordered_map<AggregateKey, std::vector<std::set<std::string>>, AggregateKeyHash, AggregateKeyEqual> distinct_sets_;
     std::vector<AggregateKey> insertion_order_;  // 保持插入顺序
     const std::vector<AggType>& agg_types_;
     const std::vector<Condition>& having_conds_;
+
+    // 序列化聚合输入值，用于 COUNT(DISTINCT) 去重
+    static std::string serialize_value(const Value& v) {
+        std::string key;
+        if (v.type == TYPE_INT) {
+            key = "i:" + std::to_string(v.int_val);
+        } else if (v.type == TYPE_FLOAT) {
+            key = "f:" + std::to_string(v.float_val);
+        } else if (v.type == TYPE_STRING) {
+            key = "s:" + v.str_val;
+        }
+        return key;
+    }
 };
 
 class AggregateExecutor : public AbstractExecutor {
@@ -388,7 +437,7 @@ public:
             }
             
             // 设置聚合函数的输出类型
-            if (agg_types_[i] == AGG_COUNT) {
+            if (agg_types_[i] == AGG_COUNT || agg_types_[i] == AGG_COUNT_DISTINCT) {
                 output_col.type = TYPE_INT;
                 output_col.len = sizeof(int);
             } else if (agg_types_[i] == AGG_AVG) {
@@ -452,6 +501,7 @@ public:
         ht_.hash_table_.clear();
         ht_.insertion_order_.clear();
         ht_.avg_counts_.clear();
+        ht_.distinct_sets_.clear();
         is_empty_table_ = false;
         ordered_idx_ = 0;
         prev_->beginTuple();
@@ -507,6 +557,7 @@ public:
                         values.emplace_back(v);
                         break;
                     }
+                    case AGG_COUNT_DISTINCT:
                     case AGG_MAX:
                     case AGG_MIN:
                     case AGG_SUM:
@@ -526,7 +577,8 @@ public:
                             v.init_raw(sizeof(float));
                             memcpy(v.raw->data, &v.float_val, sizeof(float));
                         } else if (col.type == TYPE_STRING) {
-                            std::string s(rm_record->data + col.offset, col.len);
+                            // 按实际字符串长度截断（去除 NULL 填充），保证去重正确
+                            std::string s(rm_record->data + col.offset, strnlen(rm_record->data + col.offset, col.len));
                             v.set_str(s);
                             v.init_raw(col.len);
                             memcpy(v.raw->data, s.c_str(), col.len);
@@ -604,7 +656,7 @@ public:
             auto& val = ht_.hash_table_[key];
             std::size_t i = 0;
             for (; i < val.having_values.size(); ++i) {
-                if (!cmp_cond(val.having_values[i], having_conds_[i].rhs_val, having_conds_[i])) {
+                if (!having_cond_ok(key, val, i)) {
                     break;
                 }
             }
@@ -626,7 +678,7 @@ public:
             auto& val = ht_.hash_table_[key];
             std::size_t i = 0;
             for (; i < val.having_values.size(); ++i) {
-                if (!cmp_cond(val.having_values[i], having_conds_[i].rhs_val, having_conds_[i])) {
+                if (!having_cond_ok(key, val, i)) {
                     break;
                 }
             }
@@ -644,7 +696,8 @@ public:
             int offset = 0;
             for (std::size_t i = 0; i < agg_types_.size(); ++i) {
                 switch (agg_types_[i]) {
-                    case AGG_COUNT: {
+                    case AGG_COUNT:
+                    case AGG_COUNT_DISTINCT: {
                         int zero = 0;
                         memcpy(record->data + offset, &zero, sizeof(int));
                         offset += sizeof(int);
@@ -720,6 +773,9 @@ public:
                 
                 if (agg_types_[i] == AGG_COUNT) {
                     memcpy(record->data + offset, &value.int_val, sel_cols_[i].len);
+                } else if (agg_types_[i] == AGG_COUNT_DISTINCT) {
+                    int distinct_cnt = (int)ht_.distinct_sets_[current_key][i].size();
+                    memcpy(record->data + offset, &distinct_cnt, sizeof(int));
                 } else if (agg_types_[i] == AGG_AVG) {
                     int count = ht_.avg_counts_[current_key][i];
                     float avg_value;
@@ -757,6 +813,26 @@ public:
     const std::vector<ColMeta>& cols() const override { return sel_cols_; }
 
     size_t tupleLen() const override { return len_; }
+
+    // HAVING 单条件判定：AVG 值 = 累加和 ÷ 组内行数（having_values 存的是 sum）
+    bool having_cond_ok(const AggregateKey& key, const AggregateValue& val, std::size_t i) {
+        Value lhs = val.having_values[i];
+        if (having_conds_[i].agg_type == AGG_AVG) {
+            int cnt = 1;
+            auto it = ht_.avg_having_counts_.find(key);
+            if (it != ht_.avg_having_counts_.end() && i < it->second.size()) {
+                cnt = it->second[i];
+            }
+            float sum = (lhs.type == TYPE_INT) ? (float)lhs.int_val : lhs.float_val;
+            float avg = (cnt > 0) ? sum / cnt : sum;
+            lhs.set_float(avg);
+            if (lhs.raw == nullptr || lhs.raw->size != sizeof(float)) {
+                lhs.raw = std::make_shared<RmRecord>(sizeof(float));
+            }
+            memcpy(lhs.raw->data, &avg, sizeof(float));
+        }
+        return cmp_cond(lhs, having_conds_[i].rhs_val, having_conds_[i]);
+    }
 
     static bool cmp_cond(const Value& l_rec, const Value& r_rec, const Condition& cond) {
         // 确保两个值的 raw 都已初始化

@@ -62,4 +62,5 @@ class QlManager {
     std::string comp_op_to_str(CompOp op);
     std::string value_to_str(const Value& val);
     std::string get_display_name(const std::string& table_name, const std::map<std::string, std::string>& table_to_alias);
+    std::string cond_to_str(const Condition& cond, const std::map<std::string, std::string>& table_to_alias);
 };

@@ -18,6 +18,7 @@ See the Mulan PSL v2 for more details. */
 #include "transaction/ssi_manager.h"
 #include "transaction/txn_defs.h"
 #include <iostream>
+#include <algorithm>
 
 class UpdateExecutor : public AbstractExecutor {
    private:
@@ -164,10 +165,12 @@ class UpdateExecutor : public AbstractExecutor {
                             int ival = static_cast<int>(new_val);
                             memcpy(new_rec.data + col->offset, &ival, sizeof(int));
                         }
+                    } else if (ref_col_meta->type == TYPE_STRING) {
+                        // 字符串列拷贝（纯列赋值时使用，如 SET name = name）
+                        size_t copy_len = std::min(col->len, ref_col_meta->len);
+                        memcpy(new_rec.data + col->offset, rec->data + ref_col_meta->offset, copy_len);
                     }
                 } else {
-                    // 直接赋值
-                    // 检查类型兼容性：允许数值类型之间的转换（INT 和 FLOAT）
                     bool types_compatible = false;
                     if (col->type == set_clause.rhs.type) {
                         types_compatible = true;

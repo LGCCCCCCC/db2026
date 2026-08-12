@@ -15,7 +15,8 @@ See the Mulan PSL v2 for more details. */
 #include <map>
 
 enum JoinType {
-    INNER_JOIN, LEFT_JOIN, RIGHT_JOIN, FULL_JOIN
+    INNER_JOIN, LEFT_JOIN, RIGHT_JOIN, FULL_JOIN,
+    SEMI_JOIN, ANTI_JOIN
 };
 
 enum AggType {
@@ -24,6 +25,7 @@ enum AggType {
     AGG_MIN,
     AGG_SUM,
     AGG_AVG,      // 新增：平均值聚合
+    AGG_COUNT_DISTINCT,  // COUNT(DISTINCT col)
     AGG_COL  // 没有聚合函数
 };
 
@@ -44,7 +46,7 @@ enum OrderByDir {
 };
 
 enum SetKnobType {
-    EnableNestLoop, EnableSortMerge
+    EnableNestLoop, EnableSortMerge, EnableHashJoin
 };
 
 enum SvIsolationLevel {
@@ -59,6 +61,9 @@ enum SvIsolationLevel {
 struct TreeNode {
     virtual ~TreeNode() = default;  // enable polymorphism
 };
+
+// 前向声明：SubQueryExpr 使用 SelectStmt（定义在文件后部）
+struct SelectStmt;
 
 struct Help : public TreeNode {
 };
@@ -215,10 +220,77 @@ struct BinaryExpr : public TreeNode {
             lhs(std::move(lhs_)), op(op_), rhs(std::move(rhs_)) {}
 };
 
+// BETWEEN 节点：col BETWEEN lo AND hi
+struct BetweenExpr : public TreeNode {
+    std::shared_ptr<Col> col;
+    std::shared_ptr<Value> lo, hi;
+    BetweenExpr(std::shared_ptr<Col> col_, std::shared_ptr<Value> lo_, std::shared_ptr<Value> hi_)
+        : col(std::move(col_)), lo(std::move(lo_)), hi(std::move(hi_)) {}
+};
+
+// IN 节点：col IN (v1, v2, ...)
+struct InExpr : public TreeNode {
+    std::shared_ptr<Col> col;
+    std::vector<std::shared_ptr<Value>> vals;
+    InExpr(std::shared_ptr<Col> col_, std::vector<std::shared_ptr<Value>> vals_)
+        : col(std::move(col_)), vals(std::move(vals_)) {}
+};
+
+// LIKE 节点：col LIKE pattern
+struct LikeExpr : public TreeNode {
+    std::shared_ptr<Col> col;
+    std::string pattern;
+    LikeExpr(std::shared_ptr<Col> col_, std::string pattern_)
+        : col(std::move(col_)), pattern(std::move(pattern_)) {}
+};
+
+// IS NULL / IS NOT NULL 节点
+struct IsNullExpr : public TreeNode {
+    std::shared_ptr<Col> col;
+    bool is_not;   // true 表示 IS NOT NULL
+    IsNullExpr(std::shared_ptr<Col> col_, bool is_not_)
+        : col(std::move(col_)), is_not(is_not_) {}
+};
+
+// OR 逻辑节点：任一子条件为真即真
+struct OrExpr : public TreeNode {
+    std::vector<std::shared_ptr<TreeNode>> children;
+    OrExpr(std::vector<std::shared_ptr<TreeNode>> children_) : children(std::move(children_)) {}
+};
+
+// AND 组节点：子条件全真才真（用于 OR 内部的 AND 项，如 a=1 AND b=2 OR c=3）
+struct AndExpr : public TreeNode {
+    std::vector<std::shared_ptr<TreeNode>> children;
+    AndExpr(std::vector<std::shared_ptr<TreeNode>> children_) : children(std::move(children_)) {}
+};
+
+// NOT 逻辑节点：子条件取反
+struct NotExpr : public TreeNode {
+    std::shared_ptr<TreeNode> child;
+    NotExpr(std::shared_ptr<TreeNode> child_) : child(std::move(child_)) {}
+};
+
+// WHERE 子查询节点：col IN (SELECT ...) / col NOT IN (SELECT ...) /
+//                   EXISTS (SELECT ...) / NOT EXISTS (SELECT ...) / col = (SELECT ...)
+// 第一版仅支持不相关子查询（相关 EXISTS 由 planner 提升连接条件）
+struct SubQueryExpr : public TreeNode {
+    std::shared_ptr<Col> col;                       // IN/比较时的左列（EXISTS 时为 nullptr）
+    std::shared_ptr<SelectStmt> subquery;           // 子查询语句
+    bool is_exists = false;                         // EXISTS 模式
+    bool is_in = false;                             // IN 模式
+    bool is_not = false;                            // NOT IN / NOT EXISTS（取反）
+
+    SubQueryExpr(std::shared_ptr<Col> col_, std::shared_ptr<SelectStmt> sub_,
+                 bool exists_, bool in_, bool not_)
+        : col(std::move(col_)), subquery(std::move(sub_)),
+          is_exists(exists_), is_in(in_), is_not(not_) {}
+};
+
 struct BoundExpr : public TreeNode {
     std::shared_ptr<Col> col;
     AggType type;
     std::string alias;  // 别名
+    bool distinct = false;  // COUNT(DISTINCT col)
 
     BoundExpr(std::shared_ptr<Col> col_, AggType type_, std::string alias_ = "")
         : col(std::move(col_)), type(type_), alias(std::move(alias_)) {}
@@ -243,35 +315,56 @@ struct OrderBy : public TreeNode
 
 struct InsertStmt : public TreeNode {
     std::string tab_name;
-    std::vector<std::shared_ptr<Value>> vals;
+    std::vector<std::string> col_names;      // 指定插入列（空 = 全列）
+    std::vector<std::shared_ptr<Value>> vals;  // 兼容单行
+    std::vector<std::vector<std::shared_ptr<Value>>> multi_vals;  // 多行值
 
+    // 单行全列插入
     InsertStmt(std::string tab_name_, std::vector<std::shared_ptr<Value>> vals_) :
-            tab_name(std::move(tab_name_)), vals(std::move(vals_)) {}
+            tab_name(std::move(tab_name_)), vals(std::move(vals_)) {
+        multi_vals.push_back(vals);
+    }
+    // 多行全列插入
+    InsertStmt(std::string tab_name_, std::vector<std::vector<std::shared_ptr<Value>>> multi_vals_) :
+            tab_name(std::move(tab_name_)), multi_vals(std::move(multi_vals_)) {
+        if (!multi_vals.empty() && !multi_vals[0].empty()) {
+            vals = multi_vals[0];
+        }
+    }
+    // 多行 + 可选指定列插入
+    InsertStmt(std::string tab_name_, std::vector<std::string> col_names_,
+               std::vector<std::vector<std::shared_ptr<Value>>> multi_vals_) :
+            tab_name(std::move(tab_name_)), col_names(std::move(col_names_)),
+            multi_vals(std::move(multi_vals_)) {
+        if (!multi_vals.empty() && !multi_vals[0].empty()) {
+            vals = multi_vals[0];
+        }
+    }
 };
 
 struct DeleteStmt : public TreeNode {
     std::string tab_name;
-    std::vector<std::shared_ptr<BinaryExpr>> conds;
+    std::vector<std::shared_ptr<TreeNode>> conds;
 
-    DeleteStmt(std::string tab_name_, std::vector<std::shared_ptr<BinaryExpr>> conds_) :
+    DeleteStmt(std::string tab_name_, std::vector<std::shared_ptr<TreeNode>> conds_) :
             tab_name(std::move(tab_name_)), conds(std::move(conds_)) {}
 };
 
 struct UpdateStmt : public TreeNode {
     std::string tab_name;
     std::vector<std::shared_ptr<SetClause>> set_clauses;
-    std::vector<std::shared_ptr<BinaryExpr>> conds;
+    std::vector<std::shared_ptr<TreeNode>> conds;
 
     UpdateStmt(std::string tab_name_,
                std::vector<std::shared_ptr<SetClause>> set_clauses_,
-               std::vector<std::shared_ptr<BinaryExpr>> conds_) :
+               std::vector<std::shared_ptr<TreeNode>> conds_) :
             tab_name(std::move(tab_name_)), set_clauses(std::move(set_clauses_)), conds(std::move(conds_)) {}
 };
 
 struct JoinExpr : public TreeNode {
     std::string left;
     std::string right;
-    std::vector<std::shared_ptr<BinaryExpr>> conds;
+    std::vector<std::shared_ptr<TreeNode>> conds;
     JoinType type;
     
     // 添加别名支持
@@ -279,7 +372,7 @@ struct JoinExpr : public TreeNode {
     std::string right_alias;
 
     JoinExpr(std::string left_, std::string right_,
-               std::vector<std::shared_ptr<BinaryExpr>> conds_, JoinType type_) :
+               std::vector<std::shared_ptr<TreeNode>> conds_, JoinType type_) :
             left(std::move(left_)), right(std::move(right_)), conds(std::move(conds_)), type(type_),
             left_alias(""), right_alias("") {}
 };
@@ -287,7 +380,7 @@ struct JoinExpr : public TreeNode {
 struct SelectStmt : public TreeNode {
     std::vector<std::shared_ptr<BoundExpr>> select_list;  // 修改：使用BoundExpr支持聚合
     std::vector<std::string> tabs;
-    std::vector<std::shared_ptr<BinaryExpr>> conds;
+    std::vector<std::shared_ptr<TreeNode>> conds;
     std::vector<std::shared_ptr<JoinExpr>> jointree;
     std::map<std::string, std::string> tab_aliases;  // alias -> real table name
     std::vector<std::shared_ptr<Col>> group_bys;  // 新增：GROUP BY列
@@ -296,18 +389,21 @@ struct SelectStmt : public TreeNode {
     bool has_sort;
     std::vector<std::shared_ptr<OrderBy>> orders;  // 多列 ORDER BY
     int limit;   // LIMIT n，-1 表示无限制
+    int offset = 0;   // LIMIT ... OFFSET m，0 表示无偏移
+    bool distinct = false;  // SELECT DISTINCT
 
 
     SelectStmt(std::vector<std::shared_ptr<BoundExpr>> select_list_,
                std::vector<std::string> tabs_,
-               std::vector<std::shared_ptr<BinaryExpr>> conds_,
+               std::vector<std::shared_ptr<TreeNode>> conds_,
                std::vector<std::shared_ptr<Col>> group_bys_,
                std::vector<std::shared_ptr<HavingExpr>> havings_,
                std::vector<std::shared_ptr<OrderBy>> orders_,
-               int limit_ = -1) :
+               int limit_ = -1,
+               int offset_ = 0) :
             select_list(std::move(select_list_)), tabs(std::move(tabs_)), conds(std::move(conds_)),
             group_bys(std::move(group_bys_)), havings(std::move(havings_)),
-            orders(std::move(orders_)), limit(limit_) {
+            orders(std::move(orders_)), limit(limit_), offset(offset_) {
                 has_sort = !orders.empty();
             }
 };
@@ -325,10 +421,12 @@ struct UnionStmt : public TreeNode {
     std::vector<std::shared_ptr<SelectStmt>> select_stmts;  // 各分支SELECT语句
     std::vector<std::shared_ptr<OrderBy>> orders;            // 多列ORDER BY
     bool has_sort;
+    bool is_all = false;   // UNION ALL（不去重）
 
     UnionStmt(std::vector<std::shared_ptr<SelectStmt>> select_stmts_,
-              std::vector<std::shared_ptr<OrderBy>> orders_)
-        : select_stmts(std::move(select_stmts_)), orders(std::move(orders_)) {
+              std::vector<std::shared_ptr<OrderBy>> orders_,
+              bool all_ = false)
+        : select_stmts(std::move(select_stmts_)), orders(std::move(orders_)), is_all(all_) {
         has_sort = !orders.empty();
     }
 };
@@ -398,8 +496,8 @@ struct SemValue {
     std::shared_ptr<SetClause> sv_set_clause;
     std::vector<std::shared_ptr<SetClause>> sv_set_clauses;
 
-    std::shared_ptr<BinaryExpr> sv_cond;
-    std::vector<std::shared_ptr<BinaryExpr>> sv_conds;
+    std::shared_ptr<TreeNode> sv_cond;
+    std::vector<std::shared_ptr<TreeNode>> sv_conds;
 
     std::shared_ptr<OrderBy> sv_orderby;
     std::vector<std::shared_ptr<OrderBy>> sv_orderbys;  // 多列排序
@@ -409,6 +507,19 @@ struct SemValue {
     // 用于 JOIN...ON 的结构
     std::shared_ptr<JoinExpr> sv_join_expr;
     std::vector<std::shared_ptr<JoinExpr>> sv_join_exprs;
+    
+    // 用于 LIMIT n OFFSET m 的结构
+    std::pair<int, int> sv_int_pair;   // (limit, offset)
+
+    // 用于 INSERT 多行的结构
+    std::vector<std::vector<std::shared_ptr<Value>>> sv_value_lists;
+
+    // 用于 UNION / UNION ALL 的结构
+    struct UnionListInfo {
+        std::vector<std::shared_ptr<SelectStmt>> stmts;
+        bool all = false;
+    };
+    UnionListInfo sv_union_list_info;
     
     // 用于 UNION 的结构
     std::vector<std::shared_ptr<SelectStmt>> sv_select_stmts;
