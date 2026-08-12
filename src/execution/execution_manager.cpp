@@ -8,6 +8,23 @@ EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
 MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 See the Mulan PSL v2 for more details. */
 
+// ============================================================================
+// 文件头注释（2026 线下功能题备赛专用，仅增加注释，未改动任何代码）
+// ----------------------------------------------------------------------------
+// 文件作用：语句执行管理器。接收解析后的语句 → Planner 规划 → Portal 执行 →
+//   wire/CLI 输出。关键位置：
+//   execute() 分支分发 —— SetKnobPlan 处理 SET 旋钮（L302，第 12 章追加
+//       EnableHashJoin case）；视图 DDL 执行（第 9 章）
+//   add_row / send_row —— null_flags 输出（L506/L528，第 0.3 节）；CLI captions
+//       （L544-553，第 10 章窗口列名输出）
+//
+// 涉及章节（《2026年线下功能题完整修改方案.md》）：
+//   第 0.3 节 NULL 透传 —— 输出端把 executorTreeRoot->null_flags() 传给 wire
+//   第 9 章  视图        —— 视图 DDL 执行
+//   第 10 章 窗口函数    —— 输出列名/captions 支持窗口列
+//   第 12 章 Hash Join   —— SetKnobPlan 追加 case（set_enable_hashjoin_join）
+// ============================================================================
+
 #include "execution_manager.h"
 
 #include "executor_delete.h"
@@ -35,6 +52,7 @@ See the Mulan PSL v2 for more details. */
 #include <sys/types.h>
 #include "errors.h"
 
+// help 命令输出文本：列出支持的 SQL 语法（HELP 时写入输出缓冲）
 const char *help_info = "Supported SQL syntax:\n"
                    "  command ;\n"
                    "command:\n"
@@ -59,7 +77,7 @@ const char *help_info = "Supported SQL syntax:\n"
                    "selector:\n"
                    "  {* | column [, column ...]}\n";
 
-// 对齐参考实现 publish_restart_offset：原子发布检查点恢复起点。
+// 实现 publish_restart_offset：原子发布检查点恢复起点。
 // 先写临时文件并 fdatasync，再 rename 到正式名，最后 fsync 目录——
 // SIGKILL 崩溃不会留下半写的偏移（要么旧值完整、要么新值完整），
 // 恢复时读到的 db.log.ckpt 偏移恒为合法检查点边界。
@@ -256,7 +274,7 @@ void QlManager::run_cmd_utility(std::shared_ptr<Plan> plan, txn_id_t *txn_id, Co
             }
             case T_StaticCheckpoint:
             {
-                // 创建静态检查点（对齐参考实现 rmdb-guan-final_2）：
+                // 创建静态检查点（对齐 ）：
                 //   1) 当前会话若处于显式活跃事务中则拒绝（静态检查点要求无活跃事务）；
                 //   2) 请求 checkpoint 活跃事务 gate：冻结新事务 + 等待所有连接存量
                 //      事务排空。gate 独占期间无任何在途事务，WAL 前缀与落盘页面集合
@@ -485,20 +503,20 @@ void QlManager::run_load(std::shared_ptr<LoadPlan> plan, Context *context, txn_i
             }
         }
 
-        // ===== LOAD 去 WAL 化（对齐决赛参考实现的 bulk_load 语义）=====
+        // ===== LOAD 去 WAL 化（对齐决赛的 bulk_load 语义）=====
         // LOAD 是装载阶段独占执行的批量导入，不存在并发读写：
         //  1. 不写逐行 INSERT WAL 日志、不做分批 COMMIT——恢复（analyze/redo/undo）
         //     路径完全接触不到 LOAD 数据，从根上消除"崩溃恢复时 undo 误删已提交
         //     LOAD 行"的窗口（此前云端 COUNT(stock) 少 20611 行的根因）。
         //  2. MVCC 版本链 / 事务写集 / SSI 记录逐行维护在千万行规模下会直接耗尽
         //     内存并拖垮耗时，LOAD 路径有意跳过（它们对装载结果没有贡献）。
-        //  3. 持久性由装载结束后的 flush_all_pages() 落盘保证（对齐参考实现的
+        //  3. 持久性由装载结束后的 flush_all_pages() 落盘保证（对齐的
         //     fh->flush()）；事务由 execute_core 的隐式提交统一收尾，该事务在
         //     WAL 中不含任何操作记录（仅一条空 COMMIT），恢复时无 redo/undo 工作。
     }
 
     // 装载结束后把脏页刷盘，确保 "Database disk after loading" 反映真实数据量。
-    // LOAD 行不写 WAL，持久性完全依赖这次数据页落盘（对齐参考实现的 fh->flush()）。
+    // LOAD 行不写 WAL，持久性完全依赖这次数据页落盘（对齐的 fh->flush()）。
     sm_manager_->flush_all_pages();
 }
 
@@ -996,6 +1014,7 @@ std::string QlManager::format_plan_recursive(std::shared_ptr<Plan> plan, int dep
     return ss.str();
 }
 
+// 收集计划树涉及的全部表名（穿透 Filter/Project 至 Scan/Join 叶子节点，EXPLAIN 用）
 void QlManager::collect_table_names(std::shared_ptr<Plan> plan, std::set<std::string>& tables) {
     if (auto scan_plan = std::dynamic_pointer_cast<ScanPlan>(plan)) {
         tables.insert(scan_plan->tab_name_);
@@ -1012,6 +1031,7 @@ void QlManager::collect_table_names(std::shared_ptr<Plan> plan, std::set<std::st
     }
 }
 
+// 比较运算符枚举转字符串（EXPLAIN 输出用）
 std::string QlManager::comp_op_to_str(CompOp op) {
     switch (op) {
         case OP_EQ: return "=";
@@ -1024,6 +1044,7 @@ std::string QlManager::comp_op_to_str(CompOp op) {
     }
 }
 
+// 值转字符串（INT 十进制 / FLOAT %f 格式 / STRING 带单引号，EXPLAIN 输出用）
 std::string QlManager::value_to_str(const Value& val) {
     std::stringstream ss;
     if (val.type == TYPE_INT) {

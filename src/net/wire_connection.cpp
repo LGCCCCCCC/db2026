@@ -1812,7 +1812,7 @@ static bool handle_exec_batch(int fd, const std::string &payload, uint8_t flags,
                   << " elapsed_ms=" << batch_elapsed_ms() << std::endl;
         // 真 No-Wait：等待预算 kIntentWaitTimeoutMs=0，key 被他人持有立即按事务
         // 中止处理（tester 重试该事务，重试走 P1 plan 缓存）；热点 key 高并发下
-        // 失败成本 = 一次 RTT + 零 SQL（对齐 try_acquire_write_intents 冲突
+        // 失败成本 = 一次 RTT + 零 SQL（对齐 guan try_acquire_write_intents 冲突
         // 立即抛 DEADLOCK_PREVENTION），由 tester 无限重试自然收敛到串行化速率。
         if (!g_intent_manager.try_acquire(intents, owner, kIntentWaitTimeoutMs)) {
             // 失败退避：让重试自然节流，打破"零成本 abort → 重试风暴"自激循环。

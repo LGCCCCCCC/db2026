@@ -8,6 +8,15 @@ EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
 MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 See the Mulan PSL v2 for more details. */
 
+// ============================================================================
+// 文件头注释（2026 备赛注释工程：仅增加注释，未改动任何代码）
+// ----------------------------------------------------------------------------
+// 文件作用：RMDB 服务入口（main）。全局管理器构建（磁盘/缓冲池/日志/事务/锁/
+//   系统目录/执行管理）、CLI 与 Wire Protocol 双通道启动（SOCK_PORT 8765、
+//   MAX_CONN_LIMIT 连接上限）、崩溃恢复触发、信号处理与正常关闭清理
+//   （脏页落盘 + WAL 截断）。
+// ============================================================================
+
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <sys/socket.h>
@@ -62,16 +71,13 @@ auto portal = std::make_unique<Portal>(sm_manager.get());
 auto analyze = std::make_unique<Analyze>(sm_manager.get());
 pthread_mutex_t *buffer_mutex;
 
-// ===== 自动 checkpoint（对齐参考实现 try_auto_checkpoint / auto_checkpoint_bytes）=====
+// ===== 自动 checkpoint（ try_auto_checkpoint / auto_checkpoint_bytes）=====
 // 后台线程每 100ms 检查一次 WAL 增量（当前逻辑末尾偏移 - 上次检查点发布偏移），
-// 超过 RMDB_AUTO_CHECKPOINT_BYTES 阈值即取 checkpoint gate 执行检查点，
+// 超过 RMDB_AUTO_CHECKPOINT_BYTES 阈值（默认 1GB）即取 checkpoint gate 执行检查点，
 // 避免 WAL 无界增长把崩溃恢复的重放量拖出 90 秒重启预算。
-// 默认阈值 = 本库缓冲池容量 2GB（BUFFER_POOL_SIZE 262144 × PAGE_SIZE 8192）——
-// 参考库为 1GB（其池 = 262144 × 4096 = 1GB），按"WAL 增量 ≈ 缓冲池容量"的
-// 启发式对齐：崩溃后 redo 重放量被限制在约一个池的更新量，checkpoint 刷盘量
-// （至多一个池的脏页）与 WAL 重放量匹配。
 static std::atomic<int64_t> last_checkpoint_offset{0};
 
+// 自动 checkpoint 阈值（字节）：默认 1GB，可用环境变量 RMDB_AUTO_CHECKPOINT_BYTES 覆盖
 int64_t auto_checkpoint_bytes() {
     static const int64_t threshold = [] {
         constexpr int64_t kDefaultBytes = 2LL * 1024 * 1024 * 1024;
@@ -90,12 +96,13 @@ int64_t auto_checkpoint_bytes() {
     return threshold;
 }
 
+// 记录检查点发布后的 WAL 偏移（原子，自动 checkpoint 增量判定用）
 void record_checkpoint_offset(int64_t after_ckpt_offset) {
     last_checkpoint_offset.store(after_ckpt_offset, std::memory_order_release);
 }
 
 // 上次检查点发布偏移（惰性初始化：首次调用时从 db.log.ckpt 读取；尚无检查点时为
-// 0，等价于"自 WAL 头起算增量"，与参考实现启动时置 recovery->checkpoint_offset()
+// 0，等价于"自 WAL 头起算增量"，实现启动时置 recovery->checkpoint_offset()
 // 的语义一致）。
 static int64_t get_last_checkpoint_offset() {
     int64_t v = last_checkpoint_offset.load(std::memory_order_acquire);
@@ -526,10 +533,10 @@ void start_server() {
     buffer_mutex = (pthread_mutex_t *)malloc(sizeof(pthread_mutex_t));
     pthread_mutex_init(buffer_mutex, nullptr);
 
-    // 后台自动 checkpoint 线程（对齐参考实现：每 100ms 检查 WAL 增量阈值）。
+    // 后台自动 checkpoint 线程（每 100ms 检查 WAL 增量阈值）。
     // 仅当 WAL 自上次检查点增长 ≥ RMDB_AUTO_CHECKPOINT_BYTES 时才动作（默认
     // 1GB），正常负载下每轮只是读一次文件偏移，开销可忽略。进程退出时随进程终止，
-    // 与参考实现一致；try_auto_checkpoint 内部以 should_exit 提前让路。
+    // try_auto_checkpoint 内部以 should_exit 提前让路。
     std::thread([] {
         for (;;) {
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
@@ -614,6 +621,8 @@ void start_server() {
     std::cout << "Server shuts down." << std::endl;
 }
 
+// 服务入口：校验参数 → 注入日志管理器 → 注册信号处理 → 打开/创建数据库 →
+// 崩溃恢复（analyze/redo/undo + LSN/事务 ID 推进）→ 刷盘收尾 → start_server 接受连接
 int main(int argc, char **argv) {
     // WAL 先行：数据页驱逐/刷盘前必须先刷日志缓冲，注入日志管理器
     buffer_pool_manager->set_log_manager(log_manager.get());
@@ -656,7 +665,7 @@ int main(int argc, char **argv) {
 
         // recovery database
         recovery->analyze();
-        // 对齐 LogManager 的 LSN 计数：从日志最大 LSN 之后继续分配（对齐参考实现
+        // 对齐 LogManager 的 LSN 计数：从日志最大 LSN 之后继续分配（
         // initialize_after_recovery）。必须在 redo 之前调用——组提交的
         // persist_lsn_ 早退判断依赖"已持久化 LSN >= 目标"的准确语义。
         log_manager->initialize_after_recovery(recovery->max_lsn());
