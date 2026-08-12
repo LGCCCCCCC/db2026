@@ -709,7 +709,7 @@ std::shared_ptr<Plan> Planner::generate_sort_plan(std::shared_ptr<Query> query, 
         return plan;
     }
 
-    // ORDER BY + LIMIT 下推到 IndexScan（对齐参考库 rmdb-newwww 的
+    // ORDER BY + LIMIT 下推到 IndexScan（  的
     // index_scan_satisfies_order + index_order_bys_/index_limit_ 下推）：
     // 单列排序 + 单表 IndexScan，且排序列是索引的一列、其前所有索引列均有等值
     // 条件时，索引序天然满足 ORDER BY —— 省略 Sort 算子，扫描器正/逆序直接有序

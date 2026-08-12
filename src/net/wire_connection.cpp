@@ -34,7 +34,7 @@ namespace wire {
 // 全局写意向锁表（路线 A）。所有连接共享，行级热点串行化。
 static IntentManager g_intent_manager;
 
-// 写意向获取超时（真 No-Wait，对齐 rmdb-guan-final_2 的 try_acquire_write_intents：
+// 写意向获取超时（真 No-Wait，对齐  的 try_acquire_write_intents：
 // 冲突立即抛 DEADLOCK_PREVENTION，零 SQL 执行代价）。意向自首个写 batch 获取后，
 // 事务收尾批内在最后一个写操作后提前释放（P2a），使热点 key 的持有期 ≈ 单个事务
 // 的"执行 + 组提交摊薄的 fdatasync"临界区；正确性由 MVCC mark_delete 兜底（未提交
@@ -42,7 +42,7 @@ static IntentManager g_intent_manager;
 // → 立即失败"，tester 立即重试（重试走 P1 plan 缓存，零 parse 零 plan）。
 // 为什么从 50ms 改为 0ms（第六轮，云端 Payment p50 = 33s 的根因）：
 //   - 50ms 死等 × 无限重试 = 每次成功累计 660 次 × 50ms ≈ 33s 级端到端延迟；
-//   - 0ms 把失败成本压到"一次 RTT + 零 SQL"，热点 key 高并发下与参考实现一致，
+//   - 0ms 把失败成本压到"一次 RTT + 零 SQL"，热点 key 高并发下与一致，
 //     由"tester 立即重试"自然收敛到 key 的串行化速率，不再有等待预算累积。
 // 注：阻塞式等待（>0ms）只对 single-batch 形态（BEGIN 在批入口之后，start_ts
 // 新鲜）有收益；官方模式（BEGIN 独立批）下反而把批入口零成本 abort 转成执行期
@@ -131,11 +131,11 @@ static const char *abort_reason_name(AbortReason r) {
 }
 
 // ---------------------------------------------------------------------------
-// 全局执行串行化锁（对齐参考实现的 request_mutex）
+// 全局执行串行化锁（对齐的 request_mutex）
 // ---------------------------------------------------------------------------
 // 我们的 B+ 树 / MVCC / 缓冲池在多连接并发下不够健壮（游标失效、结构中间态、
 // 细粒度 latch 竞争），32 连接 TPC-C warmup 会出现执行卡死而进程存活的现象
-// （Response read timeout）。参考实现（高性能参考）用一把全局 request_mutex 把
+// （Response read timeout）。用一把全局 request_mutex 把
 // 【整条语句的执行】串行化：任意时刻只有一个语句在真正 analyze/optimize/执行/提交，
 // 从根本上消除并发访问共享结构导致的挂起。
 //
@@ -748,7 +748,7 @@ struct WireSession {
     IsolationLevel isolation_level = IsolationLevel::SNAPSHOT_ISOLATION;
     PreparedDict dict;
     // 当前事务持有的写意向 key（路线 A）。意向在首个写 batch 获取后【随事务持有】
-    // 到 commit/abort（sess.txn_id 归 INVALID）才释放（对齐 rmdb-guan-final_2 的
+    // 到 commit/abort（sess.txn_id 归 INVALID）才释放（对齐  的
     // 事务级 try_acquire_write_intents），后续写 batch 的新意向并入 held（去重）。
     std::vector<intent_key_t> held_intents;
     uint64_t intent_owner = 0;   // 持有意向的 owner（恒为 session_owner）
@@ -828,7 +828,7 @@ static ExecOutcome execute_query_body(WireSession &sess, const WireDeps &deps,
         }
         // 判断是否 SELECT（查询）。EXPLAIN 的输出在 run_explain 里只写入文本协议
         // 缓冲区（context->data_send_），wire 通道不回送任何结果行；若把它判为
-        // query，客户端会一直等 META/结果帧而超时挂起。镜像参考实现（a2a07 按
+        // query，客户端会一直等 META/结果帧而超时挂起。镜像（a2a07 按
         // PORTAL_ONE_SELECT 判定）：EXPLAIN 按 COMMAND 处理，回 COMMAND_OK/空批次，
         // 不挂起。
         if (auto dml = std::dynamic_pointer_cast<DMLPlan>(plan)) {
@@ -1179,7 +1179,7 @@ static ExecOutcome execute_batch_op(const std::string &sql, bool is_query,
     if (fast) {
         if (is_query) {
             BatchResultCollector collector;
-            // EXEC_BATCH 对账：执行期输出列必须与 PREPARE 声明一致（对齐参考实现）
+            // EXEC_BATCH 对账：执行期输出列必须与 PREPARE 声明一致（对齐）
             if (ps != nullptr) collector.set_declared_types(&ps->query_col_types);
             collector.begin_query(op_index);
             ExecOutcome oc = execute_prepared_sql(*ps, params, sess, deps, &collector,
@@ -1254,7 +1254,7 @@ static bool prepare_template_and_cache(PreparedStatement &ps, const WireDeps &de
     context.ssi_mgr_ = deps.txn_manager->get_ssi_manager();
     // 规划期（txn_ 为 nullptr）的隔离级别判定源：会话级别。规划器用它在
     // try_count_index_aggregate / try_minmax_index_aggregate 处决定是否启用 MVCC
-    // 索引聚合改写（对齐参考库：规划不依赖事务数据，仅需 MVCC 级别确认）。
+    // 索引聚合改写（：规划不依赖事务数据，仅需 MVCC 级别确认）。
     context.session_isolation_level_ = session_isolation_level;
 
     std::shared_ptr<Query> query;
@@ -1574,7 +1574,7 @@ static bool handle_prepare_set(int fd, const std::string &payload, WireSession &
             ps.sql_template.assign(sqlp, sql_bytes);
 
             // 校验 $n marker：越界或非稠密集合都必须返回 ERROR，
-            // 诊断文本冠以 "prepared statement <id>: "（对齐参考实现）。
+            // 诊断文本冠以 "prepared statement <id>: "（对齐）。
             {
                 std::string mk = validate_param_markers(ps.sql_template, ps.param_types.size());
                 if (!mk.empty()) {
@@ -1752,7 +1752,7 @@ static bool handle_exec_batch(int fd, const std::string &payload, uint8_t flags,
         release_session_intents(sess);
     }
 
-    // ---- 写意向预留（真 No-Wait + 批内提前释放，对齐 rmdb-guan-final_2）----
+    // ---- 写意向预留（真 No-Wait + 批内提前释放，对齐 ）----
     // 对本 batch 中"命中可写表且带 WHERE 等值 key"的写操作，按 (表名 + key 参数值)
     // 计算行级意向 key，在执行任何 operation 前（不持 g_execute_mutex）按全局序
     // 尝试获取（kIntentWaitTimeoutMs=0：key 被他人持有立即失败，零等待）。意向
@@ -1837,14 +1837,14 @@ static bool handle_exec_batch(int fd, const std::string &payload, uint8_t flags,
 
     // 顺序执行所有 operation，收集 query 结果。
     // query 结果编码：operation_index(u16) + row_count(u32) + rows(typed cells)。
-    // 附件 A 6.2：operation_index "从 0 开始，严格递增"——参考实现使用 batch 中
+    // 附件 A 6.2：operation_index "从 0 开始，严格递增"——使用 batch 中
     // operation 的全局位置 i（begin/commit 等 command 不产生结果，但 query 的
     // operation_index 仍是它在 batch 中的实际下标），保证严格递增。
     std::string results_body;   // 拼接所有 query 结果
     uint16_t result_count = 0;
     uint16_t executed = 0;
     BatchStatus status = BatchStatus::OK;
-    uint16_t failed_op = 0xffff;  // 成功 batch 时 failed_operation 必须为 0xffff（附件A/参考实现 UINT16_MAX）
+    uint16_t failed_op = 0xffff;  // 成功 batch 时 failed_operation 必须为 0xffff（附件A/ UINT16_MAX）
     std::string diagnostic;
 
     // P2a：预计算"本批最后一个写操作"下标与本批是否以事务收尾（commit/abort/
@@ -1969,7 +1969,7 @@ static bool handle_exec_batch(int fd, const std::string &payload, uint8_t flags,
     }
 
     // 构造 BATCH_RESULT
-    // 字段布局（参照附件A + 参考实现 EncodeBatchResult）：
+    // 字段布局（参照附件A +  EncodeBatchResult）：
     //   u16 executed_operations
     //   u8  status
     //   u16 failed_operation   ← 2 字节，不是 1 字节！
@@ -2009,7 +2009,7 @@ void handle_wire_connection(int fd, const WireDeps &deps) {
     WireSession sess;
     // 连接级意向 owner：高位置 1 的单调序号（与 txn_id 空间隔离）。
     // 同一连接跨多个 EXEC_BATCH 的意向统一归属该 id，使意向可从首个写 batch
-    // 持有到事务结束（对齐 rmdb-guan-final_2 的事务级写意向），释放时按同一
+    // 持有到事务结束（对齐  的事务级写意向），释放时按同一
     // owner 精确匹配（IntentManager::release 校验 owner，混合 owner 会泄漏）。
     static std::atomic<uint64_t> s_session_owner_seq{1};
     sess.session_owner = (1ULL << 63) | s_session_owner_seq.fetch_add(1);

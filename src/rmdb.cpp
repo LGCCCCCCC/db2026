@@ -62,7 +62,7 @@ auto portal = std::make_unique<Portal>(sm_manager.get());
 auto analyze = std::make_unique<Analyze>(sm_manager.get());
 pthread_mutex_t *buffer_mutex;
 
-// ===== 自动 checkpoint（对齐参考实现 try_auto_checkpoint / auto_checkpoint_bytes）=====
+// ===== 自动 checkpoint（ try_auto_checkpoint / auto_checkpoint_bytes）=====
 // 后台线程每 100ms 检查一次 WAL 增量（当前逻辑末尾偏移 - 上次检查点发布偏移），
 // 超过 RMDB_AUTO_CHECKPOINT_BYTES 阈值（默认 1GB）即取 checkpoint gate 执行检查点，
 // 避免 WAL 无界增长把崩溃恢复的重放量拖出 90 秒重启预算。
@@ -91,7 +91,7 @@ void record_checkpoint_offset(int64_t after_ckpt_offset) {
 }
 
 // 上次检查点发布偏移（惰性初始化：首次调用时从 db.log.ckpt 读取；尚无检查点时为
-// 0，等价于"自 WAL 头起算增量"，与参考实现启动时置 recovery->checkpoint_offset()
+// 0，等价于"自 WAL 头起算增量"，实现启动时置 recovery->checkpoint_offset()
 // 的语义一致）。
 static int64_t get_last_checkpoint_offset() {
     int64_t v = last_checkpoint_offset.load(std::memory_order_acquire);
@@ -522,10 +522,10 @@ void start_server() {
     buffer_mutex = (pthread_mutex_t *)malloc(sizeof(pthread_mutex_t));
     pthread_mutex_init(buffer_mutex, nullptr);
 
-    // 后台自动 checkpoint 线程（对齐参考实现：每 100ms 检查 WAL 增量阈值）。
+    // 后台自动 checkpoint 线程（每 100ms 检查 WAL 增量阈值）。
     // 仅当 WAL 自上次检查点增长 ≥ RMDB_AUTO_CHECKPOINT_BYTES 时才动作（默认
     // 1GB），正常负载下每轮只是读一次文件偏移，开销可忽略。进程退出时随进程终止，
-    // 与参考实现一致；try_auto_checkpoint 内部以 should_exit 提前让路。
+    // try_auto_checkpoint 内部以 should_exit 提前让路。
     std::thread([] {
         for (;;) {
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
@@ -652,7 +652,7 @@ int main(int argc, char **argv) {
 
         // recovery database
         recovery->analyze();
-        // 对齐 LogManager 的 LSN 计数：从日志最大 LSN 之后继续分配（对齐参考实现
+        // 对齐 LogManager 的 LSN 计数：从日志最大 LSN 之后继续分配（
         // initialize_after_recovery）。必须在 redo 之前调用——组提交的
         // persist_lsn_ 早退判断依赖"已持久化 LSN >= 目标"的准确语义。
         log_manager->initialize_after_recovery(recovery->max_lsn());

@@ -335,7 +335,7 @@ std::pair<IxNodeHandleGuard, bool> IxIndexHandle::find_leaf_page_guard(page_id_t
                                                                        bool take_tree_lock) const {
     (void)operation;
     (void)transaction;
-    // 对齐参考实现 tree_latch_ 语义：读路径下探全程持树读锁（shared），与写路径
+    // 对齐 tree_latch_ 语义：读路径下探全程持树读锁（shared），与写路径
     // （insert_entry/delete_entry 的 unique_lock）互斥 —— 导航期间树结构不可变，
     // 杜绝"并发分裂中间态 → key_belongs_here 右链跳转 → 死循环"（云端 Payment
     // batch 卡死 60,000s 的根因方向）。写路径已持 unique_lock（find_leaf_page_for_write
@@ -432,7 +432,7 @@ bool IxIndexHandle::get_value(const char *key, std::vector<Rid> *result, Transac
     if (!leaf) {
         return false;
     }
-    // 收集目标叶及其右邻叶中与该 key 精确相等的全部 rid（对齐参考库 get_value
+    // 收集目标叶及其右邻叶中与该 key 精确相等的全部 rid（ get_value
     // 语义：非唯一索引下同一 key 可能因分裂/重分配分布在相邻两叶，只扫单叶会漏行）。
     // 持叶级 Shared latch 期间叶内容稳定，lower_bound + 全键相等校验即可定位。
     bool found = false;
@@ -638,7 +638,7 @@ page_id_t IxIndexHandle::insert_entry(const char *key, const Rid &value, Transac
     leaf.mark_dirty();
     page_id_t target_page_no = leaf->get_page_no();
     // 节点满则分裂并向上传播；否则若新 key 插入叶首（成为该叶最小 key），
-    // 父节点中指向该叶的分隔键过时，需沿父链维护（对齐参考库 insert_entry 的
+    // 父节点中指向该叶的分隔键过时，需沿父链维护（ insert_entry 的
     // else-if maintain_parent 分支）。缺此维护时从根导航 internal_lookup 会
     // 进入错误子树 → 点查 miss 返回 0 行。
     if (leaf->get_size() >= leaf->get_max_size()) {
@@ -862,7 +862,7 @@ bool IxIndexHandle::delete_entry(const char *key, Transaction *transaction) {
 }
 
 /**
- * @brief 按 (key, rid) 精确删除B+树中的键值对（对齐参考库 rmdb-newwww）
+ * @brief 按 (key, rid) 精确删除B+树中的键值对（ ）
  * @param key 要删除的key值
  * @param value 要删除条目的 rid（非唯一索引下同 key 有多条时必须精确匹配）
  * @param transaction 事务指针（保留，未使用）
@@ -1329,7 +1329,7 @@ void IxIndexHandle::maintain_child(IxNodeHandle *node, int child_idx) {
 }
 
 /**
- * @brief 从 node 开始沿父链向上更新父节点的分隔键（对齐参考库 maintain_parent 语义）
+ * @brief 从 node 开始沿父链向上更新父节点的分隔键（ maintain_parent 语义）
  *
  * node 的首 key 发生变化（新键插入叶首 / 删除后叶首键变大）时，父节点中指向该
  * child 的 key 必须同步更新，否则从根导航 internal_lookup 可能进入错误子树

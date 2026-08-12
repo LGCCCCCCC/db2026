@@ -89,7 +89,7 @@ class ScanPlan : public Plan
         std::vector<Condition> fed_conds_;
         std::vector<std::string> index_col_names_;
 
-        // ORDER BY + LIMIT 下推到 IndexScan（对齐参考库 rmdb-newwww 的
+        // ORDER BY + LIMIT 下推到 IndexScan（  的
         // index_scan_satisfies_order + index_order_bys_/index_limit_）：单表索引
         // 扫描且排序列是索引的一列、其前所有索引列均有等值条件时，索引序天然满足
         // ORDER BY，executor 按正/逆序扫描并达到 index_limit_ 行提前短路，避免

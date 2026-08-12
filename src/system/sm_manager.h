@@ -55,9 +55,9 @@ class SmManager {
     DiskManager* get_disk_manager() { return disk_manager_; }
     
     // 刷所有脏页到磁盘（用于静态检查点）
-    // 对齐参考实现 checkpoint_database_with_gate 的刷盘顺序：先把所有数据页/索引页
+    // 对齐 checkpoint_database_with_gate 的刷盘顺序：先把所有数据页/索引页
     // 落盘（页先），再刷文件头（头后），最后刷元数据——SIGKILL 崩溃不会留下
-    // "文件头指向 EOF 之外 / 未初始化结构页" 的中间态（参考实现注释：Persist all
+    // "文件头指向 EOF 之外 / 未初始化结构页" 的中间态（注释：Persist all
     // data and tree pages first so a SIGKILL can never leave the header pointing
     // beyond EOF or at an uninitialized structural page）。
     // 页的刷盘在 BufferPoolManager::flush_all_pages 内先 flush_log_to_disk_until

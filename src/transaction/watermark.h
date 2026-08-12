@@ -18,7 +18,7 @@ See the Mulan PSL v2 for more details. */
 /**
  * @brief 追踪所有活跃读时间戳，维护 GC 安全水位（最小活跃 start_ts）。
  *
- * B3-2：参考库语义。current_reads_ 保存所有已 begin 未结束事务的 start_ts，
+ * B3-2：语义。current_reads_ 保存所有已 begin 未结束事务的 start_ts，
  * watermark_ 恒为其中的最小值。无活跃事务时 GetWatermark() 返回 INVALID_TS，
  * 与 MvccManager 的"无活跃事务"语义保持一致（空集回退 commit_ts_ 仅存在于
  * watermark_ 内部字段，供水位单调推进用）。

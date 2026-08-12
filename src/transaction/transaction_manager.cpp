@@ -17,7 +17,7 @@ See the Mulan PSL v2 for more details. */
 
 std::unordered_map<txn_id_t, Transaction *> TransactionManager::txn_map = {};
 
-// ===== checkpoint 活跃事务 gate（对齐参考实现 rmdb-guan-final_2）=====
+// ===== checkpoint 活跃事务 gate（对齐 ）=====
 TransactionManager::CheckpointBarrierGuard::CheckpointBarrierGuard(
     CheckpointBarrierGuard &&other) noexcept
     : manager_(other.manager_), gate_(std::move(other.gate_)) {
@@ -160,7 +160,7 @@ Transaction * TransactionManager::begin(Transaction* txn, LogManager* log_manage
         txn_map[txn->get_transaction_id()] = txn;
     }
 
-    // 对齐参考实现：checkpoint 请求标志检查与 gate 共享锁获取是同一原子入场操作。
+    // 对齐：checkpoint 请求标志检查与 gate 共享锁获取是同一原子入场操作。
     // 一旦 checkpoint 请求屏障，本事务在 checkpoint_request_latch_ 临界区内等待
     // checkpoint_requested_ 复位，期间新事务无法挤入，存量事务排空后 checkpoint
     // 才取得独占 gate（无活跃事务窗口）。
@@ -177,7 +177,7 @@ Transaction * TransactionManager::begin(Transaction* txn, LogManager* log_manage
     // 使"取快照"与"提交发布"互斥——读者不可能观察到"已设 create_ts 但仍在活跃集"
     // 的提交中间态（否则会把已提交事务误判为活跃而漏读，见 commit() 的对应说明）。
     std::lock_guard<std::mutex> cc(stmt_cc_latch_);
-    // 快照 = 最后已发布提交时间戳（对齐参考实现 read_ts = last_commit_ts）。
+    // 快照 = 最后已发布提交时间戳（对齐 read_ts = last_commit_ts）。
     // 与 commit() 在同一临界区内推进 last_commit_ts，读者永远只看到"提交前缀"；
     // 可见性为含边界（create_ts <= start_ts 可见），杜绝 start_ts 恰好落在并发
     // 提交 commit_ts 上导致的边界洞（该版本不可见而其旧版本已被 GC 回收 → 点查 0 行）。
@@ -223,12 +223,12 @@ void TransactionManager::commit(Transaction* txn, LogManager* log_manager) {
     // 检查失败：Stock order_cnt expected=6/actual=0、SUM 系统性偏低）。并行档位
     // 下该窗口被组提交等待窗 + 慢盘 fdatasync 拉长到毫秒级，而 live 查询可自由
     // 插入，因此只在并行下暴露；串行档位窗口≈0 所以无错。
-    // 参考实现 src-68c3 的 coordinate_durable_commit 保证同样的"先落盘后发布"。
+    //  src-68c3 的 coordinate_durable_commit 保证同样的"先落盘后发布"。
     //
     // 组提交由 flush_and_sync() 内部实现：多个并发事务的 commit record 可能被同一次
     // write + fdatasync 覆盖，但每个事务在自己 ACK 之前都已确认同步完成。
     //
-    // 【性能】只读事务不写 COMMIT 日志也不同步刷盘（对齐参考实现 rmdb-newwww 的
+    // 【性能】只读事务不写 COMMIT 日志也不同步刷盘（对齐  的
     // has_writes 判断，见其 commit L284-304）：只读事务没有可恢复的写效果，WAL
     // 无需记录其提交。Payment/NewOrder 热点下 32 连接高提交率，若每条 commit 都
     // fdatasync，云端慢盘上 WAL I/O 会成为批次响应延迟的瓶颈（warmup 60s 超时）；
@@ -269,7 +269,7 @@ void TransactionManager::commit(Transaction* txn, LogManager* log_manager) {
         running_txns_.FinishTxn(txn->get_start_ts(), commit_ts);
         // SSI: 标记事务已提交（传入提交时间戳供危险结构检测）
         ssi_manager_.commit_txn(txn->get_transaction_id(), commit_ts);
-        // 对齐参考实现：版本发布完成后推进"最后已发布提交时间戳"。
+        // 对齐：版本发布完成后推进"最后已发布提交时间戳"。
         // 必须在 commit_versions（已把 create_ts/delete_ts 落库）之后，
         // 使任何新 begin 的快照都能看到 <= 该 ts 的全部已提交版本。
         last_commit_ts_.store(commit_ts, std::memory_order_release);
@@ -304,7 +304,7 @@ void TransactionManager::commit(Transaction* txn, LogManager* log_manager) {
     // 更新事务状态（commit record 的 fdatasync 已在版本发布之前完成，见 commit 头部）。
     txn->set_state(TransactionState::COMMITTED);
 
-    // 对齐参考实现：事务结束时释放 checkpoint gate 共享锁，
+    // 对齐：事务结束时释放 checkpoint gate 共享锁，
     // 使等待排空的 checkpoint 能拿到独占锁继续推进。
     txn->release_checkpoint_guard();
 }
@@ -480,7 +480,7 @@ void TransactionManager::abort(Transaction * txn, LogManager *log_manager) {
     lock_set->clear();
     write_set->clear();
     
-    // 4. 【性能】ABORT 记录不立即同步刷盘（对齐参考实现 rmdb-newwww，其 abort
+    // 4. 【性能】ABORT 记录不立即同步刷盘（对齐 ，其 abort
     //    只在有写时才 add_log_to_buffer，从不立刻 fdatasync）：
     //    ABORT 记录进入日志缓冲即可，由后续 commit 的组提交 flush 或缓冲满时顺带落盘。
     //    正确性论证：恢复 analyze 阶段把"有 begin 但无 commit"的事务一律加入
@@ -496,8 +496,8 @@ void TransactionManager::abort(Transaction * txn, LogManager *log_manager) {
     // C1：与 begin/commit 共用 stmt_cc_latch_ 作为最外层锁。abort 的版本清理
     // （abort_versions）与活跃事务移除（remove_active_txn）放进同一临界区，使
     // "活跃集合读取"（mark_delete 的活跃性判定快照 / commit_versions 的
-    // no_concurrent_txns 裁剪判定）与"abort 清理版本链"互斥——对齐参考实现
-    // rmdb-newwww 的 abort 在 mvcc_latch_ 下完成整段 MVCC 清理的语义，消除
+    // no_concurrent_txns 裁剪判定）与"abort 清理版本链"互斥——对齐
+    //  的 abort 在 mvcc_latch_ 下完成整段 MVCC 清理的语义，消除
     // "abort 清除删除标记/移除版本 与 并发 commit 内联裁剪判定"之间的竞态窗口
     // （该窗口可能让提交者误判 no_concurrent_txns 而裁剪掉读者仍可见的层，
     // 引发点查 0 行 → abort 风暴）。锁序：本锁恒为最外层，内部只取各分片锁/
@@ -517,7 +517,7 @@ void TransactionManager::abort(Transaction * txn, LogManager *log_manager) {
     // 7. 更新事务状态
     txn->set_state(TransactionState::ABORTED);
 
-    // 对齐参考实现：事务结束时释放 checkpoint gate 共享锁，
+    // 对齐：事务结束时释放 checkpoint gate 共享锁，
     // 使等待排空的 checkpoint 能拿到独占锁继续推进。
     txn->release_checkpoint_guard();
 }

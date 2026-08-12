@@ -83,7 +83,7 @@ private:
     // MIN 会漏掉真正的极小值返回偏大结果（Delivery earliest-order 交叉校验
     // MIN vs COUNT 分叉的直接根因）；反之若索引流已访问过该 rid 而物理删除在
     // 扫描后完成，按物理存在性判定又会重复计数。因此统一按"索引流覆盖"集合
-    // 去重（对齐参考库 visible_index_records 的 seen 语义）。
+    // 去重（ visible_index_records 的 seen 语义）。
     std::unordered_set<uint64_t> index_rids_;
     bool needs_collect_ = false;               // 需要补充扫描（有版本链且有未稳定条目）
 

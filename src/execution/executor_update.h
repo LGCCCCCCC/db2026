@@ -43,8 +43,8 @@ class UpdateExecutor : public AbstractExecutor {
     }
     std::unique_ptr<RmRecord> Next() override {
         for (auto &rid : rids_) {
-            // 写路径并发控制：MVCC 模式【不】取 LockManager 行锁（对齐参考实现
-            // rmdb-newwww 的 executor_update.h —— 它只调用 visible_record →
+            // 写路径并发控制：MVCC 模式【不】取 LockManager 行锁（对齐
+            //  的 executor_update.h —— 它只调用 visible_record →
             // check_write_conflict → register_update，全程无行锁、无退避、无排队）。
             // mark_delete 的 O(1) 链尾写写冲突检测已保证同一 rid 并发写至多一个事务
             // 成功（冲突即 abort，零阻塞），物理写由此串行化；abort 回滚有 WriteRecord
@@ -78,7 +78,7 @@ class UpdateExecutor : public AbstractExecutor {
                 } else {
                     // 目标行对快照不可见（并发已提交事务改写/删除此 rid）。
                     // 静默跳过 → 本语句漏更该行，下游依赖旧值引发订单号重复/停滞。
-                    // 对齐参考实现：显式 TARGET_NOT_VISIBLE abort，事务重试拿到新鲜快照。
+                    // 对齐：显式 TARGET_NOT_VISIBLE abort，事务重试拿到新鲜快照。
                     throw TransactionAbortException(context_->txn_->get_transaction_id(),
                                                     AbortReason::TARGET_NOT_VISIBLE);
                 }
@@ -252,7 +252,7 @@ class UpdateExecutor : public AbstractExecutor {
             if (context_ != nullptr && context_->mvcc_mgr_ != nullptr && context_->txn_ != nullptr &&
                 is_mvcc_level(context_->txn_->get_isolation_level())) {
                 // 按键级精确补漏的登记：对每个"实际发生变化的列"登记该 rid（对齐
-                // 参考库 register_update 的 table_changed_col_version_keys_）。与键是否
+                //  register_update 的 table_changed_col_version_keys_）。与键是否
                 // 变化无关 —— 键不变但非索引列变化也登记，供按该列查询的索引扫描补漏。
                 // 必须在键变化 UPDATE 的 delete_entry(旧键) 之前调用，保证"索引缺条目"
                 // 窗口内键级登记已可见（本循环位于 insert_entry 之前，天然满足）。
@@ -266,7 +266,7 @@ class UpdateExecutor : public AbstractExecutor {
                                                      any_idx_changed);
             }
 
-            // 键变化索引维护采用“先插入新键 → 更新堆 → 删除旧键”（对齐参考实现）：
+            // 键变化索引维护采用“先插入新键 → 更新堆 → 删除旧键”（对齐）：
             // 切换窗口内索引始终至少保留一个能定位该 rid 的键，并发索引点查不会漏行；
             // 临时双键窗口由索引扫描的谓词复核过滤。先删后插会让索引条目短暂消失，
             // 点查恰落入该窗口时返回 0 行 —— 这是本修复消除的竞速路径。
@@ -319,13 +319,13 @@ class UpdateExecutor : public AbstractExecutor {
             {
                 WriteBarrierGuard upd_barrier(upd_wal ? context_->log_mgr_ : nullptr);
 
-                // WAL 先写（对齐参考库 src-68c3 executor_update.h 的
+                // WAL 先写（ src-68c3 executor_update.h 的
                 // write_update_log → fh_->update_record 顺序）：UPDATE 日志先入待刷
                 // 缓冲，再做物理写。严格 WAL-before-page：任何页落盘路径（驱逐 /
                 // checkpoint）都必然晚于日志进入缓冲；崩溃时日志在 → redo/undo 按
                 // WAL 判定，物理页是否落盘不影响一致性。原"物理写 → WAL"顺序靠
                 // WriteBarrierGuard + PinnedGuard 挡 checkpoint/驱逐窗口，语义等价
-                // 但依赖屏障时序；对齐后消除该依赖，与参考实现持久化契约一致。
+                // 但依赖屏障时序；对齐后消除该依赖，与持久化契约一致。
                 lsn_t upd_lsn = INVALID_LSN;
                 if (upd_wal) {
                     RmRecord old_rec_copy(*rec);

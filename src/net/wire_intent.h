@@ -12,7 +12,7 @@ See the Mulan PSL v2 for more details. */
 
 // ============================================================================
 // 写意向预留（write-intent reservation）—— 真 No-Wait（对齐
-// rmdb-guan-final_2 的 try_acquire_write_intents：冲突立即抛 DEADLOCK_PREVENTION）
+//  的 try_acquire_write_intents：冲突立即抛 DEADLOCK_PREVENTION）
 //
 // 目的：把"并发写同一热点行"的冲突检测提前到 batch 执行前，使冲突的失败代价降
 // 为零 SQL 执行（零 decode、零 parse、零 plan），而不是在 MVCC 写写冲突处执行到
@@ -23,13 +23,13 @@ See the Mulan PSL v2 for more details. */
 //   - 一个 key 同一时刻只能被一个事务持有；后到者【不等待】（timeout=0，真
 //     No-Wait）：key 被其他 owner 持有立即失败，调用方在 BEGIN 前中止本事务
 //     （零 SQL 执行代价），tester 立即重试该事务。热点 key 的吞吐收敛到其
-//     串行化速率（1 / 单事务临界区），与参考实现一致。
+//     串行化速率（1 / 单事务临界区），与一致。
 //   - 意向在【包含写操作的每个 batch】执行前按全局序获取，并【随事务持有】到
-//     commit/abort 才释放（对齐 rmdb-guan-final_2 的事务级 try_acquire_write_intents：
+//     commit/abort 才释放（对齐  的事务级 try_acquire_write_intents：
 //     BEGIN 时获取、commit/abort 时释放）；跨 batch 事务（Payment 的 BEGIN 批与
 //     COMMIT 批分属两个往返）期间同 key 写者始终被串行化，避免在事务中途被
 //     后来者抢占（逐 batch 释放会放大 mark_delete abort 风暴）。
-//   - 跨 batch 的写写冲突仍由 MVCC mark_delete 链尾检测兜底（对齐 rmdb-newwww 的
+//   - 跨 batch 的写写冲突仍由 MVCC mark_delete 链尾检测兜底（对齐  的
 //     纯 MVCC 语义），正确性不依赖意向。
 //   - owner 语义：持有者用【连接级 session_owner】（跨 batch 统一归属），同一连接
 //     内事务串行、幂等重入；不同连接 = 不同 owner → 冲突判定正常。释放时按同一
@@ -38,7 +38,7 @@ See the Mulan PSL v2 for more details. */
 // 为什么 0ms（真 No-Wait）而非 50ms 短等待（第六轮，云端 Payment p50 = 33s 的根因）：
 //   - 50ms 死等 × tester 无限重试 = 每次成功累计 ~660 次 × 50ms ≈ 33s 级端到端
 //     延迟（与云端 p50 实测吻合）；热点 key 排队被等待预算放大成 convoy。
-//   - 0ms 把失败成本压到"一次 RTT + 零 SQL"：热点 key 高并发下与参考实现一致，
+//   - 0ms 把失败成本压到"一次 RTT + 零 SQL"：热点 key 高并发下与一致，
 //     由 tester 立即重试自然收敛到 key 的串行化速率，不再有等待预算累积。
 //   - 持有期由 P0-2 组提交（后台 writer 线程 + 等待窗摊薄 fdatasync）缩短，
 //     而非靠后到者的等待预算。

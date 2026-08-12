@@ -53,7 +53,7 @@ struct VersionUndoLink {
 
 class TransactionManager{
 public:
-    // 对齐参考实现 rmdb-guan-final_2：checkpoint 活跃事务 gate。
+    // 对齐 ：checkpoint 活跃事务 gate。
     // 事务在 begin 时持有 checkpoint_gate_ 的共享锁（全生命周期），checkpoint 通过
     // request_checkpoint_gate() 冻结新事务（checkpoint_requested_）并等待存量事务
     // 排空后取得独占锁。保证 [写 CHECKPOINT 日志 → 刷全部脏页 → 发布恢复起点]
@@ -115,7 +115,7 @@ public:
 
     void abort(Transaction* txn, LogManager* log_manager);
 
-    // 对齐参考实现：checkpoint 活跃事务 gate 三接口
+    // 对齐：checkpoint 活跃事务 gate 三接口
     CheckpointBarrierGuard request_checkpoint_gate();
     void release_checkpoint_request() noexcept;
     std::shared_lock<std::shared_mutex> acquire_checkpoint_shared_guard();
@@ -231,7 +231,7 @@ private:
     std::atomic<txn_id_t> next_txn_id_{0};  // 用于分发事务ID
     std::atomic<timestamp_t> next_timestamp_{0};    // 用于分发事务时间戳
     std::mutex latch_;  // 用于txn_map的并发
-    // ---- checkpoint 活跃事务 gate（对齐参考实现）----
+    // ---- checkpoint 活跃事务 gate（对齐）----
     std::shared_mutex checkpoint_gate_;             // 事务持共享 / checkpoint 持独占
     std::mutex checkpoint_request_latch_;           // 保护 checkpoint_requested_
     std::condition_variable checkpoint_request_cv_;

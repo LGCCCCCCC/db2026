@@ -150,7 +150,7 @@ enum class AbortReason {
     UNIQUE_KEY_CONFLICT,       // 唯一索引键冲突（并发事务读到相同序号插入同一键，如
                                // NewOrder 并发撞 d_next_o_id —— 属正常并发写写冲突，
                                // 应可重试 abort 而非致命 ERROR）
-    TARGET_NOT_VISIBLE,        // 写操作目标行对事务快照不可见（对齐参考实现：不静默跳过）
+    TARGET_NOT_VISIBLE,        // 写操作目标行对事务快照不可见（对齐：不静默跳过）
     SSI_DANGEROUS_STRUCTURE    // SER 下新增 rw 反依赖形成 SSI 危险结构
 };
 

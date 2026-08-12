@@ -75,20 +75,20 @@ class IndexScanExecutor : public AbstractExecutor {
     std::unique_ptr<RmRecord> pend_idx_rec_;
     Rid pend_idx_rid_;
     bool pend_idx_valid_{false};
-    // 方案 B（对齐参考库 visible_index_records）：all_eq 点查 = 逐候选重建版本链。
+    // 方案 B（ visible_index_records）：all_eq 点查 = 逐候选重建版本链。
     // beginTuple 一次性构建候选行 —— 主候选来自 ih_->get_value 的 rid 列表，逐候选
     // 调用 get_mvcc_record 重建版本链（0=物理读 / 1=版本数据 / -1=纯读路径跳过）；
-    // fallback 来自本表未稳定登记集合（deleted_rids_ / changed_col_rids，对应参考库
+    // fallback 来自本表未稳定登记集合（deleted_rids_ / changed_col_rids，对应
     // table_deleted_version_keys_ / table_changed_col_version_keys_），同样逐候选重建。
     // 构建期完成谓词过滤与 rid 级去重，nextTuple 逐条输出。彻底移除 Part 3 的
     // "索引流 0 行 → 重查登记集合 → 强制重扫"双检兜底状态机 —— 兜底依赖 beginTuple
     // 时刻登记集合为空这一脆弱前提，重扫又会重复发射同一 rid（"2行"）；点查漏读
-    // 已由 fallback 精确补齐（对齐参考库），不再需要该窗口。
+    // 已由 fallback 精确补齐（），不再需要该窗口。
     bool point_mode_{false};
     std::vector<std::pair<Rid, std::unique_ptr<RmRecord>>> point_rows_;
     size_t point_row_idx_{0};
 
-    // ORDER BY + LIMIT 下推（对齐参考库 rmdb-newwww 的 index_order_bys_/index_limit_）：
+    // ORDER BY + LIMIT 下推（  的 index_order_bys_/index_limit_）：
     // 索引序天然满足 ORDER BY（排序列是索引列且其前索引列全部等值）时，范围扫描直接
     // 按正/逆序输出，达到 limit_ 行提前短路，避免"全分区扫描 + 全排序"。
     // TPC-C OrderStatus 的 orders 查询（o_w_id/o_d_id 等值 + o_id DESC LIMIT 1）即
@@ -219,8 +219,8 @@ class IndexScanExecutor : public AbstractExecutor {
         : IndexScanExecutor(sm_manager, std::move(tab_name), std::move(conds),
                             std::move(index_col_names), false, TabCol(), false, -1, context) {}
 
-    // 全参构造：index_ordered=true 时启用"索引有序 + LIMIT 短路"路径（对齐参考库
-    // rmdb-newwww 的 index_order_bys_/index_limit_）。order_desc 决定正/逆序。
+    // 全参构造：index_ordered=true 时启用"索引有序 + LIMIT 短路"路径（
+    //  的 index_order_bys_/index_limit_）。order_desc 决定正/逆序。
     IndexScanExecutor(SmManager *sm_manager, std::string tab_name, std::vector<Condition> conds,
                       std::vector<std::string> index_col_names, bool index_ordered,
                       TabCol order_col, bool order_desc, int limit, Context *context) 
@@ -365,7 +365,7 @@ class IndexScanExecutor : public AbstractExecutor {
         //    快照索引历史：key_differs 直接比较"可见版本键 vs 版本链尾键"（无物理读），
         //    键相同（如 stock/district 只改非索引列）的行仍可由索引定位，跳过无需补充。
         //
-        //    按键级精确补漏（对齐参考库 visible_index_records 的 fallback）：补漏只
+        //    按键级精确补漏（ visible_index_records 的 fallback）：补漏只
         //    需检查"本次扫描谓词引用的索引列"发生变化的行 —— 行在索引中的位置只由
         //    索引列决定，改非索引列的行索引流按原键仍可定位（永不漏读），改索引列的
         //    行才可能从旧键位置消失（漏读）。与索引列求交后逐列取 changed_col_rids_，
@@ -566,7 +566,7 @@ class IndexScanExecutor : public AbstractExecutor {
             // 写操作的 rid 收集扫描（UPDATE/DELETE 的 WHERE）命中一条对快照不可见的行：
             // 静默跳过会让该行悄悄退出写集 —— 如 district 的 d_next_o_id 更新被跳过，
             // 本事务继续用旧值插入订单 → 订单号重复 → abort 风暴（延迟失败）。
-            // 对齐参考实现：显式 TARGET_NOT_VISIBLE abort，让事务重试拿到新鲜快照。
+            // 对齐：显式 TARGET_NOT_VISIBLE abort，让事务重试拿到新鲜快照。
             // 纯读扫描（ssi_no_read_track_=false）的 -1 仍按快照隔离语义跳过，不 abort。
             throw TransactionAbortException(context_->txn_->get_transaction_id(),
                                             AbortReason::TARGET_NOT_VISIBLE);
@@ -629,7 +629,7 @@ class IndexScanExecutor : public AbstractExecutor {
             }
         }
 
-        // 方案 B（对齐修复）：all_eq 点查 = 逐候选重建版本链（对齐参考库
+        // 方案 B（对齐修复）：all_eq 点查 = 逐候选重建版本链（
         // get_unique_value/get_value + visible_index_records）。构建完整索引键
         // （all_eq_ 保证每列恰好一个 OP_EQ 常量条件），ih_->get_value 一次下探到叶
         // 精确匹配得候选 rid；逐候选重建版本链并按键级 fallback 补漏（见下），
@@ -653,13 +653,13 @@ class IndexScanExecutor : public AbstractExecutor {
                 key_len += icol.len;
             }
             if (complete) {
-                // 方案 B：all_eq 点查 = 逐候选重建版本链（对齐参考库 visible_index_records）。
+                // 方案 B：all_eq 点查 = 逐候选重建版本链（ visible_index_records）。
                 point_mode_ = true;
                 already_begin_ = true;
 
                 // 主候选：get_value 一次下探到叶精确匹配，候选 rid 逐候选调用
                 // get_mvcc_record 重建版本链（0=物理读 / 1=版本数据 / -1=纯读路径跳过
-                // → nullptr），谓词复核通过才保留 —— 与参考库 visible_record + matches
+                // → nullptr），谓词复核通过才保留 —— 与 visible_record + matches
                 // 语义等价。候选被并发删除/键移动时 get_value 自然 0 命中，由下方 fallback 补。
                 std::vector<Rid> candidates;
                 ih_->get_value(exact_key.get(), &candidates, context_ ? context_->txn_ : nullptr);
@@ -676,7 +676,7 @@ class IndexScanExecutor : public AbstractExecutor {
                 // P1 键级补漏 + O(1) 短路：all_eq 点查只对【目标索引键】做命中探测
                 // （has_key_unsettled_entries，单分片锁按键哈希路由），命中才扫该键
                 // 下的 rid 集合（probe_deleted_key_records / probe_moved_key_records）。
-                // 登记侧（对齐参考库 rmdb-newwww 的 table_deleted_version_keys_ /
+                // 登记侧（  的 table_deleted_version_keys_ /
                 // table_changed_col_version_keys_）在 DELETE（register_deleted_key）与
                 // 键变化 UPDATE（register_moved_key）摘除旧索引条目前，按 (表, 该索引
                 // 的键字节) 精确登记。
@@ -744,7 +744,7 @@ class IndexScanExecutor : public AbstractExecutor {
                     }
                 }
 
-                // 排序（对齐参考库 visible_index_records：按 rid 稳定输出；
+                // 排序（ visible_index_records：按 rid 稳定输出；
                 // 点查候选键相同，排序不影响语义，只保证输出确定性）。
                 std::sort(point_rows_.begin(), point_rows_.end(),
                           [](const std::pair<Rid, std::unique_ptr<RmRecord>>& a,
@@ -921,8 +921,8 @@ class IndexScanExecutor : public AbstractExecutor {
 
         // ORDER BY + LIMIT 下推（索引有序短路）：排序列是索引列且其前索引列全等值，
         // 扫描器正/逆序直接有序输出，达到 limit_ 行提前停止，避免"全分区扫描 +
-        // 全排序"。对齐参考库 rmdb-newwww 的有序路径（ordered_limit_reached 短路）。
-        // 不做补充扫描（build_extra_records）：该路径与参考库一致不调用
+        // 全排序"。  的有序路径（ordered_limit_reached 短路）。
+        // 不做补充扫描（build_extra_records）：该路径与一致不调用
         // visible_index_records fallback；TPC-C 下查询引用的索引列从不被 UPDATE/
         // DELETE（orders 表只被 INSERT），deleted/changed 登记集合恒空，补漏结果
         // 恒为空集，省略不改变可见性语义。谓词（如 o_c_id）仍由 cmp_conds 过滤，

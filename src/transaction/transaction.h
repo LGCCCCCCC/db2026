@@ -105,7 +105,7 @@ class Transaction {
     inline timestamp_t get_read_ts() const { return read_ts_; }
     inline timestamp_t get_commit_ts() const { return commit_ts_; }
 
-    // 对齐参考实现：checkpoint 活跃事务 gate。
+    // 对齐：checkpoint 活跃事务 gate。
     // 事务在 begin 时获取 checkpoint_gate_ 共享锁并持有到 commit/abort，
     // checkpoint 请求后等待全部存量事务排空再取独占锁。
     void acquire_checkpoint_guard(std::shared_mutex &gate) {
@@ -169,6 +169,6 @@ class Transaction {
   std::vector<UndoLog> undo_logs_;
   /** 用于访问事务级撤销日志的锁。 */
   std::mutex latch_;
-  // 对齐参考实现：checkpoint gate 共享锁。begin 时获取、commit/abort 时释放。
+  // 对齐：checkpoint gate 共享锁。begin 时获取、commit/abort 时释放。
   std::shared_lock<std::shared_mutex> checkpoint_guard_;
 };

@@ -451,7 +451,7 @@ public:
     // 原子完成静态检查点的日志侧工作：在持有 latch_ 期间完成
     // "刷日志缓冲 → 记录写入前偏移 → 追加 CHECKPOINT 记录"，
     // 随后解锁由后台 writer 线程对 CHECKPOINT 记录 write_log + fdatasync
-    // （对齐参考实现 add_log_to_buffer + flush_log_to_disk，避免 CHECKPOINT
+    // （对齐 add_log_to_buffer + flush_log_to_disk，避免 CHECKPOINT
     // 直写盘且不 fdatasync、SIGKILL 打断留下中部损坏记录），
     // 返回 CHECKPOINT 记录之后的偏移（恢复时从此处开始扫描）。
     // 读偏移与追加 CHECKPOINT 记录必须在锁内原子完成：否则并发事务在
@@ -478,7 +478,7 @@ public:
     void request_flush_and_wait(lsn_t target_lsn, bool group_commit);
     // 崩溃恢复完成后对齐 LSN 计数：global_lsn_ 从 max_lsn+1 起分配，
     // last_appended_lsn_/persist_lsn_ 置为 max_lsn，使重启后的 flush 早退判断
-    // 与已持久化日志一致（对齐参考实现 initialize_after_recovery）。
+    // 与已持久化日志一致（对齐 initialize_after_recovery）。
     void initialize_after_recovery(lsn_t max_lsn) {
         std::lock_guard<std::mutex> lock(latch_);
         const lsn_t next = max_lsn == INVALID_LSN ? 0 : max_lsn + 1;
@@ -510,7 +510,7 @@ public:
 private:
     // 后台 writer 主循环：等待刷盘请求（含组提交等待窗），交换双缓冲后在【锁外】
     // 执行 write_log + sync_log，更新 persist_lsn_ 并唤醒所有等待者（对齐
-    // rmdb-guan-final_2 的 writer_loop + group_waiter_count）。
+    //  的 writer_loop + group_waiter_count）。
     void writer_loop() noexcept;
     // 在持有 latch_ 时检查后台 writer 的 I/O 错误并重新抛出（writer 出错后所有
     // 追加/等待路径都必须失败，避免丢失持久化保证）。
@@ -530,7 +530,7 @@ private:
     std::exception_ptr flush_error_;         // writer 写盘失败时通知所有等待者
     DiskManager* disk_manager_;
 
-    // 后台 writer 组提交状态（对齐 rmdb-guan-final_2 writer_loop / group_waiter_count）
+    // 后台 writer 组提交状态（对齐  writer_loop / group_waiter_count）
     std::thread writer_thread_;              // 专职 WAL 落盘线程
     std::atomic<bool> stop_writer_{false};   // 析构时置位，writer 排空后退出
     std::condition_variable writer_cv_;      // 唤醒 writer 处理新请求

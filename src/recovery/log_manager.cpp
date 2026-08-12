@@ -15,7 +15,7 @@ See the Mulan PSL v2 for more details. */
 #include "log_manager.h"
 
 namespace {
-// 组提交等待窗参数（对齐 rmdb-guan-final_2 的 writer_loop / group_waiter_count）：
+// 组提交等待窗参数（对齐  的 writer_loop / group_waiter_count）：
 //   - RMDB_GROUP_COMMIT_WAIT_US：writer 在凑不满目标人数时最多等待的微秒数，
 //     默认 100us；仅对"组提交型刷盘请求"（COMMIT 的 flush_and_sync）生效，
 //     WAL-before-page 的立即刷盘请求绕过等待窗。
@@ -72,7 +72,7 @@ LogManager::LogManager(DiskManager *disk_manager) : disk_manager_(disk_manager) 
     pending_buffer_.reserve(LOG_BUFFER_SIZE);
     flush_buffer_.reserve(LOG_BUFFER_SIZE);
     // 启动专职 WAL 落盘线程：fdatasync 不再由提交线程（leader）执行，提交线程
-    // 只发请求并在 flush_cv_ 上等待（对齐 rmdb-guan-final_2 的 writer_loop）。
+    // 只发请求并在 flush_cv_ 上等待（对齐  的 writer_loop）。
     writer_thread_ = std::thread([this] { writer_loop(); });
 }
 
@@ -100,7 +100,7 @@ LogManager::~LogManager() {
  * @param {LogRecord*} log_record 要写入缓冲区的日志记录
  * @return {lsn_t} 返回该日志的日志记录号
  *
- * 后台 writer 组提交（对齐参考实现 rmdb-guan-final_2）：只追加 pending_buffer_，
+ * 后台 writer 组提交（对齐 ）：只追加 pending_buffer_，
  * 不碰磁盘。缓冲区满时解锁后调用 flush_log_to_disk() 交给后台 writer 线程落盘，
  * 其余线程仍可继续追加并共享同一次 write+fdatasync。
  */
@@ -213,7 +213,7 @@ void LogManager::request_flush_and_wait(lsn_t target_lsn, bool group_commit) {
 }
 
 /**
- * @description: 后台 writer 主循环（对齐 rmdb-guan-final_2 的 writer_loop）。
+ * @description: 后台 writer 主循环（对齐  的 writer_loop）。
  *
  * 每轮：
  *   1) 等待刷盘请求（立即刷 / 组提交请求 / 关库排空）。
@@ -336,7 +336,7 @@ int LogManager::write_checkpoint_log() {
     int ckpt_log_offset = disk_manager_->get_log_file_size();
 
     // (3) 把 CHECKPOINT 记录追加进 pending_buffer_（与普通日志同路径），解锁后由
-    //     后台 writer 线程 write_log + fdatasync 原子落盘——对齐参考实现
+    //     后台 writer 线程 write_log + fdatasync 原子落盘——对齐
     //     add_log_to_buffer + flush_log_to_disk。CHECKPOINT 记录固定长
     //     LOG_HEADER_SIZE，且此刻 pending_buffer_ 为空，追加后必然落在
     //     [ckpt_log_offset, ckpt_log_offset + LOG_HEADER_SIZE)。

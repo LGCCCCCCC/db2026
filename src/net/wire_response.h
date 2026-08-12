@@ -150,7 +150,7 @@ class BatchResultCollector {
 public:
     BatchResultCollector() : row_count_(0), declared_types_(nullptr) {}
 
-    // 绑定 PREPARE 声明的列类型（EXEC_BATCH 对账，对齐参考实现 BeginResult）：
+    // 绑定 PREPARE 声明的列类型（EXEC_BATCH 对账，对齐 BeginResult）：
     // 执行期输出 schema 必须与 PREPARE 声明一致，否则客户端按声明解码 cell 流
     // 会错位，把"恰好 1 行"误读成 0 行/多行。不一致时 add_row 抛异常 → 事务失败，
     // 显式暴露内部不一致，而不是静默发出错位数据。

@@ -99,7 +99,7 @@ private:
     lsn_t max_lsn_ = INVALID_LSN;        // 日志中出现的最大 LSN
 
     // 各未提交事务的数据记录 WAL 偏移（按 WAL 顺序）。redo 遇 ABORT 记录时按此
-    // 偏移逆序撤销该事务（对齐参考库 src-68c3：保 RID 复用序——已中止事务的物理
+    // 偏移逆序撤销该事务（ src-68c3：保 RID 复用序——已中止事务的物理
     // 效果在重放其后已提交记录之前清除，已提交 INSERT 在复用的 slot 上得到干净空位，
     // 避免 redo 覆盖路径与索引重定向的竞态残留）；COMMIT 记录处清除。
     std::unordered_map<txn_id_t, std::vector<int>> txn_log_offsets_;
@@ -109,7 +109,7 @@ private:
 
     // rid(fd,page,slot) → 该 rid 上"最后一条已提交操作"（INSERT/DELETE/UPDATE）的
     // WAL 偏移，undo 开始前由 collect_committed_maps() 从【全量 WAL】扫描收集
-    // （覆盖写入保留最后一条，对齐参考实现 latest_committed_offsets_ 语义，并扩展
+    // （覆盖写入保留最后一条，对齐 latest_committed_offsets_ 语义，并扩展
     // 到 checkpoint 前）。解决纯 key 表（如 new_orders / stock.s_order_cnt）的 slot
     // 归属问题：多个中止事务与已提交事务可能向同一 slot 写入字节完全相同的记录，
     // undo 的 memcmp 无法区分归属。undo INSERT/DELETE/UPDATE 统一判定"本事务日志

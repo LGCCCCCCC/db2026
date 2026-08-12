@@ -42,8 +42,8 @@ class DeleteExecutor : public AbstractExecutor {
 
     std::unique_ptr<RmRecord> Next() override {
         for (auto &rid : rids_) {
-            // 写路径并发控制：MVCC 模式【不】取 LockManager 行锁（对齐参考实现
-            // rmdb-newwww —— DELETE 与 UPDATE 一致，只做 visible_record →
+            // 写路径并发控制：MVCC 模式【不】取 LockManager 行锁（对齐
+            //  —— DELETE 与 UPDATE 一致，只做 visible_record →
             // check_write_conflict → register_delete，全程无行锁、无退避、无排队）。
             // mark_delete 的 O(1) 链尾写写冲突检测已保证同一 rid 并发写至多一个事务
             // 成功（冲突即 abort，零阻塞），物理写由此串行化；abort 回滚有 WriteRecord
@@ -76,7 +76,7 @@ class DeleteExecutor : public AbstractExecutor {
                     try { rec = fh_->get_record(rid, context_); } catch (...) { continue; }
                 } else {
                     // 目标行对快照不可见（并发已提交事务改写/删除此 rid）。
-                    // 静默跳过 → 本语句漏删该行。对齐参考实现：
+                    // 静默跳过 → 本语句漏删该行。对齐：
                     // 显式 TARGET_NOT_VISIBLE abort，事务重试拿到新鲜快照。
                     throw TransactionAbortException(context_->txn_->get_transaction_id(),
                                                     AbortReason::TARGET_NOT_VISIBLE);
@@ -135,14 +135,14 @@ class DeleteExecutor : public AbstractExecutor {
             {
                 WriteBarrierGuard del_barrier(del_wal ? context_->log_mgr_ : nullptr);
 
-                // WAL 先写（对齐参考库 src-68c3 executor_delete.h 的
+                // WAL 先写（ src-68c3 executor_delete.h 的
                 // add_log_to_buffer → delete_entry → delete_record 顺序）：
                 // DELETE 日志（含被删行 pre-image）先入待刷缓冲，再做索引删除 +
                 // 物理删除。严格 WAL-before-page：任何页落盘路径（驱逐 / checkpoint）
                 // 都必然晚于日志进入缓冲；崩溃时日志在 → redo/undo 按 WAL 判定，
                 // 物理/索引页是否落盘不影响一致性。原"索引删 → 物理删 → WAL"顺序
                 // 靠 WriteBarrierGuard + PinnedGuard 挡 checkpoint/驱逐窗口，
-                // 语义等价但依赖屏障时序；对齐后消除该依赖，与参考实现持久化契约一致。
+                // 语义等价但依赖屏障时序；对齐后消除该依赖，与持久化契约一致。
                 lsn_t del_lsn = INVALID_LSN;
                 if (del_wal) {
                     DeleteLogRecord log_rec(context_->txn_->get_transaction_id(), *rec, rid, tab_name_);

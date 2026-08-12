@@ -14,7 +14,7 @@ See the Mulan PSL v2 for more details. */
 #include <cstddef>
 #include <mutex>
 
-// 写者优先的共享互斥量（对齐参考实现 rmdb-newwww）。
+// 写者优先的共享互斥量
 // 语义：
 //   - lock_shared()：多个读者可并行进入；但当有写者在等待时，新读者不再进入
 //     （写者优先，避免 std::shared_mutex 下读多写少时写者无限饥饿）。

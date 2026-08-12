@@ -63,7 +63,7 @@ struct PreparedStatement {
     std::vector<std::string> query_col_names;
     bool schema_ready = false;   // query schema 是否已解析完成
 
-    // ---- 写意向预留元数据（路线 A：热点行级意向锁，对齐参考实现）----
+    // ---- 写意向预留元数据（路线 A：热点行级意向锁，对齐）----
     // intent_table：本语句主表名（小写）；SELECT/UPDATE/DELETE/INSERT 均提取。
     // intent_key_ordinals：WHERE 等值谓词里出现的 $n 序号(1-based)，用于算行级意向 key。
     // is_write：本语句是否为 INSERT/UPDATE/DELETE（决定该表是否进入 writable 集合）。
@@ -110,7 +110,7 @@ public:
         order_ = std::move(order);
         // 预计算 writable 表集合：任一 INSERT/UPDATE/DELETE 语句的主表都算可写表。
         // 写意向仅对"可写表"上的操作预留（含对该表的 SELECT ... FOR-like 读锁定），
-        // 与参考实现 writable_relations 语义一致。
+        // 与 writable_relations 语义一致。
         writable_tables_.clear();
         for (auto &kv : stmts_) {
             if (kv.second.is_write && !kv.second.intent_table.empty()) {

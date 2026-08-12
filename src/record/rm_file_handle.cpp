@@ -39,7 +39,7 @@ std::unique_ptr<RmRecord> RmFileHandle::get_record(const Rid& rid, Context* cont
     // Todo:
     // 1. 获取指定记录所在的page handle
     // 2. 初始化一个指向RmRecord的指针（赋值其内部的data和size）
-    // 共享锁：同一张表的并发点查并行执行（对齐参考实现 get_record 的 shared_lock）。
+    // 共享锁：同一张表的并发点查并行执行（对齐 get_record 的 shared_lock）。
     // 只读操作（is_pending_nolock 的 empty/count、fetch+bitmap+memcpy）对并发读者安全。
     diag_stamp("RG1 get fd=%d rid=(%d,%d)", fd_, rid.page_no, rid.slot_no);
     std::shared_lock<WriterPreferredSharedMutex> guard(latch_);

@@ -35,7 +35,7 @@ class LogManager;  // 仅指针引用，用于驱逐前强制 WAL 先行
  * frame_latches_[pool_size] 保护；未命中页加载由 per-shard load 锁串行化
  * （double-check，防止同一页被并发加载到两个帧）。
  *
- * 锁序（与参考实现一致）：
+ * 锁序（与一致）：
  *   - 查表/解pin/刷页：page_table_shard.latch → frame_latch
  *   - 驱逐换页：old shard.latch → frame_latch → 验证 → 摘除旧映射 →
  *               frame_latch → 刷脏/读盘 → new shard.latch 发布映射

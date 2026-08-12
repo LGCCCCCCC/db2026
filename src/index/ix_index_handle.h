@@ -373,7 +373,7 @@ class IxIndexHandle {
 
     // 按 (key, rid) 精确删除：非唯一索引下同 key 可能跨叶/叶内多处存在，
     // 回滚（abort / 唯一冲突 / 键变化 UPDATE 删旧键）路径必须按 rid 精确恢复，
-    // 否则 key-only 删除会误删其他物理行的索引条目（对齐参考库 rmdb-newwww 的
+    // 否则 key-only 删除会误删其他物理行的索引条目（  的
     // delete_entry(key, value, txn)）。TPC-C 虽全为数据内唯一键，但非唯一辅助索引
     // （如 order 的 (o_w_id,o_d_id,o_c_id)）与一般场景依赖此语义。
     bool delete_entry(const char *key, const Rid &value, Transaction *transaction);
@@ -412,7 +412,7 @@ class IxIndexHandle {
     // 读/写路径共用：从给定 root 出发，单节点 Shared latch 下行，右链/tombstone 跳转。
     // root_page 由调用方传入：读路径用 root_page_no()（持 shared_lock），
     // 写路径直接传 file_hdr_->root_page_（已持 unique_lock）。
-    // take_tree_lock=true（读路径，默认）：下探全程持树读锁 shared（对齐参考实现
+    // take_tree_lock=true（读路径，默认）：下探全程持树读锁 shared（对齐
     // tree_latch_ 语义），与写路径的 unique_lock 互斥，导航期间树结构不可变，杜绝
     // "并发分裂中间态 → 右链跳转死循环"。写路径（find_leaf_page_for_write）已持
     // unique_lock，必须传 take_tree_lock=false，否则 std::shared_mutex 重入未定义。
@@ -445,7 +445,7 @@ class IxIndexHandle {
     // 将node的第child_idx个孩子结点的父节点置为node（内部节点分裂后维护）
     void maintain_child(IxNodeHandle *node, int child_idx);
 
-    // 从 node 开始沿父链向上更新父节点的分隔键（对齐参考库 maintain_parent 语义）：
+    // 从 node 开始沿父链向上更新父节点的分隔键（ maintain_parent 语义）：
     // node 的首 key 发生变化（新键插入叶首 / 删除后叶首键变大）时，父节点中指向该
     // child 的 key 必须同步更新，否则从根导航 internal_lookup 可能进入错误子树
     // （父分隔键过时 → 点查 miss 返回 0 行）。逐层上抛直到根或 key 已一致。

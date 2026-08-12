@@ -13,7 +13,7 @@
  *     V.deleted_by == T （被T自己删除）
  *     OR V.delete_ts != INVALID_TS AND V.delete_ts <= S AND V.deleted_by 不在 A 中
  *
- * 时间戳规则（对齐参考实现 last_commit_ts 快照模型）：
+ * 时间戳规则（对齐 last_commit_ts 快照模型）：
  *   - begin 时：start_ts = 最后已发布提交时间戳（last_commit_ts，含边界快照）
  *   - commit 时：commit_ts = alloc_commit_ts()（递增分配），发布后推进 last_commit_ts
  *   因此 "commit_ts <= start_ts" 表示"在本事务开始之前已提交"（可见）
@@ -143,10 +143,10 @@ public:
         // 表 -> 列名 -> 该列发生过未稳定变化的 rid 集合（按键级精确补漏的登记侧）。
         // 与 dirty_rids_（整行粒度、仅键变化时登记）互补：本结构按"列"登记，
         // 查询侧只取"本次扫描谓词引用的索引列"的变化行，使补漏复杂度从
-        // O(全表脏行) 降到 O(与查询条件列相关的变化行)（对齐参考库
+        // O(全表脏行) 降到 O(与查询条件列相关的变化行)（
         // table_changed_col_version_keys_ 的列级精确补漏）。
         std::map<std::string, std::map<std::string, std::set<Rid, RidCompare>>> changed_col_rids;
-        // ---- P1：键级精确补漏登记侧（对齐参考库 rmdb-newwww 的
+        // ---- P1：键级精确补漏登记侧（  的
         //      table_deleted_version_keys_ / table_changed_col_version_keys_，
         //      但按【索引键字节】精确索引，而非 (表,rid) 字符串）----
         // 设计动机：all_eq 点查的补漏只为"索引流漏掉的行"服务——行在索引中的位置
@@ -165,7 +165,7 @@ public:
         // 与版本链分片（按 rid）独立；sweep 持键分片锁 → 补取版本链分片锁，恒单向）。
         std::map<std::string, std::map<std::string, std::set<Rid, RidCompare>>> deleted_key_rids;
         std::map<std::string, std::map<std::string, std::set<Rid, RidCompare>>> moved_key_rids;
-        // ---- 方案 A：事务级写所有者注册表（对齐参考实现 rmdb-newwww 的
+        // ---- 方案 A：事务级写所有者注册表（对齐  的
         //      write_owner_）----
         // (表, rid) -> 当前持有该 rid 写所有权的 txn_id。所有权生命周期 =
         // mark_delete / create_version 通过写冲突检查时登记 → commit 的版本发布或
@@ -422,7 +422,7 @@ public:
         }
     }
 
-    // 按键级精确补漏的登记侧（对齐参考库 register_update 的
+    // 按键级精确补漏的登记侧（ register_update 的
     // table_changed_col_version_keys_）：UPDATE 执行器应用 SET 子句后逐列比较
     // 新旧记录，对每个"实际发生变化"的列调用本函数登记该 rid。
     // 与 dirty_rids_（整行粒度、仅键变化时登记）互补：查询侧只取"本次扫描谓词
@@ -590,7 +590,7 @@ public:
     // 冲突检测看到本事务即将回滚，从而只回滚"执行该冲突写语句的当前事务"，另一个事务成功。
     // 注意：调用点未持有 latch_（is_active_realtime lambda 已释放），可在此安全加锁。
     bool ww_conflict_abort(txn_id_t txn_id) {
-        // [MD-WW]：写写冲突计数（对齐参考库 write_owner_ 冲突抛 DEADLOCK_PREVENTION 的路径）。
+        // [MD-WW]：写写冲突计数（ write_owner_ 冲突抛 DEADLOCK_PREVENTION 的路径）。
         if (mvcc_debug_on()) {
             std::lock_guard<std::mutex> lg(g_md_log_mu);
             std::cerr << "[MD-WW] txn=" << txn_id << std::endl;
@@ -617,7 +617,7 @@ public:
         std::lock_guard<std::mutex> lock(shard.latch);
         auto& versions = shard.store[tab_name][rid];
 
-        // ---- 方案 A：阶段零 —— 事务级写所有权检查（对齐参考实现 write_owner_）----
+        // ---- 方案 A：阶段零 —— 事务级写所有权检查（对齐 write_owner_）----
         // 若该 rid 的写所有权仍被其他事务持有（持有者 commit/abort 前不会释放），
         // 本事务必须冲突 abort。判定与持有者是否 aborting 无关：与版本链活跃判定
         // （is_active_realtime 排除 aborting）互补 —— aborting 事务在完成物理回滚 +
@@ -708,9 +708,9 @@ public:
         }
 
         // =====================================================================
-        // O(1) 快速路径：只检查链尾（对齐参考库 check_write_conflict，2026-08-07）
+        // O(1) 快速路径：只检查链尾（ check_write_conflict，2026-08-07）
         // ---------------------------------------------------------------------
-        // 参考库（rmdb-newwww）对 UPDATE/DELETE 的写写冲突只检查版本链【链尾】+
+        // （）对 UPDATE/DELETE 的写写冲突只检查版本链【链尾】+
         // write_owner_ 注册表，从不全链遍历：链尾即该行的最新写入状态，中间历史
         // 版本不参与并发冲突判定（已提交且 ≤ start_ts 的旧层对本事务快照可见，
         // 更新它们只会在链尾新增版本，不会构成 SI 写写冲突）。
@@ -820,8 +820,8 @@ public:
             return true;
         };
 
-        // ---- 阶段一：O(1) 链尾写写冲突判定（对齐参考库 check_write_conflict）----
-        // 参考库对链尾的判定（tm.cpp）：
+        // ---- 阶段一：O(1) 链尾写写冲突判定（ check_write_conflict）----
+        // 对链尾的判定（tm.cpp）：
         //   latest.creator != me && (!begin_committed || begin_ts > start_ts) → 冲突；
         //   latest.deleter != INVALID && latest.deleter != me &&
         //       (!end_committed || end_ts > start_ts) → 冲突。
@@ -1045,7 +1045,7 @@ public:
             // 时间戳，直接返回。【性能关键】排名期"写意向冲突"在批执行前即 abort，
             // 写集为空却会走到这里；旧实现回退到全量遍历 64 分片（O(全库版本链)），
             // 每次读提交/意向冲突 abort 都付出全库扫描代价，是 abort 热点的最大单一
-            // 来源（对齐参考实现：空写集 commit/abort 不做任何版本处理）。
+            // 来源（对齐：空写集 commit/abort 不做任何版本处理）。
             return;
         }
 
@@ -1131,7 +1131,7 @@ public:
         }
 
         // 退役队列模型：把本事务写过的版本按 commit_ts 登记退役，
-        // 由 gc_retired_versions() 按 watermark 门控回收（对齐参考实现）
+        // 由 gc_retired_versions() 按 watermark 门控回收（对齐）
         enqueue_retired_versions(commit_ts, my_versions);
     }
 
@@ -1148,7 +1148,7 @@ public:
                     // 找到最新的、对所有活跃事务都"存活可见"的已提交版本的索引；
                     // 该版本之前的所有旧版本对任意活跃事务都不可见（被该基线版本
                     // 直接覆盖），可以安全删除。
-                    // 【修复2】裁剪规则（与 gc_one_rid 一致，对齐参考库 GarbageCollection）：
+                    // 【修复2】裁剪规则（与 gc_one_rid 一致， GarbageCollection）：
                     // 只按删除时间戳判断：历史层（已提交删除）若 delete_ts <= watermark，
                     // 则删除早于所有活跃事务快照，对任意活跃读者不可见 → 可删；
                     // 最新存活层（delete_ts == INVALID，当前行身份）、未提交层、
@@ -1158,7 +1158,7 @@ public:
                     // 从链头向后扫描，找到第一个"不可删"的版本（其与之后所有层全部保留）。
                     // 与 gc_one_rid 一致（修复3）：逐层独立判断，不因更近层仍可见而连带
                     // 裁剪更旧层 —— 更旧层的 delete_ts 若同样 > 水位，仍有更老的活跃
-                    // 读者依赖它（点查 0 行的根因）。对齐参考库逐版本 end_ts <= horizon 判定。
+                    // 读者依赖它（点查 0 行的根因）。逐版本 end_ts <= horizon 判定。
                     int keep_from = (int)versions.size();  // 删除 [0, keep_from)
                     for (int i = 0; i < (int)versions.size(); ++i) {
                         const auto& ver = versions[i];
@@ -1203,7 +1203,7 @@ public:
         }
     }
 
-    // ========== 退役队列 GC（对齐参考实现 GarbageCollection）==========
+    // ========== 退役队列 GC（对齐 GarbageCollection）==========
 
     // 提交时登记退役：把 commit_versions 取出的反向索引登记到退役队列（按 commit_ts 有序）。
     // commit_ts <= watermark 的批次可被回收；watermark 未到达的批次滞留（仅存 rid 列表，
@@ -1212,7 +1212,7 @@ public:
                                   const std::vector<std::pair<std::string, Rid>>& my_versions) {
         if (my_versions.empty()) return;
         std::lock_guard<std::mutex> lock(retired_latch_);
-        // 【去重（对齐参考库 version_gc_queued_）】同一 (表,rid) 在退役队列中至多
+        // 【去重（ version_gc_queued_）】同一 (表,rid) 在退役队列中至多
         // 一份：热点行被连续提交反复登记时不再堆积重复条目 —— 否则单 tick 的
         // kMaxRidsPerGc 预算会被同一 rid 的重复项占满（重复扫同一条链）而饿死其它
         // rid，链长随登记 backlog 无界增长。
@@ -1234,7 +1234,7 @@ public:
     // watermark 被长事务短暂钉死，删除时间已落定的历史层也能被持续回收，版本链长度
     // 有界（≈ 自 watermark 以来仍存活的层数，而非登记以来全部写入层数）。
     // 【P1】未删净（链上仍有 delete_ts > watermark 的已提交删除层）的条目放入
-    // retry_pending_，下次 GC 优先重试（对齐参考库 GarbageCollection 的候选重试语义：
+    // retry_pending_，下次 GC 优先重试（ GarbageCollection 的候选重试语义：
     // 候选保留在队列中，直至 prune_version_chain 返回"链已清理干净"才移除）。
     void gc_retired_versions() {
         bool expected = false;
@@ -1253,7 +1253,7 @@ public:
         // 取出待处理的 rid（只持队列锁，不嵌套分片锁）。
         // 【单次回收上限】watermark 长期钉死时退役队列会积累数十万条目；若一次
         // 全部回收，触发本次 GC 的连接会长时间卡在链截断上 → 该连接 EXEC_BATCH
-        // 60s 超时。按批限量（对齐参考实现 kRetiredTupleGcBatchLimit=4096 的节流
+        // 60s 超时。按批限量（对齐 kRetiredTupleGcBatchLimit=4096 的节流
         // 语义），剩余条目留待后续 commit 继续回收，单次 GC 开销有限。
         constexpr size_t kMaxRidsPerGc = 2048;
         std::vector<std::pair<std::string, Rid>> ready;
@@ -1319,7 +1319,7 @@ public:
             return true;
         }
 
-        // 【修复2+3】裁剪规则（对齐参考库 GarbageCollection / prune_version_chain_locked：
+        // 【修复2+3】裁剪规则（ GarbageCollection / prune_version_chain_locked：
         // obsolete = begin_committed && end_committed && end_ts != INVALID && end_ts <= horizon，
         // 逐版本独立删除）：
         // 链上最新一层"存活"（delete_ts == INVALID，当前行身份，必须保留），
@@ -1374,7 +1374,7 @@ public:
             return true;
         }
 
-        // 【整链擦除（对齐参考库 prune_version_chain_locked 单版本分支）】链只剩
+        // 【整链擦除（ prune_version_chain_locked 单版本分支）】链只剩
         // 1 个"已提交、未被删除、创建时间早于水位"（对全部活跃快照可见）的存活版本：
         // 后续读写的可见性完全由物理行承担，版本链无保留价值 → 整链擦除并清理登记。
         // 旧代码缺此收尾：曾写过该行的每个 rid 都会在 version_store_ 永久残留一条
@@ -1654,7 +1654,7 @@ public:
             // "写意向冲突"在批执行前即 abort（未创建任何版本），旧实现回退到全量
             // 遍历 64 分片（O(全库版本链) 的 remove_if），每次冲突 abort 都付出全库
             // 扫描代价 —— 这是 abort 热点（gprof 8.8s / 32% CPU）的最大单一来源。
-            // 对齐参考实现：空写集 abort 不做任何版本处理。
+            // 对齐：空写集 abort 不做任何版本处理。
             return;
         }
 
@@ -1689,7 +1689,7 @@ public:
                             auto& versions = rid_it->second;
                             if (!versions.empty()) {
                                 // 单趟：擦除本事务创建且未提交的版本 + 撤销本事务的
-                                // 删除标记。对齐参考实现（a2a07）的 abort 语义：立即
+                                // 删除标记。对齐（a2a07）的 abort 语义：立即
                                 // 撤销未提交效果、不留"幽灵层"，保证 chain_all_settled_
                                 // before 不被未提交层长期阻塞（否则补漏登记永不收敛）。
                                 versions.erase(
@@ -1981,7 +1981,7 @@ public:
     }
 
     /**
-     * 按键级精确补漏（对齐参考库 visible_index_records 的 fallback）：收集本表
+     * 按键级精确补漏（ visible_index_records 的 fallback）：收集本表
      * "本次扫描谓词引用的索引列"发生过未稳定变化的记录中，MVCC 可见版本与
      * 链尾版本键不同（索引键被并发 UPDATE 移动）的记录。
      *
@@ -2317,8 +2317,8 @@ private:
                 return 1;
             }
             if (ver.deleted_by == txn_id) {
-                // 候选2（对齐参考库）：本事务删除的版本对当前快照不可见，
-                // 但不可立即终止整条链——参考库 version_visible_locked 对
+                // 候选2（）：本事务删除的版本对当前快照不可见，
+                // 但不可立即终止整条链—— version_visible_locked 对
                 // deleter == tid 返回 false 后由 visible_record_locked 继续向
                 // 更旧版本遍历。同一事务内对同一行多次改写后自读时，更旧的
                 // 版本（含 create_ts==0 的保护层）仍可能对本快照可见。
@@ -2340,7 +2340,7 @@ private:
                 out_record = std::make_unique<RmRecord>(ver.data);
                 return 1;
             }
-            // 删除对快照可见：该版本对当前读者不可见。对齐参考库
+            // 删除对快照可见：该版本对当前读者不可见。
             // （end_ts <= start_ts 时 version_visible_locked 返回 false），
             // 继续向更旧版本查找，而非立即终止整条链。
             continue;
@@ -2495,7 +2495,7 @@ private:
     mutable std::mutex txn_versions_latch_;
     std::unordered_map<txn_id_t, std::vector<std::pair<std::string, Rid>>> txn_versions_;
 
-    // ========== 退役队列 GC（对齐参考实现 retired-queue + watermark 模型）==========
+    // ========== 退役队列 GC（对齐 retired-queue + watermark 模型）==========
     // commit 时把本事务写过的 (tab,rid) 按 commit_ts 登记退役；GC 只回收
     // commit_ts <= watermark（活跃事务最小 start_ts）的条目，并对每条退役 rid 做
     // 单链截断。取代"每 N 次 commit 全量扫描版本链"的旧 gc_versions —— 旧方案在
@@ -2506,9 +2506,9 @@ private:
     std::map<timestamp_t, std::vector<std::pair<std::string, Rid>>> retired_versions_;
     // P1：上一轮 GC 未删净（delete_ts > watermark）的退役 rid，下次 GC 优先重试。
     // 受 retired_latch_ 保护；重试条目在 watermark 推进后即可回收，保证"批次出队即
-    // 消失"后链上已提交删除层仍能被后续 GC 覆盖（对齐参考库候选重试语义）。
+    // 消失"后链上已提交删除层仍能被后续 GC 覆盖（候选重试语义）。
     std::vector<std::pair<std::string, Rid>> retry_pending_;
-    // 【去重集（对齐参考库 version_gc_queued_）】退役队列 + 重试列表中同一 (表,rid)
+    // 【去重集（ version_gc_queued_）】退役队列 + 重试列表中同一 (表,rid)
     // 至多一份：入队插入、出队删除、重试重新插入，恒等于"队列中待处理条目"的集合。
     // 受 retired_latch_ 保护，与 retired_versions_/retry_pending_ 一同变更。
     struct RetiredKeyLess {

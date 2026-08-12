@@ -31,7 +31,7 @@ void DiskManager::write_page(int fd, page_id_t page_no, const char *offset, int 
     // 使用 pwrite 而非 lseek+write：偏移量作为参数由内核原子定位，
     // 避免并发线程（BPM 不同帧驱逐/落盘）交错执行 lseek/write 导致
     // 数据写入错误的页偏移（页面内容静默损坏 → 点查 0 行的候选根因）。
-    // 对齐参考库 rmdb-newwww 的 write_page 实现。
+    //   的 write_page 实现。
     off_t file_offset = static_cast<off_t>(page_no) * PAGE_SIZE;
     int written = 0;
     while (written < num_bytes) {
@@ -56,7 +56,7 @@ void DiskManager::write_page(int fd, page_id_t page_no, const char *offset, int 
  */
 void DiskManager::read_page(int fd, page_id_t page_no, char *offset, int num_bytes) {
     // 使用 pread 而非 lseek+read：偏移量作为参数由内核原子定位，
-    // 避免并发线程交错执行 lseek/read 读到错误的页偏移。对齐参考库。
+    // 避免并发线程交错执行 lseek/read 读到错误的页偏移。。
     off_t file_offset = static_cast<off_t>(page_no) * PAGE_SIZE;
     int total = 0;
     while (total < num_bytes) {

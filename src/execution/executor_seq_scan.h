@@ -253,7 +253,7 @@ class SeqScanExecutor : public AbstractExecutor {
             return ver_record;
         } else if (result == -1 && context_->ssi_no_read_track_) {
             // 写操作的 rid 收集扫描（UPDATE/DELETE 的 WHERE）命中对快照不可见的行：
-            // 静默跳过会让该行悄悄退出写集（对齐参考实现：显式 TARGET_NOT_VISIBLE abort，
+            // 静默跳过会让该行悄悄退出写集（对齐：显式 TARGET_NOT_VISIBLE abort，
             // 让事务重试拿到新鲜快照）。纯读扫描的 -1 仍按快照隔离语义跳过。
             throw TransactionAbortException(context_->txn_->get_transaction_id(),
                                             AbortReason::TARGET_NOT_VISIBLE);

@@ -57,8 +57,8 @@ class RmFileHandle {
     int fd_;        // 打开文件后产生的文件句柄
     RmFileHdr file_hdr_;    // 文件头，维护当前表文件的元数据
     // 写者优先共享锁：读路径（get_record/is_record/get_file_hdr）持共享锁并行，
-    // 写路径（insert/delete/update/publish）持排他锁。对齐参考实现
-    // rmdb-newwww 的 RmFileHandle::latch_ —— 同一张表的并发点查不再互为串行。
+    // 写路径（insert/delete/update/publish）持排他锁。对齐
+    //  的 RmFileHandle::latch_ —— 同一张表的并发点查不再互为串行。
     // 锁序（RM.latch_ → version_shard_latch → latch_）与排他时代完全一致，
     // 仅把读获取从"排他"放宽为"共享"，不改变任何嵌套/顺序关系。
     mutable WriterPreferredSharedMutex latch_;      // 保护并发 insert/delete/update 对 file_hdr_ 和页面的修改

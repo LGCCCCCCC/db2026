@@ -63,13 +63,13 @@ auto Watermark::FinishTxn(timestamp_t read_ts, timestamp_t commit_ts) -> void {
 
 auto Watermark::GetWatermark() -> timestamp_t {
     std::lock_guard<std::mutex> guard(latch_);
-    // 空集返回 commit_ts_（最近已结束事务的提交前沿），对齐参考实现 rmdb-newwww
+    // 空集返回 commit_ts_（最近已结束事务的提交前沿），对齐 
     // 的无活跃事务 horizon 语义：无活跃事务时水位 = 当前提交前沿而非无穷大。
     // 【为什么改】旧实现空集返回 INVALID_TS（极大值），gc_retired_versions 会把它
     // 视为"无穷大水位"一次性回收全部退役批次，并在 gc_one_rid 里把
     // delete_ts <= max 的【所有】历史层裁掉（只留最新存活层）。该行为在"GC 锁外
     // 执行 + 并发 begin"的时序下依赖"无活跃事务 = 无读者"的论证；改用 commit_ts_
-    // 后，无活跃事务时 GC 只回收"删除早于提交前沿"的层，行为与参考库完全一致，
+    // 后，无活跃事务时 GC 只回收"删除早于提交前沿"的层，行为与完全一致，
     // 不再依赖该论证（消除"并发 begin 恰好插在 GC 取水位与删层之间"的理论窗口）。
     // 无活跃事务时确实没有读者，commit_ts_ 是安全水位：任何新 begin 的快照
     // （last_commit_ts_ >= commit_ts_）都晚于 commit_ts_ 之前的所有提交层。

@@ -315,7 +315,7 @@ static bool ensure_index_points_to(SmManager* sm_manager,
         if (inserted != IX_NO_PAGE) continue;
 
         // 慢路径：key 已存在（被同 key 悬挂条目占用），循环清理后重插。
-        // 对齐参考库 ensure_index_entry 的 other_live_owner 判定：仅清理
+        //  ensure_index_entry 的 other_live_owner 判定：仅清理
         // "死行 / 行内键不同的陈旧条目"，绝不删除"活行且行内键仍等于本 key"
         // 的同键已提交行条目（同 key 并发对中已提交行的唯一索引项）——
         // 原实现用 key-only delete_entry(key, nullptr) 只删叶内第一个同键条目，
@@ -467,7 +467,7 @@ void RecoveryManager::analyze() {
             std::cerr << "[Recovery] analyze: no checkpoint, scan from 0" << std::endl;
         }
     }
-    // ckpt 偏移钳制（对齐参考库 read_checkpoint_offset 的 min 钳制）：偏移非法
+    // ckpt 偏移钳制（ read_checkpoint_offset 的 min 钳制）：偏移非法
     // （<0 或大于 WAL 实际大小）时回退 0——全量重放，宁可多放不少放，避免
     // redo_base_ 使全部已提交记录被 `entry.offset < redo_base_` 跳过而丢失。
     {
@@ -483,11 +483,11 @@ void RecoveryManager::analyze() {
 
     int offset = 0;
 
-    // 逐条扫描整个 WAL。对损坏记录区分两种情况（对齐参考库 WalScanner 的判定）：
+    // 逐条扫描整个 WAL。对损坏记录区分两种情况（ WalScanner 的判定）：
     //   · 尾部残尾（torn tail）：进程被杀时写盘中断，文件在记录中途结束——仅丢弃
     //     该残尾，之前记录照常处理；
     //   · 中部损坏：损坏记录之后仍有数据，说明 WAL 中部已不可信——显式抛异常拒绝
-    //     启动（对齐参考库 analyze 的 CORRUPTION 分支 throw InternalError）。宁可
+    //     启动（ analyze 的 CORRUPTION 分支 throw InternalError）。宁可
     //     重启失败也不静默放行：若继续扫描，损坏点后的已提交 COMMIT 记录不可见，
     //     其事务会被误判未提交而撤销 / 或完全不重放（post-crash 已提交更新成批丢失）。
     while (true) {
@@ -525,7 +525,7 @@ void RecoveryManager::analyze() {
                           << " tot_len=" << header.log_tot_len_
                           << ", drop trailing partial record" << std::endl;
             } else {
-                // 中部损坏（损坏点后仍有数据）：对齐参考库 analyze 的 CORRUPTION
+                // 中部损坏（损坏点后仍有数据）： analyze 的 CORRUPTION
                 // 分支，显式抛异常拒绝启动——不允许静默继续，避免损坏点后的已提交
                 // COMMIT 记录不可见导致已提交更新成批丢失（expected≠actual）。
                 std::cerr << "[Recovery] analyze: CORRUPTION at offset=" << offset
@@ -568,7 +568,7 @@ void RecoveryManager::analyze() {
                 // ARIES 语义：只要没有 COMMIT 日志，undo 阶段就必须撤销该事务的
                 // 全部效果。undo 各分支（INSERT/DELETE/UPDATE）均按 slot 当前状态
                 // 幂等执行，重复撤销已回滚的事务是安全的。
-                // 对齐参考库：记录 ABORT 偏移。redo 阶段在此位置内联撤销该事务
+                // ：记录 ABORT 偏移。redo 阶段在此位置内联撤销该事务
                 // （先于其后已提交记录的重放，保 RID 复用序），再将其移出 undo_list_。
                 abort_offsets_.push_back(offset);
                 break;
@@ -617,7 +617,7 @@ void RecoveryManager::redo() {
         collect_committed_maps();
     }
 
-    // 对齐参考库 src-68c3：redo 顺序扫描时遇 ABORT 记录，立即逆序撤销该事务的全部
+    //  src-68c3：redo 顺序扫描时遇 ABORT 记录，立即逆序撤销该事务的全部
     // 数据记录（此时其后已提交记录尚未重放，RID 复用序与运行时一致——已中止事务的
     // 物理效果先清除，已提交 INSERT 在复用的 slot 上得到干净空位），随后将其移出
     // undo_list_（undo 阶段不再重复撤销）。
@@ -734,7 +734,7 @@ void RecoveryManager::redo() {
                     if (!sm_manager_->db_.is_table(tab_name)) break;
 
                     auto* fh = sm_manager_->fhs_.at(tab_name).get();
-                    // 对齐参考库 restore_record：目标行所在页可能因文件头 num_pages 未
+                    //  restore_record：目标行所在页可能因文件头 num_pages 未
                     // 落盘而"不存在"，先 ensure_page_exists（与 redo INSERT / undo
                     // INSERT/DELETE 分支一致）。否则 is_record_safe 会把该页误判为无
                     // 记录，整条已提交 UPDATE 被静默跳过——已提交的 c_payment_cnt +1
@@ -742,7 +742,7 @@ void RecoveryManager::redo() {
                     ensure_page_exists(fh, log_rec.rid_.page_no);
                     if (!is_record_safe(buffer_pool_manager_, fh, log_rec.rid_)) {
                         // 行不存在（物理插入/更新未落盘、slot 空闲）：直接按新值插入。
-                        // 对齐参考库 restore_record 的 current==nullptr 分支
+                        //  restore_record 的 current==nullptr 分支
                         // （ensure_page_exists + insert_record(desired)）。
                         // 索引维护：先清理可能指向本 rid 的旧键悬挂项，再确保新键
                         // 指向本 rid（与 redo INSERT 分支一致）。
@@ -829,7 +829,7 @@ void RecoveryManager::collect_committed_maps() {
     // 字节完全相同，撤销时 memcmp 无法区分记录归属：若该 rid 上存在"晚于本日志"的已提交
     // 写入（无论 checkpoint 前还是后），当前物理值必属已提交事务，撤销会误回滚已提交数据
     // （SUM(stock.s_order_cnt) 大幅偏低 / COUNT 偏差的根因）。故从全量 WAL 收集已提交
-    // INSERT/DELETE/UPDATE 的 rid → 偏移（覆盖写入天然保留最后一条），对齐参考实现
+    // INSERT/DELETE/UPDATE 的 rid → 偏移（覆盖写入天然保留最后一条），对齐
     // latest_committed_offsets_ 语义并扩展到全量日志。
     // 本函数同时收集方案3 需要的数据——全量 WAL 中"已提交 INSERT 的索引键 → rid"映射，
     // 供 undo 后 final 收敛把被中止行占用的索引键重指向同键的已提交行（同 key 并发对）。
@@ -958,7 +958,7 @@ void RecoveryManager::undo_log_record(int offset) {
                     auto* fh = sm_manager_->fhs_.at(tab_name).get();
                     // 升级版第 3 步：按日志时间序判定 slot 归属——若该 rid 上存在
                     // "晚于本 INSERT 日志"的已提交操作（INSERT/DELETE/UPDATE 任一，
-                    // 对齐参考实现 latest_committed_offsets_ 的"最后一条已提交操作"
+                    // 对齐 latest_committed_offsets_ 的"最后一条已提交操作"
                     // 语义），说明本事务插入的行已被更晚的已提交写入接管/覆盖，当前
                     // 记录必属已提交事务，跳过删除（仅做索引收敛）。
                     // 不能按"最终占用"判定：场景 T2(commit) INSERT @S → T3(未提交)
@@ -1051,7 +1051,7 @@ void RecoveryManager::undo_log_record(int offset) {
                         // 堆中本 rid 已无记录（物理删除已落盘 / slot 被复用者释放）：
                         // 仍可能残留指向本 rid 的悬挂索引条目（例如 bulk_load 把该键
                         // 分给了本行、随后本行被其它撤销删除）。登记候选，final 收敛
-                        // 负责清理悬挂项并把同键索引项交还给已提交行（对齐参考实现
+                        // 负责清理悬挂项并把同键索引项交还给已提交行（对齐
                         // remove_record_if_matches 的 heap-missing 分支）。
                         add_index_repair_candidate(tab_name, log_rec.rid_,
                                                    &log_rec.insert_value_);
@@ -1059,7 +1059,7 @@ void RecoveryManager::undo_log_record(int offset) {
                     break;
                 }
                 case LogType::DELETE: {
-                    // undo DELETE = 重新插入记录。对齐参考实现的 restore_record_if_matches：
+                    // undo DELETE = 重新插入记录。对齐的 restore_record_if_matches：
                     //   缺失（slot 空闲）→ 原位置恢复；已是 desired → 幂等跳过；
                     //   被其他记录占用 → 只做索引收敛，绝不向新 slot 插入堆行。
                     DeleteLogRecord log_rec;
@@ -1073,7 +1073,7 @@ void RecoveryManager::undo_log_record(int offset) {
                     // 日志的已提交操作，当前物理状态由已提交事务决定（行可能已被更晚的
                     // 已提交 DELETE 删除、或被更晚的已提交 INSERT/UPDATE 接管），撤销本
                     // DELETE 恢复原行会误伤已提交写入。此时只登记索引候选做收敛，不动堆
-                    // （对齐参考实现 undo_record 的 has_later_committed_change 语义）。
+                    // （对齐 undo_record 的 has_later_committed_change 语义）。
                     auto del_key = std::tuple<int, int, int>{
                         fh->GetFd(), log_rec.rid_.page_no, log_rec.rid_.slot_no};
                     auto del_pit = latest_committed_offsets_.find(del_key);
@@ -1112,7 +1112,7 @@ void RecoveryManager::undo_log_record(int offset) {
                     } else {
                         // 原 slot 被占用：仅当占用者正是被删值本身（物理删除未落盘）时
                         // 幂等补齐索引。若被其他记录占用，说明该 slot 已被后来的事务复用，
-                        // 只登记候选并做索引收敛，绝不向新 slot 插入堆行（对齐参考实现
+                        // 只登记候选并做索引收敛，绝不向新 slot 插入堆行（对齐
                         // restore_record_if_matches：current 与 desired/after_image 均不
                         // 匹配时仅 reconcile 索引）。原方案"被删行由已提交事务插入 →
                         // 恢复到新空闲 slot"依赖 rid_insert_history_ 的日志序归属判定，
@@ -1155,7 +1155,7 @@ void RecoveryManager::undo_log_record(int offset) {
                     // 无法区分归属，必须按日志顺序判定"谁后写谁优先"。
                     // 升级版第 3 步：与 undo INSERT/DELETE 统一判定"该 rid 上是否
                     // 存在晚于本 UPDATE 日志的已提交操作"（含 INSERT/DELETE，不再仅
-                    // 看已提交 UPDATE），对齐参考实现 latest_committed_offsets_ 语义。
+                    // 看已提交 UPDATE），对齐 latest_committed_offsets_ 语义。
                     auto update_key = std::tuple<int, int, int>{
                         fh->GetFd(), log_rec.rid_.page_no, log_rec.rid_.slot_no};
                     auto up_it = latest_committed_offsets_.find(update_key);
@@ -1235,7 +1235,7 @@ void RecoveryManager::undo() {
         // undo_list_ 现在只含崩溃中断（无 ABORT 标记）的事务：
         // 已 abort 事务由 redo 阶段内联撤销并从 undo_list_ 移除。
         if (undo_list_.find(entry.txn_id) == undo_list_.end()) continue;
-        // 注：WAL 中部损坏在 analyze 已抛异常拒绝启动（对齐参考库），
+        // 注：WAL 中部损坏在 analyze 已抛异常拒绝启动（），
         // 故此处不存在"损坏点前未决事务需跳过物理撤销"的保护分支。
         try {
             undo_log_record(entry.offset);

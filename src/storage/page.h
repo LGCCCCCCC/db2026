@@ -69,7 +69,7 @@ class Page {
     static constexpr size_t OFFSET_LSN = 0;
     // B2-2：页首 8 字节存该页最近一次修改对应的 WAL LSN（get_page_lsn/set_page_lsn）。
     // 页头区域必须让出 LSN 的 8 字节——记录页 RmPageHdr 从 data_+OFFSET_PAGE_HDR 起映射，
-    // 驱逐脏页时按 flush_log_to_disk_until(page_lsn) 只刷该页对应的日志段（对齐参考库 page.h）。
+    // 驱逐脏页时按 flush_log_to_disk_until(page_lsn) 只刷该页对应的日志段（ page.h）。
     static constexpr size_t OFFSET_PAGE_HDR = sizeof(lsn_t);
 
     inline lsn_t get_page_lsn() { return *reinterpret_cast<lsn_t *>(get_data() + OFFSET_LSN) ; }
