@@ -9,6 +9,22 @@ MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 See the Mulan PSL v2 for more details. */
 
 #pragma once
+// ============================================================================
+// 文件头注释（2026 备赛注释工程：仅增加注释，未改动任何代码）
+// ----------------------------------------------------------------------------
+// 文件作用：DELETE 执行器。按条件（conds_）定位并删除表中的行，
+//   同时维护索引（删除数据页记录并逐索引 delete_entry）。
+//
+// 核心成员：
+//   tab_       —— 目标表元数据
+//   conds_     —— 删除条件（空 = 全表删除）
+//   fh_        —— 表数据文件句柄
+//   pred_idx_ / n_preds_ —— 谓词下标/个数
+//
+// 执行流程（beginTuple）：循环扫描表（或按索引定位）→ 对每行评估条件 →
+//   满足则 fh_->delete_record + 各索引 delete_entry。
+// 涉及：第 5 章 IS NULL 若删除条件含 IS NULL 需条件求值支持（与 Filter 同源）。
+// ============================================================================
 #include "execution_defs.h"
 #include "execution_manager.h"
 #include "executor_abstract.h"
@@ -29,6 +45,7 @@ class DeleteExecutor : public AbstractExecutor {
     SmManager *sm_manager_;
 
    public:
+    // 构造：绑定存储管理器/表名/条件/待删 RID 列表，取表数据文件句柄
     DeleteExecutor(SmManager *sm_manager, const std::string &tab_name, std::vector<Condition> conds,
                    std::vector<Rid> rids, Context *context) {
         sm_manager_ = sm_manager;
@@ -40,6 +57,8 @@ class DeleteExecutor : public AbstractExecutor {
         context_ = context;
     }
 
+    // 执行删除：逐 RID 取可见记录 → MVCC 写写冲突检测（mark_delete）→
+    // SSI 反依赖检查 → 写集记录 → WAL 先写 + 索引摘除 + 物理删除（含键级补漏登记）
     std::unique_ptr<RmRecord> Next() override {
         for (auto &rid : rids_) {
             // 写路径并发控制：MVCC 模式【不】取 LockManager 行锁（对齐
@@ -202,5 +221,6 @@ class DeleteExecutor : public AbstractExecutor {
         return nullptr;
     }
 
+    // 当前行 RID（DELETE 无输出行，返回抽象占位）
     Rid &rid() override { return _abstract_rid; }
 };

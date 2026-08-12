@@ -8,6 +8,33 @@ EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
 MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 See the Mulan PSL v2 for more details. */
 
+// ============================================================================
+// 文件头注释（2026 线下功能题备赛专用，仅增加注释，未改动任何代码）
+// ----------------------------------------------------------------------------
+// 文件作用：查询规划器实现。把 Query 对象转换为物理执行计划树，是全库修改
+//           最多的文件之一。核心函数与行号定位：
+//   get_index_cols          —— 最左匹配原则的索引选择（L31）
+//   logical_optimization    —— 逻辑优化：等值常量传递 + 谓词下推（L216）
+//   try_minmax_index_aggregate / try_count_index_aggregate —— 索引聚合改写（L298/L363）
+//   make_one_rel            —— 连接树生成，join 方式选择处（L477 起；L562-570 为
+//                               NLJ/SMJ/Hash 开关判断）
+//   generate_sort_plan      —— ORDER BY 计划 + 索引有序下推（L652）
+//   generate_select_plan    —— SELECT 计划总装（L766-820）
+//   check_index_join        —— INLJ 改写判定（L1453）
+//
+// 涉及章节（《2026年线下功能题完整修改方案.md》第 X 章对应修改点）：
+//   第 1 章  外连接     —— make_one_rel 外连接分支 + make_outer_join_plan +
+//                          check_index_join 拦截外连接（L1452 函数体首行）
+//   第 2 章  DISTINCT   —— 去重计划生成
+//   第 3 章  集合运算   —— generate_union_plan 扩展
+//   第 6 章  OR         —— 条件改写
+//   第 7 章  标量子查询 —— 子查询求值计划
+//   第 8 章  EXISTS/IN  —— 子查询重写为连接
+//   第 10 章 窗口函数   —— generate_select_plan 中窗口计划插入（L773 / L804-808）
+//   第 11 章 SMJ        —— check_index_join 首行跳过非 T_NestLoop（可选，L1453）
+//   第 12 章 Hash Join  —— join 选择插 T_HashJoin 分支（L562-570）
+// ============================================================================
+
 #include "planner.h"
 
 #include <memory>
@@ -134,6 +161,9 @@ std::vector<Condition> pop_conds(std::vector<Condition> &conds, std::string tab_
     return solved_conds;
 }
 
+// 把条件下推到计划树合适的位置：Scan 命中返回 1/2（区分左右表），
+// Join 两侧都无匹配时挂到 Join 的连接条件上（返回 3），Filter/Project 递归穿透。
+// 返回值约定：1=左表命中，2=右表命中，3=已放置，0=未匹配
 int push_conds(Condition *cond, std::shared_ptr<Plan> plan)
 {
     if(auto x = std::dynamic_pointer_cast<ScanPlan>(plan))
@@ -179,6 +209,8 @@ int push_conds(Condition *cond, std::shared_ptr<Plan> plan)
     return false;
 }
 
+// 从扫描计划列表 pop 出指定表的计划（跳过已使用项，支持 FilterPlan 包裹 ScanPlan），
+// 并记录到已连接表列表；未找到返回 nullptr
 std::shared_ptr<Plan> pop_scan(int *scantbl, std::string table, std::vector<std::string> &joined_tables, 
                 std::vector<std::shared_ptr<Plan>> plans)
 {
@@ -413,6 +445,8 @@ std::shared_ptr<Plan> Planner::try_count_index_aggregate(std::shared_ptr<Query> 
                                                      scan->index_col_names_, true, query->cols);
 }
 
+// 物理优化：生成连接树后按需叠加聚合（优先索引聚合改写，否则哈希聚合）、
+// 排序（ORDER BY，含索引有序下推）与 LIMIT 计划
 std::shared_ptr<Plan> Planner::physical_optimization(std::shared_ptr<Query> query, Context *context)
 {
     std::shared_ptr<Plan> plan = make_one_rel(query);
@@ -474,6 +508,9 @@ std::shared_ptr<Plan> Planner::physical_optimization(std::shared_ptr<Query> quer
 
 
 
+// 生成连接树（make_one_rel）：为每个 FROM 表建扫描节点（IndexScan 优先，否则
+// SeqScan+Filter），按连接条件构造左深 JoinPlan 树；join 方式在此按开关选择
+// （NLJ/SMJ），并对每个 Join 尝试 INLJ 改写
 std::shared_ptr<Plan> Planner::make_one_rel(std::shared_ptr<Query> query)
 {
     auto x = std::dynamic_pointer_cast<ast::SelectStmt>(query->parse);
@@ -649,6 +686,9 @@ static bool is_aggregate_plan(const std::shared_ptr<Plan> &plan) {
            std::dynamic_pointer_cast<CountIndexAggregatePlan>(plan) != nullptr;
 }
 
+// 生成排序计划：解析 ORDER BY 列（聚合输出按别名/列名匹配，否则按表列匹配），
+// 构造 MultiSortPlan；单表 IndexScan 且排序列满足索引有序条件时，
+// 把 ORDER BY/LIMIT 下推到扫描节点（index_ordered_），省略 Sort 算子
 std::shared_ptr<Plan> Planner::generate_sort_plan(std::shared_ptr<Query> query, std::shared_ptr<Plan> plan)
 {
     auto x = std::dynamic_pointer_cast<ast::SelectStmt>(query->parse);
@@ -903,6 +943,7 @@ std::shared_ptr<Plan> Planner::apply_projection_pushdown(std::shared_ptr<Plan> p
     return plan;
 }
 
+// 收集计划树涉及的全部表名（穿透 Filter/Project 至 Scan/Join 叶子节点）
 void Planner::collect_table_names_from_plan(std::shared_ptr<Plan> plan, std::set<std::string>& tables) {
     if (auto scan_plan = std::dynamic_pointer_cast<ScanPlan>(plan)) {
         tables.insert(scan_plan->tab_name_);
@@ -918,6 +959,7 @@ void Planner::collect_table_names_from_plan(std::shared_ptr<Plan> plan, std::set
     }
 }
 
+// 按 "表名.列名" 组合键去重列列表（保序，就地修改）
 void Planner::remove_duplicate_cols(std::vector<TabCol>& cols) {
     std::set<std::string> seen;
     auto it = cols.begin();
@@ -932,6 +974,7 @@ void Planner::remove_duplicate_cols(std::vector<TabCol>& cols) {
     }
 }
 
+// 统计计划树的列总数（ScanPlan 直接返回列数；JoinPlan 递归累加左右子树）
 size_t Planner::get_all_cols_count(std::shared_ptr<Plan> plan) {
     if (auto scan_plan = std::dynamic_pointer_cast<ScanPlan>(plan)) {
         return scan_plan->cols_.size();

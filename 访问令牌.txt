@@ -1,0 +1,106 @@
+glpat-MN3PcRy8iRWh9LMETw4t
+
+git clone https://0x5072:glpat-MN3PcRy8iRWh9LMETw4t@gitlab.eduxiji.net/T2026102139910598/db2026.git
+
+docker exec -it my_contest /bin/bash
+
+docker exec -it rmdb-gcc13-test /bin/bash
+
+cd build
+
+make clean
+cmake ..
+make -j4
+
+cd db2026-main/rmdb/build   
+
+cmake ..
+
+
+rm -rf probe_db_v2 && ./bin/rmdb probe_db_v2
+
+gitee:   d0681ea49a8a30bfa318e4e225ea05e7
+
+https://Li_Guancheng:d0681ea49a8a30bfa318e4e225ea05e7@gitee.com/Li_Guancheng/db2026.git
+
+https://gitlab.eduxiji.net/T2026102139910598/db2026.git
+
+T2026102139910598@eduxiji.net
+AAA0x_5072$666_&@
+
+git checkout -b 分支名称 #新建并切换分支
+git branch 新分支名      # 只创建分支
+git checkout 新分支名    # 切换到新分支
+git checkout 决赛
+
+git push -u origin perf
+git push gitee perf
+
+git reset
+
+# 兼容性诊断（基础 SQL / 事务 / 聚合等）
+./target/release/tpcc-tester --diagnose
+
+# 初始化：生成 CSV + LOAD 导入（csv-path 必须是 rmdb 服务端可读路径）
+./target/release/tpcc-tester --init --csv-path /workspace/src/test/performance_test/table_data -s 1
+
+# 一致性检查（当前为简化 4 项，非 2026 完整在线校验）
+./target/release/tpcc-tester --check -s 1
+
+# 各表行数
+./target/release/tpcc-tester --stats
+
+# 并发基准（固定每线程事务数；指标为 TPS / tpmC，非官方 NewOrder/min）
+./target/release/tpcc-tester --benchmark --threads 4 --transactions 100 -s 1
+
+pkill -x rmdb
+
+查看C:\Users\GC414\Desktop\数据库管理系统设计\db2026-main\rmdb\src相关代码和C:\Users\GC414\Desktop\数据库管理系统设计\db2026-main\决赛Readme.md，告诉我可能的问题所在，先不用修改，先详细检查。
+
+
+本次修改（严格依据题目文字）
+改动点：portal.h 中 UPDATE 和 DELETE 收集 rid 的 WHERE 扫描，现在一律不保存 SSI 读集合、不做读端检查（之前在 SER 模式下会保存）。
+依据：题目明确规定只有 SELECT 保存读信息；INSERT/DELETE/UPDATE 只做写端检查。我们之前让 UPDATE/DELETE 的 WHERE 扫描也保存读，是题目没有要求的额外行为，会凭空制造 rw 边（比如 phantom4 里 T4 的全表 UPDATE 把整张表记成读）。
+为什么安全：
+写偏序（示例三 SER）的 abort 完全依赖两个 SELECT 的读 + UPDATE 的写端检查，不依赖 UPDATE 自身 WHERE 的读 → 改后仍能正确 abort
+只影响 SER 的 UPDATE/DELETE；SI 模式本来就不跟踪读，3 个 SI 测试不受影响
+不改变任何写写冲突逻辑（包括 phantom4 的 t3b 那个被期望的 abort）
+诚实说明
+我必须坦白：
+这个修改主要针对 SER（phantom4），移除了一处明确违反题目文字的行为。
+对 3 个 SI 测试（Deadlock/Lost_Update/UpdateTest）我没有找到任何违反题目的地方——我们的 SI 实现逐条匹配题目定义和全部 3 个权威示例。它们失败的原因藏在我观测不到的具体调度里，我不能靠猜去改 SI 逻辑（否则又会像延迟删除那样降分）。
+
+
+
+ 
+整个压测会重复 3 轮。最终性能指标不是取最高值，也不是取平均值，而是取这 3 轮正式测量阶段中 成功提交 NewOrder 事务吞吐量的中位数 作为最终 tpmC。tpmC 越高，性能排名越靠前。
+压测结束后，还会进行一致性检查。测试程序会检查 TPCC 相关表的数据是否仍然满足业务一致性约束，例如订单、新订单、订单明细、库存、客户余额、历史记录等数据之间是否匹配。如果压测过程中虽然事务提交了，但把数据写乱了，或者并发控制有问题导致数据不一致，也会判定正确性失败。
+此外，还会进行崩溃恢复检查。测试程序会模拟 kill -9 这种异常崩溃场景，然后重启数据库系统。重启后，已经提交的事务数据必须能够正确恢复，未提交或不完整事务不能破坏数据库状态。如果日志、刷盘、恢复流程有问题，也会导致正确性检查失败。
+最终评分规则是：功能测试、数据加载检查、压测后数据一致性检查、崩溃恢复检查全部通过，才有资格参与性能排名。只要其中任意一项失败，性能测试成绩记为 0，不参与排行榜。全部正确性检查通过后，性能测试得分为 100，并根据最终 tpmC 进行排名。
+
+
+性能测试得分为 100，并根据 tpmC 参与排行榜排名；tpmC 越高，排名越靠前。 
+优化思路 ： 
+
+ 你可以根据大赛提供的优化思路对系统进行性能优化，也可以在系统中加入其他优化。优化思路如下： 
+
+ l 完善系统的查询优化功能，生成更优的查询计划； 
+
+ l 增加新的算子； 
+
+ l 提高索引的并发度； 
+
+ l 在日志管理器中增加线程池，实现日志的异步刷盘； 
+
+
+
+注意：各位同学请注意：针对评测中的固定表名、字段结构或 SQL 文本编写专用匹配逻辑，并绕过通用解析、优化或执行流程以提升跑分，属于面向评测用例的硬编码优化，不具备通用性，将认定为违规。所有优化均应落实在通用的索引、执行器、事务、缓存及 WAL 等机制中，不得改变 SQL 原有语义，也不得产生 SQL 未声明的额外副作用。
+
+如有同学引入了此类实现，请立即移除并调整优化方向。初赛截止后如仍发现相关违规行为，经核实后可能直接取消参赛资格。
+
+
+
+
+
+
+

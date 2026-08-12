@@ -8,6 +8,14 @@ EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
 MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 See the Mulan PSL v2 for more details. */
 
+// ============================================================================
+// 文件头注释（2026 备赛注释工程：仅增加注释，未改动任何代码）
+// ----------------------------------------------------------------------------
+// 文件作用：BufferPoolManager 实现。含分片页表（64 shard）、per-frame 锁、
+//   free_list / slow_path 锁等并发结构；fetch/unpin/new/delete/evict 全流程。
+// 声明与锁序说明见 buffer_pool_manager.h（B2-1 段）。
+// ============================================================================
+
 #include "buffer_pool_manager.h"
 #include "recovery/log_manager.h"
 
@@ -15,18 +23,22 @@ See the Mulan PSL v2 for more details. */
 // B2-1 分片路由辅助
 // ============================================================
 
+// B2-1 分片路由：hash(PageId) % 分片数（池 < 64 帧时退化为单片）
 size_t BufferPoolManager::page_table_shard_for(const PageId &page_id) const {
     return std::hash<PageId>()(page_id) % page_table_shard_count_;
 }
 
+// 取 PageId 所在分片的页表引用（调用方须持 page_table_latch_for 对应的锁）
 std::unordered_map<PageId, frame_id_t, PageIdHash> &BufferPoolManager::page_table_for(const PageId &page_id) {
     return page_table_shards_[page_table_shard_for(page_id)].table;
 }
 
+// 取 PageId 所在分片的页表锁（保护分片内映射的一致性）
 std::mutex &BufferPoolManager::page_table_latch_for(const PageId &page_id) {
     return page_table_shards_[page_table_shard_for(page_id)].latch;
 }
 
+// 取 PageId 所在分片的加载锁（串行化同片 miss 页面的磁盘加载，防止同一页被加载进两个帧）
 std::mutex &BufferPoolManager::page_load_latch_for(const PageId &page_id) {
     return page_load_shards_[page_table_shard_for(page_id)].latch;
 }

@@ -11,6 +11,18 @@ See the Mulan PSL v2 for more details. */
 #pragma once
 
 // ============================================================================
+// 文件头注释（2026 线下功能题备赛专用，仅增加注释，未改动任何代码）
+// ----------------------------------------------------------------------------
+// 文件作用：网络协议响应构造（EXEC_STREAM / EXEC_BATCH）。
+//   add_row / send_row 按执行器 null_flags() 输出 present 位。
+//
+// 涉及章节（《2026年线下功能题完整修改方案.md》）：
+//   第 10 章 窗口函数 —— null_flags 下标保护（i < null_flags->size() 时取标记，
+//       越界自动视为 present=1，与"窗口列恒非 NULL"语义一致；L98/L184）
+//   第 0.3 节 NULL 透传 —— 输出端消费 executorTreeRoot->null_flags()
+// ============================================================================
+
+// ============================================================================
 // EXEC_STREAM 响应构造器：把执行器输出编码为 META -> ROW* -> RESULT_END，
 // 或 COMMAND_OK / ERROR / TRANSACTION_ABORT。
 //
@@ -74,8 +86,10 @@ inline void encode_column_def(std::string &buf, const std::string &name, ColType
 // EXEC_STREAM 流式响应发送器。对单条 SQL 请求只发送一个终结 frame。
 class StreamResponse {
 public:
+    // 构造：绑定输出 socket；ok_ 记录写入是否仍可用（写失败后置 false）
     explicit StreamResponse(int fd) : fd_(fd), ok_(true) {}
 
+    // 写入通道是否仍然健康
     bool ok() const { return ok_; }
 
     // 发送 META frame（查询列定义）。column_count 必须 > 0。
@@ -129,6 +143,7 @@ public:
     }
 
 private:
+    // 发送一个带 header 的 frame；写失败后 ok_ 置 false 并停止后续发送
     void send_frame(uint8_t tag, const std::string &payload) {
         if (!ok_) return;
         std::string frame;
@@ -148,6 +163,7 @@ private:
 // 追加到 body。row 编码不含独立长度，command 不出现在结果列表中。
 class BatchResultCollector {
 public:
+    // 构造：行计数清零、未绑定声明类型
     BatchResultCollector() : row_count_(0), declared_types_(nullptr) {}
 
     // 绑定 PREPARE 声明的列类型（EXEC_BATCH 对账，对齐 BeginResult）：
@@ -167,6 +183,8 @@ public:
         put_u32(buf_, 0);  // row_count 占位，结束时回填
     }
 
+    // 追加一行结果：先做 schema 对账（列数/类型须与 PREPARE 声明一致），
+    // 再按 cols 顺序串联 cell（null_flags 标记 SQL NULL），行计数加一
     void add_row(const std::vector<ColMeta> &cols, const char *data,
                  const std::vector<bool> *null_flags = nullptr) {
         if (declared_types_ != nullptr) {
@@ -197,6 +215,7 @@ public:
         return buf_;
     }
 
+    // 返回已收集的行数
     uint32_t row_count() const { return row_count_; }
 
 private:

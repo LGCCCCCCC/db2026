@@ -10,6 +10,18 @@ See the Mulan PSL v2 for more details. */
 
 #pragma once
 
+// ============================================================================
+// 文件头注释（2026 线下功能题备赛专用，仅增加注释，未改动任何代码）
+// ----------------------------------------------------------------------------
+// 文件作用：顺序扫描执行器（SeqScan）。全表遍历 RmTable，逐行评估下推谓词
+//   （conds_），通过则输出。eval_conds 内按条件类型分发比较
+//   （OP_EQ/OP_LIKE/OP_IS_NULL 等，见 common.h 的 CompOp）。
+//
+// 涉及章节（《2026年线下功能题完整修改方案.md》）：
+//   第 4 章 LIKE —— 条件求值扩展 OP_LIKE
+//   第 5 章 IS NULL —— 条件求值扩展 IS NULL / IS NOT NULL
+// ============================================================================
+
 #include "execution_defs.h"
 #include "execution_manager.h"
 #include "executor_abstract.h"
@@ -40,6 +52,7 @@ class SeqScanExecutor : public AbstractExecutor {
     SmManager *sm_manager_;
 
    public:
+    // 构造：绑定存储管理器/表名/条件，从表元数据加载列与元组长，记录 Context
     SeqScanExecutor(SmManager *sm_manager, std::string tab_name, std::vector<Condition> conds, Context *context) {
         sm_manager_ = sm_manager;
         tab_name_ = std::move(tab_name);
@@ -54,6 +67,7 @@ class SeqScanExecutor : public AbstractExecutor {
         fed_conds_ = conds_;
     }
 
+    // 开始迭代：SSI 记录谓词读并检测读端依赖；构建补充记录集合并定位首条可见记录
     void beginTuple() override {
         // SSI: 记录谓词读，并检测读端依赖
         if (ssi_track_predicate_read()) {
@@ -72,14 +86,17 @@ class SeqScanExecutor : public AbstractExecutor {
         advance();
     }
 
+    // 推进到下一条可见记录
     void nextTuple() override {
         advance();
     }
 
+    // 返回当前可见记录（move 语义，取出后 mvcc_current_rec_ 置空）
     std::unique_ptr<RmRecord> Next() override {
         return std::move(mvcc_current_rec_);
     }
 
+    // 迭代结束判断
     bool is_end() const override {
         return done_;
     }
@@ -142,14 +159,17 @@ class SeqScanExecutor : public AbstractExecutor {
 
    public:
 
+    // 输出元组长度（字节数）
     size_t tupleLen() const override {
         return len_;
     }
     
+    // 输出列元数据
     const std::vector<ColMeta> &cols() const override {
         return cols_;
     }
     
+    // 逐条评估条件（AND 语义）：任一条件不满足即返回 false
     bool eval_conds(const std::vector<ColMeta> &rec_cols, const std::vector<Condition> &conds, const RmRecord *rec) {
         for (auto &cond : conds) {
             auto lhs_col = get_col(rec_cols, cond.lhs_col);
@@ -212,6 +232,7 @@ class SeqScanExecutor : public AbstractExecutor {
         throw IncompatibleTypeError(coltype2str(lhs_type), coltype2str(rhs_type));
     }
     
+    // 比较结果按运算符判定（OP_EQ/OP_NE/...）；未知运算符抛异常
     bool eval_cond(int cmp, CompOp op) {
         switch (op) {
             case OP_EQ: return cmp == 0;

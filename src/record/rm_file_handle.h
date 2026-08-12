@@ -10,6 +10,17 @@ See the Mulan PSL v2 for more details. */
 
 #pragma once
 
+// ============================================================================
+// 文件头注释（2026 备赛注释工程：仅增加注释，未改动任何代码）
+// ----------------------------------------------------------------------------
+// 文件作用：数据文件页级句柄（RmFileHandle）。对单个 .rm 文件提供：
+//   RmPageHandle —— 页封装（页头：位图/空闲槽/下一条记录指针 + 槽位数据区）
+//   get_record / insert_record / delete_record / update_record —— 记录 CRUD
+//   scan_records —— 高效全表扫描（每页 fetch 一次批量回调）
+// 记录槽位用位图管理（Bitmap），页头记录 first_free_slot 加速分配。
+// 实现见 rm_file_handle.cpp。
+// ============================================================================
+
 #include <assert.h>
 
 #include <cstdint>
@@ -34,6 +45,7 @@ struct RmPageHandle {
     char *bitmap;               // page->data的第二部分，存储页面的bitmap，指针指向首地址，长度为file_hdr->bitmap_size
     char *slots;                // page->data的第三部分，存储表的记录，指针指向首地址，每个slot的长度为file_hdr->record_size
 
+    // 构造函数：由文件头与页指针定位页头/位图/槽位数据区三个区域
     RmPageHandle(const RmFileHdr *fhdr_, Page *page_) : file_hdr(fhdr_), page(page_) {
         page_hdr = reinterpret_cast<RmPageHdr *>(page->get_data() + page->OFFSET_PAGE_HDR);
         bitmap = page->get_data() + sizeof(RmPageHdr) + page->OFFSET_PAGE_HDR;
@@ -74,6 +86,7 @@ class RmFileHandle {
                static_cast<uint32_t>(rid.slot_no);
     }
 
+    // 判断 rid 是否为「待发布插入」（调用方须持 latch_；集合为空时 O(1) 短路）
     bool is_pending_nolock(const Rid &rid) const {
         return !pending_inserts_.empty() && pending_inserts_.count(pending_key(rid)) != 0;
     }
@@ -95,6 +108,7 @@ class RmFileHandle {
         std::shared_lock<WriterPreferredSharedMutex> guard(latch_);
         return file_hdr_;
     }
+    /** @return 文件句柄（fd） */
     int GetFd() { return fd_; }
     
     // 将文件头刷写到磁盘

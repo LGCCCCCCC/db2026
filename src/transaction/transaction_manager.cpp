@@ -8,6 +8,16 @@ EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
 MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 See the Mulan PSL v2 for more details. */
 
+// ============================================================================
+// 文件头注释（2026 备赛注释工程：仅增加注释，未改动任何代码）
+// ----------------------------------------------------------------------------
+// 文件作用：TransactionManager 实现。
+//   CheckpointBarrierGuard —— checkpoint 活跃事务 gate 的移动语义与 reset
+//     （解锁 + 释放 checkpoint 请求，见 transaction_manager.h 类上注释）
+//   begin/commit/abort —— 事务生命周期；MVCC 时间戳分配、活跃集合与水位维护
+//   write set / index write set —— 写集合登记与回滚时索引条目同步恢复
+// ============================================================================
+
 #include "transaction_manager.h"
 #include "record/rm_file_handle.h"
 #include "system/sm_manager.h"
@@ -18,12 +28,14 @@ See the Mulan PSL v2 for more details. */
 std::unordered_map<txn_id_t, Transaction *> TransactionManager::txn_map = {};
 
 // ===== checkpoint 活跃事务 gate（对齐 ）=====
+// 移动构造：接管独占锁与 manager 指针，原对象置空（避免重复释放）
 TransactionManager::CheckpointBarrierGuard::CheckpointBarrierGuard(
     CheckpointBarrierGuard &&other) noexcept
     : manager_(other.manager_), gate_(std::move(other.gate_)) {
     other.manager_ = nullptr;
 }
 
+// 移动赋值：先释放自身持有的锁（reset），再接管 other 的资源
 TransactionManager::CheckpointBarrierGuard &
 TransactionManager::CheckpointBarrierGuard::operator=(
     CheckpointBarrierGuard &&other) noexcept {
@@ -37,10 +49,13 @@ TransactionManager::CheckpointBarrierGuard::operator=(
     return *this;
 }
 
+// 析构：委托 reset() 释放独占锁并复位 checkpoint 请求
 TransactionManager::CheckpointBarrierGuard::~CheckpointBarrierGuard() {
     reset();
 }
 
+// reset：解锁 checkpoint gate 独占锁 → 复位 checkpoint 请求 → 置空 manager 指针。
+// 幂等（manager_ 为空时直接返回），保证 move 后源对象析构不产生副作用。
 void TransactionManager::CheckpointBarrierGuard::reset() noexcept {
     if (manager_ == nullptr) {
         return;
@@ -52,6 +67,10 @@ void TransactionManager::CheckpointBarrierGuard::reset() noexcept {
     manager_ = nullptr;
 }
 
+// 请求 checkpoint gate：先置位 checkpoint_requested_ 冻结新事务入场
+// （begin 的 acquire_checkpoint_shared_guard 会在此等待复位），再获取
+// checkpoint_gate_ 独占锁 —— 此时存量事务已全部排空，返回的 guard 析构
+// 时自动解锁 + 复位请求。取锁失败（异常）时回滚请求标志。
 TransactionManager::CheckpointBarrierGuard
 TransactionManager::request_checkpoint_gate() {
     {
@@ -70,6 +89,7 @@ TransactionManager::request_checkpoint_gate() {
     }
 }
 
+// 复位 checkpoint 请求标志并唤醒所有等待入场/等待复位的线程
 void TransactionManager::release_checkpoint_request() noexcept {
     {
         std::lock_guard<std::mutex> request_lock(checkpoint_request_latch_);
@@ -78,6 +98,9 @@ void TransactionManager::release_checkpoint_request() noexcept {
     checkpoint_request_cv_.notify_all();
 }
 
+// 事务 begin 入场：等待 checkpoint_requested_ 复位（未处于冻结期）后
+// 获取 checkpoint_gate_ 共享锁；checkpoint 请求置位时在此阻塞，保证
+// "存量事务排空 → checkpoint 取独占锁"期间无新事务挤入。
 std::shared_lock<std::shared_mutex>
 TransactionManager::acquire_checkpoint_shared_guard() {
     std::unique_lock<std::mutex> request_lock(checkpoint_request_latch_);

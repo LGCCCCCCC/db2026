@@ -9,6 +9,17 @@ MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 See the Mulan PSL v2 for more details. */
 
 #pragma once
+// ============================================================================
+// 文件头注释（2026 备赛注释工程：仅增加注释，未改动任何代码）
+// ----------------------------------------------------------------------------
+// 文件作用：缓冲池管理器（BufferPoolManager）。内存页缓存核心：
+//   fetch_page —— 按 PageId 取页（命中/缺页加载，加载即 pin）
+//   unpin_page —— 减 pin 计数并标记 dirty
+//   new_page / delete_page —— 分配/回收页
+//   驱逐策略接入 LRUReplacer；WAL 先行（脏页落盘前通知 LogManager）。
+//   本文件内含"B2-1 去整池锁"的分片页表 + per-frame 锁设计说明（见下）。
+// 实现见 buffer_pool_manager.cpp。
+// ============================================================================
 #include <fcntl.h>
 #include <unistd.h>
 
@@ -112,10 +123,13 @@ class BufferPoolManager {
     static void mark_dirty(Page* page) { page->is_dirty_ = true; }
 
    public: 
+    /** @brief 按 PageId 取页：命中即 pin；未命中则驱逐 victim 帧并从磁盘加载 */
     Page* fetch_page(PageId page_id);
 
+    /** @brief 取消固定：pin_count 减一，归零时加入 replacer 并可标记脏 */
     bool unpin_page(PageId page_id, bool is_dirty);
 
+    /** @brief 将目标页立即写回磁盘（WAL 先行：先刷该页对应日志段） */
     bool flush_page(PageId page_id);
 
     /**
@@ -127,21 +141,29 @@ class BufferPoolManager {
      */
     bool set_page_lsn(PageId page_id, lsn_t page_lsn);
 
+    /** @brief 分配一个新页：slow_path 串行化下取 victim 帧并分配新页号 */
     Page* new_page(PageId* page_id);
 
+    /** @brief 删除目标页：pin 归零则摘除映射并回收入空闲链表 */
     bool delete_page(PageId page_id);
 
+    /** @brief 将指定 fd 的所有脏页写回磁盘（逐分片收集候选，WAL 先行） */
     void flush_all_pages(int fd);
 
    private:
     // B2-1 分片路由辅助
+    /** @brief 计算 PageId 对应的分片下标（hash % 分片数） */
     size_t page_table_shard_for(const PageId &page_id) const;
 
+    /** @brief 获取 PageId 所在分片的页表引用 */
     std::unordered_map<PageId, frame_id_t, PageIdHash> &page_table_for(const PageId &page_id);
 
+    /** @brief 获取 PageId 所在分片的页表锁 */
     std::mutex &page_table_latch_for(const PageId &page_id);
 
+    /** @brief 获取 PageId 所在分片的加载锁（串行化同片 miss 页面加载） */
     std::mutex &page_load_latch_for(const PageId &page_id);
 
+    /** @brief 从 free_list 或 replacer 取一个可淘汰帧（B2-1） */
     bool find_victim_page(frame_id_t* frame_id);
 };

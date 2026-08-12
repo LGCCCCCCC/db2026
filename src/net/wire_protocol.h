@@ -94,6 +94,7 @@ enum class ResultKind : uint8_t {
 // ---------------------------------------------------------------------------
 // 大端整数读写工具
 // ---------------------------------------------------------------------------
+// 大端写入组：把无符号/有符号整数按 big-endian 追加到输出缓冲（协议所有多字节整数均大端）
 inline void put_u16(std::string &buf, uint16_t v) {
     buf.push_back(static_cast<char>((v >> 8) & 0xff));
     buf.push_back(static_cast<char>(v & 0xff));
@@ -120,6 +121,7 @@ inline void put_bytes(std::string &buf, const char *data, size_t len) {
     buf.append(data, len);
 }
 
+// 大端读取组：从内存指针解析 big-endian 整数（调用方需保证至少 n 字节可读）
 inline uint16_t get_u16(const char *p) {
     return static_cast<uint16_t>((static_cast<uint8_t>(p[0]) << 8) |
                                   static_cast<uint8_t>(p[1]));
@@ -152,17 +154,22 @@ struct ReadCursor {
     size_t size;
     size_t pos;
 
+    // 构造：绑定 payload 缓冲首址与长度
     ReadCursor(const char *d, size_t s) : data(d), size(s), pos(0) {}
 
+    // 剩余未读字节数
     size_t remaining() const { return size - pos; }
+    // 是否已读到末尾
     bool eof() const { return pos >= size; }
 
+    // 校验可读 n 字节，不足则抛协议错误
     void need(size_t n) const {
         if (pos + n > size) {
             throw std::runtime_error("wire: truncated payload");
         }
     }
 
+    // 读取 1/2/4 字节大端无符号数与 4 字节有符号数，游标前移
     uint8_t u8() {
         need(1);
         return static_cast<uint8_t>(data[pos++]);
@@ -197,6 +204,7 @@ struct ReadCursor {
 // ---------------------------------------------------------------------------
 // frame 头结构
 // ---------------------------------------------------------------------------
+// frame 头：payload 长度 + tag + flags + reserved（内存表示，与线上大端字节序无关）
 struct FrameHeader {
     uint32_t payload_bytes;
     uint8_t  tag;
@@ -204,6 +212,7 @@ struct FrameHeader {
     uint16_t reserved;
 };
 
+// 把 header 字段编码为线上 8 字节 frame 头（大端），追加到输出缓冲
 inline void encode_frame_header(std::string &buf, uint8_t tag, uint32_t payload_bytes,
                                 uint8_t flags = 0) {
     put_u32(buf, payload_bytes);
@@ -212,6 +221,7 @@ inline void encode_frame_header(std::string &buf, uint8_t tag, uint32_t payload_
     put_u16(buf, 0);   // reserved
 }
 
+// 从线上 8 字节解析 frame 头字段
 inline FrameHeader decode_frame_header(const char *p) {
     FrameHeader h;
     h.payload_bytes = get_u32(p);

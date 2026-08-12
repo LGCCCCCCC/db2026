@@ -10,6 +10,27 @@ See the Mulan PSL v2 for more details. */
 
 #pragma once
 
+// ============================================================================
+// 文件头注释（2026 线下功能题备赛专用，仅增加注释，未改动任何代码）
+// ----------------------------------------------------------------------------
+// 文件作用：Portal 层。把 Planner 生成的物理计划树转换为可执行的火山模型
+//           执行器树（convert_plan_executor），并驱动语句执行（portalRun /
+//           portalExec / portalEnd）。核心函数：
+//   convert_plan_executor —— Plan → Executor 递归转换（分派中心，L245 起）
+//        Projection → Filter → Scan(Seq/Index) → Join(INLJ/NLJ) → MultiSort/Sort
+//        → Aggregate → Union → Limit ...
+//
+// 涉及章节（《2026年线下功能题完整修改方案.md》第 X 章对应修改点）：
+//   第 1 章  外连接     —— NLJ 分支传 JoinType 给执行器（L275-283）
+//   第 2 章  DISTINCT   —— 注册 DistinctExecutor
+//   第 3 章  集合运算   —— 注册 SetOpExecutor
+//   第 6 章  OR         —— 注册 ConcatExecutor
+//   第 10 章 窗口函数   —— include + SortPlan 分支后注册 WindowExecutor（L288-290）
+//   第 11 章 SMJ        —— JoinPlan 分支按 tag 分派（use_index_join_ → SMJ → NLJ）
+//   第 12 章 Hash Join  —— include + JoinPlan 分支补 T_HashJoin 分派
+// 注意：新执行器是纯头文件，只需在本文件加一行 #include。
+// ============================================================================
+
 #include <cerrno>
 #include <cstring>
 #include <string>
@@ -34,6 +55,8 @@ See the Mulan PSL v2 for more details. */
 #include "common/common.h"
 #include "optimizer/plan_printer.h"
 
+// Portal 语句类别：区分单条 SELECT / 无 SELECT 的 DML / 多条语句 / 命令工具类 /
+// EXPLAIN，决定 run 阶段分发到 ql 的哪个执行入口
 typedef enum portalTag{
     PORTAL_Invalid_Query = 0,
     PORTAL_ONE_SELECT,
@@ -44,6 +67,7 @@ typedef enum portalTag{
 } portalTag;
 
 
+// Portal 语句包装：携带语句类别、输出列、可执行执行器树根与原始计划树
 struct PortalStmt {
     portalTag tag;
     
@@ -62,6 +86,7 @@ class Portal
     
 
    public:
+    // 构造：绑定系统目录管理器
     Portal(SmManager *sm_manager) : sm_manager_(sm_manager){}
     ~Portal(){}
 
@@ -243,6 +268,9 @@ class Portal
     void drop(){}
 
 
+    // Plan → Executor 递归转换（分派中心）：把逻辑计划树转换为火山模型执行器树。
+    // Projection → Filter → Scan(Seq/Index) → Join(INLJ/NLJ) → MultiSort/Sort →
+    // Aggregate(含索引 MIN/MAX/COUNT 改写) → Union → Limit。
     std::unique_ptr<AbstractExecutor> convert_plan_executor(std::shared_ptr<Plan> plan, Context *context)
     {
         if(auto x = std::dynamic_pointer_cast<ProjectionPlan>(plan)){

@@ -1,3 +1,13 @@
+// ============================================================================
+// 文件头注释（2026 备赛注释工程：仅增加注释，未改动任何代码）
+// ----------------------------------------------------------------------------
+// 文件作用：MVCC 版本管理器（MvccManager）。维护每条记录的多版本链
+//   （version_store_ / deleted_rids_ / dirty_rids_，按表名+页 64 分片消竞争），
+//   实现快照读可见性判定、first-committer-wins 写写冲突检测（WriteWriteConflict）、
+//   以及由 Watermark 支撑的活跃事务 min start_ts 版本回收水位（B3-2）。
+// 可见性规则与时间戳语义、B3-1 分片锁序详见下方模块说明。
+// ============================================================================
+
 /* MVCC 版本管理
  * 管理记录的多版本，支持快照读、写写冲突检测
  *
@@ -180,6 +190,7 @@ public:
         std::map<std::string, std::map<Rid, txn_id_t, RidCompare>> write_owners;
     };
 
+    // 构造函数：时间戳计数器从 1 开始（0 保留给"先于所有事务存在"的占位版本）
     MvccManager() : next_ts_(1) {}
 
     /** 设置最小活跃 start_ts 的 O(1) 提供者（Watermark::GetWatermark）。 */
@@ -281,6 +292,7 @@ public:
 
     // ========== 活跃事务管理 ==========
 
+    // 注册活跃事务（仅 ID；需带 start_ts 供 GC 水位计算时用 add_active_txn_with_ts）
     void add_active_txn(txn_id_t txn_id) {
         std::lock_guard<std::mutex> lock(latch_);
         if (active_txns_.insert(txn_id).second) {
@@ -297,6 +309,7 @@ public:
         txn_start_ts_[txn_id] = start_ts;
     }
 
+    // 移除活跃事务：同时清理其 start_ts 登记与 aborting 标记（commit/abort 结束路径调用）
     void remove_active_txn(txn_id_t txn_id) {
         std::lock_guard<std::mutex> lock(latch_);
         if (active_txns_.erase(txn_id) > 0) {
@@ -333,6 +346,7 @@ public:
         return min_ts;
     }
 
+    // 判断事务是否仍处于活跃状态（快速路径：活跃计数为 0 时直接否定，避免取锁）
     bool is_txn_active(txn_id_t txn_id) const {
         // 快速路径：无任何活跃事务时直接否定（避免取锁）
         if (active_txn_count_.load(std::memory_order_acquire) == 0) return false;
@@ -2354,6 +2368,7 @@ private:
 
 public:
 
+    // 薄封装：判断 (tab_name, rid) 对事务快照是否可见（= get_visible_version == 1）
     bool is_visible(const std::string& tab_name, const Rid& rid,
                    txn_id_t txn_id, timestamp_t start_ts,
                    const std::set<txn_id_t>& active_at_begin) {

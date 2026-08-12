@@ -10,6 +10,24 @@ See the Mulan PSL v2 for more details. */
 
 #pragma once
 
+// ============================================================================
+// 文件头注释（2026 备赛注释工程：仅增加注释，未改动任何代码）
+// ----------------------------------------------------------------------------
+// 文件作用：聚合执行器 v2（AggregateExecutor，GROUP BY 哈希聚合）。
+//   用 unordered_map<AggregateKey, AggregateValue> 按分组键累加，
+//   支持 COUNT/SUM/AVG/MAX/MIN 与 HAVING 过滤，输出分组结果。
+//
+// 核心元素：
+//   AggregateKey —— 分组键（group_bys 值列表，含相等比较）
+//   AggregateValue —— 分组累积值 + HAVING 中间值
+//   group_bys_ / agg_types_ —— 分组列偏移 / 聚合函数类型
+//
+// 执行流程（beginTuple）：遍历子执行器 → 提取分组键 → map 中累积 →
+//   evaluate 生成结果行（分组列 + 聚合列）→ 施加 HAVING 条件。
+// 涉及：第 2 章 DISTINCT（可组合）、第 10 章窗口函数（ROW_NUMBER 与聚合共用
+//   Value 表示，窗口列不新增聚合类型，见第 10 章方案）。
+// ============================================================================
+
 #include "execution_defs.h"
 #include "execution_manager.h"
 #include "executor_abstract.h"
@@ -143,6 +161,7 @@ public:
         return true;
     }
     
+    // 迭代器/容器接口：供外层遍历分组哈希表（beginTuple 施加 HAVING 过滤时用到）
     auto begin() { return hash_table_.begin(); }
     auto end() { return hash_table_.end(); }
     auto erase(const decltype(hash_table_)::iterator& it) { return hash_table_.erase(it); }
@@ -150,6 +169,7 @@ public:
     size_t size() const { return hash_table_.size(); }
     
 private:
+    // 比较聚合结果值与常量：INT/FLOAT 类型提升后按运算符判定（HAVING 过滤用）
     static bool cmp_cond(const Value& l_rec, const Value& r_rec, const Condition& cond) {
         Value l_copy = l_rec;
         Value r_copy = r_rec;
@@ -231,6 +251,9 @@ private:
     bool is_empty_table_{false};             // 是否为空表
 
 public:
+    // 构造：绑定子执行器，分四步收集元数据 —— ① 输入列（COUNT(*) 建虚拟 INT 列）、
+    // ② 输出列（COUNT 转 INT / AVG 转 FLOAT，offset 紧凑排列）、③ HAVING 列与聚合类型、
+    // ④ GROUP BY 列；同时抽取 HAVING 聚合类型初始化哈希表
     AggregateExecutorV2(std::unique_ptr<AbstractExecutor> prev,
                        const std::vector<TabCol>& sel_cols,
                        std::vector<AggType> agg_types,
@@ -304,6 +327,9 @@ public:
         context_ = context;
     }
     
+    // 开始迭代：Phase 1 遍历子执行器，逐行提取 GROUP BY 键/SELECT 聚合值/HAVING 值
+    // 并插入哈希表；Phase 2 施加 HAVING 过滤（不满足的组删除）；Phase 3 处理空表
+    // （无 GROUP BY 且无普通列时标记 is_empty_table_，输出默认聚合值）
     void beginTuple() override {
         prev_->beginTuple();
         
@@ -359,6 +385,7 @@ public:
         it_ = ht_.begin();
     }
     
+    // 推进到下一个分组；空表情况一次性消费后进入结束态
     void nextTuple() override {
         if (is_empty_table_) {
             is_empty_table_ = false;
@@ -369,6 +396,8 @@ public:
         }
     }
     
+    // 生成当前分组输出行：空表时按聚合类型返回默认值（COUNT=0/SUM=0/AVG=0/MAX·MIN 由
+    // 聚合器默认），否则先写 GROUP BY 列，再逐个 evaluate 聚合器写聚合列
     std::unique_ptr<RmRecord> Next() override {
         auto record = std::make_unique<RmRecord>(len_);
         
@@ -414,8 +443,10 @@ public:
         return record;
     }
     
+    // 当前行 RID（聚合器返回占位）
     Rid& rid() override { return rid_; }
     
+    // 迭代结束判断：空表只输出一行；正常按分组迭代位置
     bool is_end() const override {
         if (is_empty_table_) {
             return false;
@@ -423,10 +454,13 @@ public:
         return it_ == ht_.end();
     }
     
+    // 输出列元数据
     const std::vector<ColMeta>& cols() const override { return sel_cols_; }
     
+    // 输出元组长度
     size_t tupleLen() const override { return len_; }
     
+    // 执行器类型名
     std::string getType() override { return "AggregateExecutorV2"; }
     
 private:

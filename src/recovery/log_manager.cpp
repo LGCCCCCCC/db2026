@@ -8,6 +8,15 @@ EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
 MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 See the Mulan PSL v2 for more details. */
 
+// ============================================================================
+// 文件头注释（2026 备赛注释工程：仅增加注释，未改动任何代码）
+// ----------------------------------------------------------------------------
+// 文件作用：LogManager 实现。含组提交等待窗参数（RMDB_GROUP_COMMIT_WAIT_US /
+//   RMDB_GROUP_COMMIT_TARGET_WAITERS）、日志缓冲与 writer 刷盘线程、各类型
+//   日志记录的生成与持久化、崩溃恢复加载（initialize_after_recovery 对齐
+//   LSN 计数）与慢路径诊断（RMDB_SLOW_DIAG）。
+// ============================================================================
+
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
@@ -25,6 +34,7 @@ constexpr int kMaxConfiguredGroupCommitWaitUs = 10000;
 constexpr size_t kDefaultGroupCommitTargetWaiters = 8;
 constexpr size_t kMaxConfiguredGroupCommitTargetWaiters = 1024;
 
+// 读取组提交等待窗微秒数（环境变量 RMDB_GROUP_COMMIT_WAIT_US，非法值回退默认 100us）
 int GroupCommitMaxWaitUs() {
     static const int wait_us = [] {
         const char *raw = std::getenv("RMDB_GROUP_COMMIT_WAIT_US");
@@ -41,6 +51,7 @@ int GroupCommitMaxWaitUs() {
     return wait_us;
 }
 
+// 读取组提交目标等待人数（环境变量 RMDB_GROUP_COMMIT_TARGET_WAITERS，非法值回退默认 8）
 size_t GroupCommitTargetWaiters() {
     static const size_t target_waiters = [] {
         const char *raw = std::getenv("RMDB_GROUP_COMMIT_TARGET_WAITERS");
@@ -68,6 +79,7 @@ bool SlowDiagEnabled() {
 }
 }  // namespace
 
+// 构造函数：预分配双缓冲，启动专职 WAL 落盘线程（fdatasync 不再由提交线程执行）
 LogManager::LogManager(DiskManager *disk_manager) : disk_manager_(disk_manager) {
     pending_buffer_.reserve(LOG_BUFFER_SIZE);
     flush_buffer_.reserve(LOG_BUFFER_SIZE);
@@ -76,6 +88,7 @@ LogManager::LogManager(DiskManager *disk_manager) : disk_manager_(disk_manager) 
     writer_thread_ = std::thread([this] { writer_loop(); });
 }
 
+// 析构：先刷尽未落盘日志（兜底已提交事务的持久性），再置停止标记并 join writer 线程
 LogManager::~LogManager() {
     try {
         // 关库前把未落盘日志刷尽（已提交事务的持久性不依赖这里：COMMIT 应答前
@@ -304,6 +317,8 @@ void LogManager::writer_loop() noexcept {
     }
 }
 
+// 原子完成静态检查点的日志侧工作：锁内刷缓冲 → 记录 CHECKPOINT 写入前偏移 →
+// 追加 CHECKPOINT 记录，解锁后由后台 writer 写盘 + fdatasync（声明处详述）
 int LogManager::write_checkpoint_log() {
     std::unique_lock<std::mutex> lock(latch_);
 
@@ -378,6 +393,8 @@ void LogManager::flush_and_sync() {
     request_flush_and_wait(target_lsn, /*group_commit=*/true);
 }
 
+// 检查后台 writer 的 I/O 错误并重新抛出（调用方须已持有 latch_）；
+// writer 出错后所有追加/等待路径都必须失败，保证持久化语义不被静默破坏
 void LogManager::rethrow_writer_error_unlocked() const {
     if (flush_error_ != nullptr) {
         std::rethrow_exception(flush_error_);

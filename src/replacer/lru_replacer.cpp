@@ -8,10 +8,19 @@ EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
 MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 See the Mulan PSL v2 for more details. */
 
+// ============================================================================
+// 文件头注释（2026 备赛注释工程：仅增加注释，未改动任何代码）
+// ----------------------------------------------------------------------------
+// 文件作用：LRUReplacer 实现。victim 从链表尾取最久未用帧、pin 从链表移除
+//   （防淘汰）、unpin 移入链表首部（最近使用），全部操作持 latch_ 互斥保护。
+// ============================================================================
+
 #include "lru_replacer.h"
 
+// 构造函数：记录最大容量（与缓冲池帧数一致，容量约束由调用方保证）
 LRUReplacer::LRUReplacer(size_t num_pages) { max_size_ = num_pages; }
 
+// 析构：默认（链表/哈希随成员自动释放）
 LRUReplacer::~LRUReplacer() = default;  
 
 /**

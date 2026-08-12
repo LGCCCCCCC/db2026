@@ -10,6 +10,18 @@ See the Mulan PSL v2 for more details. */
 
 #pragma once
 
+// ============================================================================
+// 文件头注释（2026 备赛注释工程：仅增加注释，未改动任何代码）
+// ----------------------------------------------------------------------------
+// 文件作用：索引管理器（IxManager）。索引文件的创建/销毁/打开/关闭：
+//   get_index_name —— 由表名 + 列名生成 "<表>_<列>...".idx 索引文件名
+//   create_index   —— 计算 btree_order、写 IxFileHdr 到 0 页、初始化叶链头页(1)
+//                     与根页(2)，并回写 fd2pageno
+//   open_index     —— 打开索引文件并返回 IxIndexHandle（持缓冲池/磁盘指针）
+//   close_index    —— 序列化文件头 + 刷缓冲池后关闭文件
+// 被 sm_manager（建表 / 建索引 / 恢复）调用；实现为头文件内联。
+// ============================================================================
+
 #include <memory>
 #include <string>
 
@@ -23,9 +35,11 @@ class IxManager {
     BufferPoolManager *buffer_pool_manager_;
 
    public:
+    /** @brief 构造函数：绑定磁盘管理器与缓冲池管理器（索引文件 I/O 依赖） */
     IxManager(DiskManager *disk_manager, BufferPoolManager *buffer_pool_manager)
         : disk_manager_(disk_manager), buffer_pool_manager_(buffer_pool_manager) {}
 
+    /** @brief 由表文件名 + 列名列表生成索引文件名 "<表>_<列1>_<列2>...".idx */
     std::string get_index_name(const std::string &filename, const std::vector<std::string>& index_cols) {
         std::string index_name = filename;
         for(size_t i = 0; i < index_cols.size(); ++i) 
@@ -35,6 +49,7 @@ class IxManager {
         return index_name;
     }
 
+    /** @brief 由表文件名 + ColMeta 列表生成索引文件名（重载：直接取列名） */
     std::string get_index_name(const std::string &filename, const std::vector<ColMeta>& index_cols) {
         std::string index_name = filename;
         for(size_t i = 0; i < index_cols.size(); ++i) 
@@ -44,16 +59,24 @@ class IxManager {
         return index_name;
     }
 
+    /** @brief 判断索引文件是否存在（ColMeta 版本） */
     bool exists(const std::string &filename, const std::vector<ColMeta>& index_cols) {
         auto ix_name = get_index_name(filename, index_cols);
         return disk_manager_->is_file(ix_name);
     }
 
+    /** @brief 判断索引文件是否存在（列名列表版本） */
     bool exists(const std::string &filename, const std::vector<std::string>& index_cols) {
         auto ix_name = get_index_name(filename, index_cols);
         return disk_manager_->is_file(ix_name);
     }
 
+    /**
+     * @brief 创建索引文件：生成文件名 → 创建/打开文件 → 计算 btree_order
+     * （页内 (页头 + (键+rid)*(n+1)) 容量的 n 最大值）→ 写文件头(0 页)、
+     * 叶链头(1 页)、根叶(2 页) → 回写 fd2pageno 后关闭文件。
+     * 首/尾叶指针初始均指向根页（空树状态），插入时再扩展。
+     */
     void create_index(const std::string &filename, const std::vector<ColMeta>& index_cols) {
         std::string ix_name = get_index_name(filename, index_cols);
         // Create index file
@@ -133,11 +156,13 @@ class IxManager {
         disk_manager_->close_file(fd);
     }
 
+    /** @brief 销毁索引文件（ColMeta 版本） */
     void destroy_index(const std::string &filename, const std::vector<ColMeta>& index_cols) {
         std::string ix_name = get_index_name(filename, index_cols);
         disk_manager_->destroy_file(ix_name);
     }
 
+    /** @brief 销毁索引文件（列名列表版本） */
     void destroy_index(const std::string &filename, const std::vector<std::string>& index_cols) {
         std::string ix_name = get_index_name(filename, index_cols);
         disk_manager_->destroy_file(ix_name);
@@ -156,6 +181,7 @@ class IxManager {
         return std::make_unique<IxIndexHandle>(disk_manager_, buffer_pool_manager_, fd);
     }
 
+    /** @brief 关闭索引：序列化文件头写回 0 页 → 刷新该文件全部缓冲页 → 关闭文件描述符 */
     void close_index(const IxIndexHandle *ih) {
         char* data = new char[ih->file_hdr_->tot_len_];
         ih->file_hdr_->serialize(data);

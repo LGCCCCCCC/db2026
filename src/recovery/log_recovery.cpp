@@ -8,6 +8,15 @@ EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
 MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 See the Mulan PSL v2 for more details. */
 
+// ============================================================================
+// 文件头注释（2026 备赛注释工程：仅增加注释，未改动任何代码）
+// ----------------------------------------------------------------------------
+// 文件作用：恢复逻辑实现（analyze / redo / undo 三阶段）。恢复期间同步维护
+//   索引（insert_into_indexes：insert_entry 幂等安全重放，避免恢复后全量重建）；
+//   is_record_safe —— 检查 rid 对应 slot 是否有记录（正确处理 unpin，防批量
+//   调用耗尽缓冲池 pin 槽位）；checkpoint 元数据文件（CHECKPOINT_META_NAME）。
+// ============================================================================
+
 #include "log_recovery.h"
 #include <algorithm>
 #include <chrono>
@@ -426,6 +435,7 @@ void RecoveryManager::load_log_into_memory(int start_offset) {
     }
 }
 
+// 返回内存日志镜像中文件偏移 offset 处的日志起始指针；越界（不足 need_bytes）返回 nullptr
 const char* RecoveryManager::log_at(int offset, int need_bytes) const {
     if (offset < image_base_) return nullptr;
     size_t rel = static_cast<size_t>(offset - image_base_);
@@ -820,6 +830,8 @@ void RecoveryManager::redo() {
 // undo 阶段
 // ============================================================
 
+// 从全量 WAL 收集已提交事务的 (rid → 最后一条已提交操作偏移/值镜像) 与
+// 已提交 INSERT 的索引键 → rid 映射（供 undo 三分支的 slot 归属保护与 final 收敛）
 void RecoveryManager::collect_committed_maps() {
     // slot 归属保护映射 latest_committed_offsets_ 必须覆盖【整个 WAL】（含 checkpoint
     // 前），而不能只覆盖 redo 重放范围（checkpoint 后）。
@@ -935,6 +947,8 @@ void RecoveryManager::collect_committed_maps() {
 // undo 阶段
 // ============================================================
 
+// 撤销单条数据日志记录（redo 内联撤销 ABORT 事务与 undo 阶段逆序回放共用）：
+// 按日志时间序 + 值镜像判定 slot 归属，保护已提交写入不被误回滚
 void RecoveryManager::undo_log_record(int offset) {
     // 撤销单条数据记录（redo 内联撤销 ABORT 事务与 undo 阶段逆序回放共用）。
     // 使用 latest_committed_offsets_（redo() 开头从全量 WAL 收集，覆盖 checkpoint 前）
@@ -1329,6 +1343,8 @@ void RecoveryManager::repair_index_candidates() {
               << std::endl;
 }
 
+// 单候选行索引收敛：活行 → 确保其索引项；死行 → 清理悬挂项并把同键索引项
+// 交还给同 key 的已提交行（失败可重新入队候选，由 repair_index_candidates 多轮重试）
 void RecoveryManager::reconcile_current_indexes(
     const std::string& tab_name, const Rid& rid,
     const std::vector<std::vector<char>>& stale_images) {

@@ -2,6 +2,25 @@
 RMDB is licensed under Mulan PSL v2. */
 
 #pragma once
+// ============================================================================
+// 文件头注释（2026 备赛注释工程：仅增加注释，未改动任何代码）
+// ----------------------------------------------------------------------------
+// 文件作用：索引嵌套循环连接（INLJ）。右表（内表）连接列有索引时，
+//   对外表每行提取连接键值，通过索引 O(log N) 定位右表匹配行，
+//   复杂度 O(|L|·log|R|)（优于 NLJ 的 O(|L|·|R|)）。
+//
+// 核心成员：
+//   left_ / right_tab_name_ —— 外表执行器 / 内表表名
+//   join_conds_ / right_conds_ —— 连接等值条件 / 右表下推条件
+//   right_ih_ / index_meta_ / index_col_names_ —— 右表索引句柄/元数据/索引列
+//   right_fh_ —— 右表数据文件句柄
+//
+// 执行流程（beginTuple）：左表取一行 → 从 join_conds_ 提取键值 →
+//   right_ih_->get_value 索引定位 → 沿叶节点扫描收集匹配行 → 施加
+//   right_conds_ 残余过滤 → 拼接输出（左列+右列，右列 offset 加左行长）。
+// 涉及：第 1 章外连接（右表有索引时外连接也会被 check_index_join 劫持到本
+//   执行器，需按第 1 章方案在 planner 拦截）、第 4 章 LIKE。
+// ============================================================================
 #include <limits>
 #include <cstring>
 
@@ -48,6 +67,8 @@ class IndexNestedLoopJoinExecutor : public AbstractExecutor {
     size_t right_match_idx_;
 
    public:
+    // 构造：绑定外表执行器/右表名/索引列/连接条件/右表下推条件；
+    // 解析右表元数据、索引句柄，拼接输出列（右列 offset 前移左表元组长）
     IndexNestedLoopJoinExecutor(std::unique_ptr<AbstractExecutor> left,
                                 SmManager *sm_manager,
                                 std::string right_tab_name,
@@ -87,6 +108,7 @@ class IndexNestedLoopJoinExecutor : public AbstractExecutor {
         cols_.insert(cols_.end(), rc.begin(), rc.end());
     }
 
+    // 开始迭代：左表取首行 → 索引查找右表匹配；左行无匹配则继续推进直到找到
     void beginTuple() override {
         is_end_ = false;
         right_matches_.clear();
@@ -114,6 +136,7 @@ class IndexNestedLoopJoinExecutor : public AbstractExecutor {
         }
     }
 
+    // 推进：先耗尽当前左行的右表匹配，再移动到下一左行查找新匹配
     void nextTuple() override {
         if (is_end_) return;
         
@@ -137,6 +160,7 @@ class IndexNestedLoopJoinExecutor : public AbstractExecutor {
         }
     }
 
+    // 返回当前匹配行（左列 + 右列拼接）
     std::unique_ptr<RmRecord> Next() override {
         if (is_end_) return nullptr;
         
@@ -149,10 +173,15 @@ class IndexNestedLoopJoinExecutor : public AbstractExecutor {
         return join_rec;
     }
     
+    // 迭代结束判断
     bool is_end() const override { return is_end_; }
+    // 输出元组长度 = 左表 + 右表
     size_t tupleLen() const override { return len_; }
+    // 输出列 = 左列 + 右列（右列已偏移）
     const std::vector<ColMeta> &cols() const override { return cols_; }
+    // 当前行 RID（连接器返回抽象占位）
     Rid &rid() override { return _abstract_rid; }
+    // 执行器类型名
     std::string getType() override { return "IndexNestedLoopJoinExecutor"; }
 
    private:

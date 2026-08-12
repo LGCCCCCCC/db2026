@@ -8,6 +8,18 @@ EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
 MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 See the Mulan PSL v2 for more details. */
 
+// ============================================================================
+// 文件头注释（2026 备赛注释工程：仅增加注释，未改动任何代码）
+// ----------------------------------------------------------------------------
+// 文件作用：B+ 树索引实现。
+//   节点操作 —— lower_bound / upper_bound / insert / erase（IxNodeHandle）
+//   索引操作 —— get_value / insert_entry / delete_entry / bulk_load（批量自底向上建树）
+//   导航维护 —— find_leaf_page_guard 两阶段定位（写路径收集祖先）、split /
+//               insert_into_parent、maintain_parent（叶首键变化上抛更新父分隔键）
+//   慢路径诊断 —— IdxSlowDiagEnabled / IdxSlowMs（RMDB_SLOW_DIAG=1 时打印
+//               单条索引语句超阈值 STALL，RMDB_IDX_SLOW_MS 默认 1000ms）
+// ============================================================================
+
 #include "ix_index_handle.h"
 
 #include <algorithm>
@@ -106,6 +118,11 @@ bool IxNodeHandle::has_high_key() const {
     return link != IX_NO_PAGE;
 }
 
+/**
+ * @brief 判断 key 是否属于本节点（false 表示应沿右链跳到右兄弟）
+ * 墓碑/空闲页恒返回 false；无 high key（最右叶）恒返回 true；
+ * 本节点最大 key 已越过 high key 视为分裂中间态，key 仍归本节点。
+ */
 bool IxNodeHandle::key_belongs_here(const char *key) const {
     if (is_tombstone() || is_free_page()) {
         return false;
@@ -121,6 +138,11 @@ bool IxNodeHandle::key_belongs_here(const char *key) const {
     return ix_compare(key, high_key(), file_hdr->col_types_, file_hdr->col_lens_) < 0;
 }
 
+/**
+ * @brief 调试断言：校验节点结构一致性（仅 NDEBUG 关闭时生效）
+ * 检查 file_hdr/page 非空、size 在 [0, max] 内、空闲页 size 为 0、
+ * 墓碑仅出现在叶且 size 为 0、右链/叶链指针合法且不自指。
+ */
 void IxNodeHandle::assert_valid() const {
 #ifndef NDEBUG
     assert(file_hdr != nullptr);
@@ -290,6 +312,12 @@ int IxNodeHandle::remove(const char *key) {
     return page_hdr->num_key;
 }
 
+/**
+ * @brief 打开索引文件句柄：读 0 页文件头反序列化为 file_hdr_。
+ * 关键：fd2pageno 为纯内存计数器，重启后归零，若从 0 开始分配页号会在崩溃恢复
+ * redo 分裂时复用既有 B+ 树节点页 → 树结构损坏。故分配起点取
+ * max(文件头 num_pages_, 物理文件页数)，保证新页永远落在既有树之外。
+ */
 IxIndexHandle::IxIndexHandle(DiskManager *disk_manager, BufferPoolManager *buffer_pool_manager, int fd)
     : disk_manager_(disk_manager), buffer_pool_manager_(buffer_pool_manager), fd_(fd) {
     // init file_hdr_
@@ -1041,10 +1069,12 @@ Iid IxIndexHandle::upper_bound_internal(const char *key) const {
     }
 }
 
+/** @brief 薄封装：返回第一个 >= key 的 Iid（内部实现见 lower_bound_internal） */
 Iid IxIndexHandle::lower_bound(const char *key) {
     return lower_bound_internal(key);
 }
 
+/** @brief 薄封装：返回第一个 > key 的 Iid（内部实现见 upper_bound_internal） */
 Iid IxIndexHandle::upper_bound(const char *key) {
     return upper_bound_internal(key);
 }
@@ -1183,10 +1213,12 @@ Iid IxIndexHandle::leaf_begin_internal() const {
     return Iid{.page_no = node->get_page_no(), .slot_no = 0};
 }
 
+/** @brief 薄封装：返回扫描结束位置（内部实现见 leaf_end_internal） */
 Iid IxIndexHandle::leaf_end() const {
     return leaf_end_internal();
 }
 
+/** @brief 薄封装：返回扫描起始位置（内部实现见 leaf_begin_internal） */
 Iid IxIndexHandle::leaf_begin() const {
     return leaf_begin_internal();
 }
@@ -1243,6 +1275,10 @@ IxNodeHandleGuard IxIndexHandle::create_node_guard(LatchMode latch_mode, bool fl
     return IxNodeHandleGuard(buffer_pool_manager_, file_hdr_, page, latch_mode);
 }
 
+/**
+ * @brief 持久化索引文件头（0 页）。每次分配新页（create_node_guard）后调用，
+ * 使崩溃恢复的页分配起点（构造函数 max(num_pages_, 物理页数)）保持正确。
+ */
 void IxIndexHandle::flush_file_hdr() {
     int len = file_hdr_->tot_len_;
     char* buf = new char[len];

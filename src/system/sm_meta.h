@@ -10,6 +10,17 @@ See the Mulan PSL v2 for more details. */
 
 #pragma once
 
+// ============================================================================
+// 文件头注释（2026 备赛注释工程：仅增加注释，未改动任何代码）
+// ----------------------------------------------------------------------------
+// 文件作用：系统目录元数据结构定义：
+//   ColMeta   —— 列元数据（表名/列名/类型/长度/记录内偏移，行内已有注释）
+//   IndexMeta —— 索引元数据（所属表/列集合/键长度/类型）
+//   TabMeta   —— 表元数据（列集合 + 索引集合 + 表名）
+// 由 SmManager 加载/持久化（meta 目录下），供 planner / 执行器查询。
+// 涉及章节：第 9 章视图（视图表可复用 TabMeta 或扩展新结构）。
+// ============================================================================
+
 #include <algorithm>
 #include <iostream>
 #include <map>
@@ -28,12 +39,14 @@ struct ColMeta {
     int offset;             // 字段位于记录中的偏移量
     bool index;             /** unused */
 
+    // 序列化：把列元数据按空格分隔写入流（持久化 meta 文件用）
     friend std::ostream &operator<<(std::ostream &os, const ColMeta &col) {
         // ColMeta中有各个基本类型的变量，然后调用重载的这些变量的操作符<<（具体实现逻辑在defs.h）
         return os << col.tab_name << ' ' << col.name << ' ' << col.type << ' ' << col.len << ' ' << col.offset << ' '
                   << col.index;
     }
 
+    // 反序列化：按空格分隔从流读取列元数据（open_db 加载 meta 用）
     friend std::istream &operator>>(std::istream &is, ColMeta &col) {
         return is >> col.tab_name >> col.name >> col.type >> col.len >> col.offset >> col.index;
     }
@@ -46,6 +59,7 @@ struct IndexMeta {
     int col_num;                    // 索引字段数量
     std::vector<ColMeta> cols;      // 索引包含的字段
 
+    // 序列化：索引名 + 键长 + 列数 + 逐列元数据写入流
     friend std::ostream &operator<<(std::ostream &os, const IndexMeta &index) {
         os << index.tab_name << " " << index.col_tot_len << " " << index.col_num;
         for(auto& col: index.cols) {
@@ -54,6 +68,7 @@ struct IndexMeta {
         return os;
     }
 
+    // 反序列化：从流读取索引名/键长/列数并逐列加载
     friend std::istream &operator>>(std::istream &is, IndexMeta &index) {
         is >> index.tab_name >> index.col_tot_len >> index.col_num;
         for(int i = 0; i < index.col_num; ++i) {
@@ -71,8 +86,10 @@ struct TabMeta {
     std::vector<ColMeta> cols;          // 表包含的字段
     std::vector<IndexMeta> indexes;     // 表上建立的索引
 
+    // 默认构造（空表元数据，供反序列化填充）
     TabMeta(){}
 
+    // 拷贝构造：复制表名与全部列元数据
     TabMeta(const TabMeta &other) {
         name = other.name;
         for(auto col : other.cols) cols.push_back(col);
@@ -124,6 +141,7 @@ struct TabMeta {
         return pos;
     }
 
+    // 序列化：表名 + 列数 + 逐列元数据 + 索引数 + 逐索引元数据（多行格式）
     friend std::ostream &operator<<(std::ostream &os, const TabMeta &tab) {
         os << tab.name << '\n' << tab.cols.size() << '\n';
         for (auto &col : tab.cols) {
@@ -136,6 +154,7 @@ struct TabMeta {
         return os;
     }
 
+    // 反序列化：从流读取表名/列数并逐列加载，再读索引数逐索引加载
     friend std::istream &operator>>(std::istream &is, TabMeta &tab) {
         size_t n;
         is >> tab.name >> n;
@@ -169,6 +188,7 @@ class DbMeta {
     /* 判断数据库中是否存在指定名称的表 */
     bool is_table(const std::string &tab_name) const { return tabs_.find(tab_name) != tabs_.end(); }
 
+    // 覆盖/插入指定表的元数据（表不存在则新建条目）
     void SetTabMeta(const std::string &tab_name, const TabMeta &meta) {
         tabs_[tab_name] = meta;
     }
@@ -183,7 +203,7 @@ class DbMeta {
         return pos->second;
     }
 
-    // 重载操作符 <<
+    // 序列化整个数据库元数据：库名 + 表数 + 逐表元数据（多行格式）
     friend std::ostream &operator<<(std::ostream &os, const DbMeta &db_meta) {
         os << db_meta.name_ << '\n' << db_meta.tabs_.size() << '\n';
         for (auto &entry : db_meta.tabs_) {
@@ -192,6 +212,7 @@ class DbMeta {
         return os;
     }
 
+    // 反序列化整个数据库元数据（open_db 加载 DB_META_NAME 用）
     friend std::istream &operator>>(std::istream &is, DbMeta &db_meta) {
         size_t n;
         is >> db_meta.name_ >> n;

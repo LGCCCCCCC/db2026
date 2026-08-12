@@ -10,6 +10,14 @@ See the Mulan PSL v2 for more details. */
 
 #pragma once
 
+// ============================================================================
+// 文件头注释（2026 备赛注释工程：仅增加注释，未改动任何代码）
+// ----------------------------------------------------------------------------
+// 文件作用：异常体系。ExceptionType 枚举（全部异常类型）+ Exception 基类
+//   （错误消息、打印与消息长度）+ 各派生异常（解析/语法/语义/索引/表文件/
+//   磁盘/网络/锁/死锁等），错误消息经 LOG 宏输出并被 portal 统一捕获。
+// ============================================================================
+
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -119,11 +127,13 @@ class Exception : public std::runtime_error {
 class NotImplementedException : public Exception {
  public:
   NotImplementedException() = delete;
+  // 未实现功能异常：以"Not implemented"类型输出错误消息
   explicit NotImplementedException(const std::string &msg) : Exception(ExceptionType::NOT_IMPLEMENTED, msg) {}
 };
 
 class ExecutionException : public Exception {
  public:
   ExecutionException() = delete;
+  // 执行期异常：以"Execution"类型输出错误消息（print=true 强制打印）
   explicit ExecutionException(const std::string &msg) : Exception(ExceptionType::EXECUTION, msg, true) {}
 };

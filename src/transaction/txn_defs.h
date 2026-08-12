@@ -10,6 +10,16 @@ See the Mulan PSL v2 for more details. */
 
 #pragma once
 
+// ============================================================================
+// 文件头注释（2026 备赛注释工程：仅增加注释，未改动任何代码）
+// ----------------------------------------------------------------------------
+// 文件作用：事务层基础定义：
+//   TransactionState —— 事务状态机（GROWING/SHRINKING/COMMITTED/ABORTED）
+//   IsolationLevel —— 隔离级别（含 MVCC/SER 判定辅助 is_mvcc_level / is_ssi_level）
+//   WType —— 写操作类型（INSERT_TUPLE/DELETE_TUPLE/UPDATE_TUPLE）
+//   WriteRecord —— 事务写操作记录（insert 只记 rid，delete/update 存旧值供回滚）
+// ============================================================================
+
 #include <atomic>
 #include <memory>
 
@@ -68,16 +78,20 @@ class WriteRecord {
 
     ~WriteRecord() = default;
 
+    /** @return 旧记录（DELETE/UPDATE 回滚时的 pre-image） */
     inline RmRecord &GetRecord() { return record_; }
 
     // 更新后记录（post-image）。仅 UPDATE_TUPLE 经 5 参构造填充；其他写类型为 null。
     inline RmRecord &GetPostRecord() { return *post_record_; }
     inline bool HasPostRecord() const { return post_record_ != nullptr; }
 
+    /** @return 本次写操作影响的堆记录位置 */
     inline Rid &GetRid() { return rid_; }
 
+    /** @return 写操作类型（INSERT_TUPLE / DELETE_TUPLE / UPDATE_TUPLE） */
     inline WType &GetWriteType() { return wtype_; }
 
+    /** @return 所属表名 */
     inline std::string &GetTableName() { return tab_name_; }
 
    private:
@@ -115,6 +129,7 @@ class LockDataId {
         type_ = type;
     }
 
+    /** @brief 编码为哈希用的 64 位整型（表锁用 fd；行锁按 类型|fd|page|slot 拼位） */
     inline int64_t Get() const {
         if (type_ == LockDataType::TABLE) {
             // fd_
@@ -126,6 +141,7 @@ class LockDataId {
         }
     }
 
+    /** @brief 判等：类型与 fd 相同，行锁还需 rid 相同 */
     bool operator==(const LockDataId &other) const {
         if (type_ != other.type_) return false;
         if (fd_ != other.fd_) return false;
@@ -160,11 +176,15 @@ class TransactionAbortException : public std::exception {
     AbortReason abort_reason_;
 
    public:
+    // 构造函数：记录被 abort 的事务 ID 与回滚原因
     explicit TransactionAbortException(txn_id_t txn_id, AbortReason abort_reason)
         : txn_id_(txn_id), abort_reason_(abort_reason) {}
 
+    /** @return 被回滚的事务 ID */
     txn_id_t get_transaction_id() { return txn_id_; }
+    /** @return 回滚原因枚举（写写冲突/唯一键冲突/SSI 危险结构等） */
     AbortReason GetAbortReason() { return abort_reason_; }
+    /** @brief 生成人类可读的回滚原因描述（rmdb.cpp 捕获后输出） */
     std::string GetInfo() {
         switch (abort_reason_) {
             case AbortReason::LOCK_ON_SHIRINKING: {

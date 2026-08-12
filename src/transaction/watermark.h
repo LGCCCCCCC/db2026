@@ -10,6 +10,15 @@ See the Mulan PSL v2 for more details. */
 
 #pragma once
 
+// ============================================================================
+// 文件头注释（2026 备赛注释工程：仅增加注释，未改动任何代码）
+// ----------------------------------------------------------------------------
+// 文件作用：水印（Watermark）。追踪所有活跃读时间戳，维护 GC 安全水位
+//   （= 最小活跃 start_ts，O(1) 查询）。无活跃事务时 GetWatermark() 返回
+//   INVALID_TS，支撑 MvccManager 的版本回收（B3-2，语义见类上注释）。
+// 实现见 watermark.cpp。
+// ============================================================================
+
 #include <mutex>
 #include <vector>
 
@@ -25,10 +34,13 @@ See the Mulan PSL v2 for more details. */
  */
 class Watermark {
 public:
+  // 构造函数：以当前提交前沿初始化水位（无活跃事务时水位 = commit_ts_）
   explicit Watermark(timestamp_t commit_ts) : commit_ts_(commit_ts), watermark_(commit_ts) {}
 
+  /** @brief 登记新活跃事务（begin 时调用）：插入其 start_ts 并更新最小水位 */
   void AddTxn(timestamp_t read_ts);
 
+  /** @brief 移除已结束事务（abort 时调用）：删除其 start_ts 并重算最小水位 */
   void RemoveTxn(timestamp_t read_ts);
 
   /** 调用者应在从水印中移除事务之前更新提交时间戳，以便我们能够正确跟踪水印。 */

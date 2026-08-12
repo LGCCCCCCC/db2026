@@ -10,6 +10,15 @@ See the Mulan PSL v2 for more details. */
 
 #pragma once
 
+// ============================================================================
+// 文件头注释（2026 备赛注释工程：仅增加注释，未改动任何代码）
+// ----------------------------------------------------------------------------
+// 文件作用：执行上下文（Context）。贯穿单条 SQL 执行的会话状态：
+//   锁管理器 / 日志管理器 / 当前事务 / 输出缓冲（data_send_ + offset_，供
+//   CLI 与 Wire Protocol 文本发送）、MVCC/SSI 管理器指针、会话隔离级别与
+//   ellipsis 截断标志。
+// ============================================================================
+
 #include "transaction/transaction.h"
 #include "transaction/concurrency/lock_manager.h"
 #include "recovery/log_manager.h"
@@ -25,6 +34,8 @@ static int const_offset = -1;
 
 class Context {
 public:
+    // 构造函数：绑定锁管理器/日志管理器/当前事务，初始化文本输出缓冲与
+    // 会话隔离级别（默认 REPEATABLE_READ）；mvcc/ssi 指针由执行入口后续设置
     Context (LockManager *lock_mgr, LogManager *log_mgr, 
             Transaction *txn, char *data_send = nullptr, int *offset = &const_offset)
         : lock_mgr_(lock_mgr), log_mgr_(log_mgr), txn_(txn),

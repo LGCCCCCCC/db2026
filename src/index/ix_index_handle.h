@@ -10,6 +10,20 @@ See the Mulan PSL v2 for more details. */
 
 #pragma once
 
+// ============================================================================
+// 文件头注释（2026 备赛注释工程：仅增加注释，未改动任何代码）
+// ----------------------------------------------------------------------------
+// 文件作用：B+ 树索引核心。含三个层次：
+//   IxNodeHandle     —— 单节点视图（页内 keys/rids 布局、二分查找、
+//                        insert/erase 键值对、high key / 右链 / 墓碑语义）
+//   IxNodeHandleGuard—— RAII 节点句柄（页级 latch + pin 生命周期，move-only；
+//                        reset() 顺序 = 解锁 → unpin，保证"锁持有期 ⊂ pin 持有期"）
+//   IxIndexHandle    —— 整棵 B+ 树句柄（根/叶链、insert_entry / delete_entry /
+//                        get_value / bulk_load / predecessor、lower/upper_bound，
+//                        树结构锁 root_latch_ + 页级 latch，写路径两阶段定位）
+// 配套定义见 ix_defs.h（文件头/页头/常量），扫描见 ix_scan.h。
+// ============================================================================
+
 #include <mutex>
 #include <shared_mutex>
 #include <utility>
@@ -27,6 +41,14 @@ enum class LatchMode { None = 0, Shared, Exclusive };
 
 static const bool binary_search = false;
 
+/**
+ * @brief 单列键值比较（int/float/string 三种类型按列类型分派）
+ * @param a 左键值原始字节
+ * @param b 右键值原始字节
+ * @param type 列类型（TYPE_INT / TYPE_FLOAT / TYPE_STRING）
+ * @param col_len 定长列长度（仅 string 用 memcmp 比较 col_len 字节）
+ * @return -1 / 0 / 1（a<b / a==b / a>b）
+ */
 inline int ix_compare(const char *a, const char *b, ColType type, int col_len) {
     switch (type) {
         case TYPE_INT: {
@@ -46,6 +68,14 @@ inline int ix_compare(const char *a, const char *b, ColType type, int col_len) {
     }
 }
 
+/**
+ * @brief 复合键值比较：逐列比较（与列定义顺序一致），首列不等即返回
+ * @param a 复合键原始字节（各列按 col_lens 连续拼接）
+ * @param b 同上
+ * @param col_types 各列类型
+ * @param col_lens 各列长度
+ * @return -1 / 0 / 1
+ */
 inline int ix_compare(const char* a, const char* b, const std::vector<ColType>& col_types, const std::vector<int>& col_lens) {
     int offset = 0;
     for(size_t i = 0; i < col_types.size(); ++i) {
@@ -72,61 +102,82 @@ class IxNodeHandle {
    public:
     IxNodeHandle() = default;
 
+    /** @brief 由文件头 + 页帧构造节点视图：从页内偏移映射 page_hdr/keys/rids 三段 */
     IxNodeHandle(const IxFileHdr *file_hdr_, Page *page_) : file_hdr(file_hdr_), page(page_) {
         page_hdr = reinterpret_cast<IxPageHdr *>(page->get_data());
         keys = page->get_data() + sizeof(IxPageHdr);
         rids = reinterpret_cast<Rid *>(keys + file_hdr->keys_size_);
     }
 
+    /** @brief 返回节点当前键值对数量 */
     int get_size() const { return page_hdr->num_key; }
 
+    /** @brief 设置节点键值对数量 */
     void set_size(int size) { page_hdr->num_key = size; }
 
     // B1b 语义：btree_order = 分裂触发阈值（节点 size 达到即分裂），
     // 物理槽位容量 = btree_order + 1（其中下标 btree_order 的槽位存放 high key）。
+    /** @brief 物理可容纳的键值对上限（= btree_order + 1，含 high key 槽位） */
     int get_physical_key_capacity() const { return file_hdr->btree_order_ + 1; }
 
+    /** @brief 键值对数量上限（达到即分裂） */
     int get_max_size() const { return file_hdr->btree_order_; }
 
+    /** @brief 键值对数量下限（合并阈值参考） */
     int get_min_size() const { return get_max_size() / 2; }
 
+    /** @brief 取第 i 个键的 int 值（仅 int 索引便利读取） */
     int key_at(int i) const { return *(int *)get_key(i); }
 
     /* 得到第i个孩子结点的page_no */
     page_id_t value_at(int i) const { return get_rid(i).page_no; }
 
+    /** @brief 返回节点所在页的页号 */
     page_id_t get_page_no() const { return page->get_page_id().page_no; }
 
+    /** @brief 返回节点所在页的 PageId */
     PageId get_page_id() const { return page->get_page_id(); }
 
+    /** @brief 返回叶链上右邻叶页号（仅叶节点有效） */
     page_id_t get_next_leaf() const { return page_hdr->next_leaf; }
 
     /* 右链：复用 next_leaf 字段。叶节点为右邻叶页号，内部节点为右邻兄弟页号 */
     page_id_t right_link() const { return page_hdr->next_leaf; }
 
+    /** @brief 返回叶链上左邻叶页号（仅叶节点有效） */
     page_id_t get_prev_leaf() const { return page_hdr->prev_leaf; }
 
+    /** @brief 返回父节点页号 */
     page_id_t get_parent_page_no() const { return page_hdr->parent; }
 
+    /** @brief 是否为叶节点 */
     bool is_leaf_page() const { return page_hdr->is_leaf; }
 
+    /** @brief 是否为根节点（无父指针） */
     bool is_root_page() const { return get_parent_page_no() == INVALID_PAGE_ID; }
 
+    /** @brief 是否为墓碑/排空叶（已从父摘除或等待回收，扫描需跳过） */
     bool is_tombstone() const {
         return page_hdr->next_free_page_no == IX_PAGE_TOMBSTONE ||
                page_hdr->next_free_page_no == IX_PAGE_DRAINING;
     }
 
+    /** @brief 是否处于排空（回收中）状态 */
     bool is_draining() const { return page_hdr->next_free_page_no == IX_PAGE_DRAINING; }
 
+    /** @brief 是否为空闲页（已回收，parent 字段置 IX_PAGE_FREE） */
     bool is_free_page() const { return page_hdr->parent == IX_PAGE_FREE; }
 
+    /** @brief 标记为墓碑（逻辑删除，扫描跳过） */
     void mark_tombstone() { page_hdr->next_free_page_no = IX_PAGE_TOMBSTONE; }
 
+    /** @brief 标记为排空中（回收过程状态） */
     void mark_draining() { page_hdr->next_free_page_no = IX_PAGE_DRAINING; }
 
+    /** @brief 清除墓碑标记，恢复正常可用状态 */
     void clear_tombstone() { page_hdr->next_free_page_no = IX_NO_PAGE; }
 
+    /** @brief 标记为空闲页并清空内容（next_free_page_no 接入空闲页链表） */
     void mark_free_page(page_id_t next_free_page_no) {
         page_hdr->next_free_page_no = next_free_page_no;
         page_hdr->parent = IX_PAGE_FREE;
@@ -136,14 +187,19 @@ class IxNodeHandle {
         page_hdr->next_leaf = IX_NO_PAGE;
     }
 
+    /** @brief 设置叶链右邻（仅叶节点） */
     void set_next_leaf(page_id_t page_no) { page_hdr->next_leaf = page_no; }
 
+    /** @brief 设置右链（叶节点为右邻叶，内部节点为右邻兄弟） */
     void set_right_link(page_id_t page_no) { page_hdr->next_leaf = page_no; }
 
+    /** @brief 设置叶链左邻（仅叶节点） */
     void set_prev_leaf(page_id_t page_no) { page_hdr->prev_leaf = page_no; }
 
+    /** @brief 设置父节点页号 */
     void set_parent_page_no(page_id_t parent) { page_hdr->parent = parent; }
 
+    /** @brief 返回第 key_idx 个键的原始字节指针 */
     char *get_key(int key_idx) const { return keys + key_idx * file_hdr->col_tot_len_; }
 
     // high key 槽位：物理容量为 btree_order+1，下标 get_max_size() = btree_order 天然存在
@@ -152,18 +208,33 @@ class IxNodeHandle {
         return get_key(get_max_size());
     }
 
+    /** @brief 返回第 rid_idx 个 rid（值拷贝） */
     Rid get_rid(int rid_idx) const { return rids[rid_idx]; }
 
+    /** @brief 返回第 rid_idx 个 rid 的指针（批量移动用） */
     Rid *get_rid_ptr(int rid_idx) const { return &rids[rid_idx]; }
 
+    /** @brief 写第 key_idx 个键 */
     void set_key(int key_idx, const char *key) { memcpy(keys + key_idx * file_hdr->col_tot_len_, key, file_hdr->col_tot_len_); }
 
+    /** @brief 写 high key（用于右链跳转的上界判断） */
     void set_high_key(const char *key) { memcpy(high_key(), key, file_hdr->col_tot_len_); }
 
+    /** @brief 写第 rid_idx 个 rid */
     void set_rid(int rid_idx, const Rid &rid) { rids[rid_idx] = rid; }
 
+    /**
+     * @brief 二分查找第一个 >= target 的键位置（[0, num_key)）
+     * @param target 目标键
+     * @return 槽位下标；全部小于 target 时返回 num_key
+     */
     int lower_bound(const char *target) const;
 
+    /**
+     * @brief 二分查找第一个 > target 的键位置
+     * @param target 目标键
+     * @return 槽位下标；全部 <= target 时返回 num_key
+     */
     int upper_bound(const char *target) const;
 
     // 是否有右链/right_link（决定 high key 是否有效）
@@ -172,10 +243,13 @@ class IxNodeHandle {
     // key 是否属于本节点（false 表示需沿右链跳到右兄弟）
     bool key_belongs_here(const char *key) const;
 
+    /** @brief 调试断言：校验节点结构一致性（仅 NDEBUG 关闭时生效） */
     void assert_valid() const;
 
+    /** @brief 按孩子首键查找孩子槽位下标（内部节点用，找不到返回 -1） */
     int find_child_by_first_key(const char *child_first_key) const;
 
+    /** @brief 按孩子页号查找孩子槽位下标（内部节点用，找不到返回 -1） */
     int find_child_index(page_id_t child_page_no) const {
         for (int rid_idx = 0; rid_idx < page_hdr->num_key; rid_idx++) {
             if (get_rid(rid_idx).page_no == child_page_no) {
@@ -185,19 +259,25 @@ class IxNodeHandle {
         return -1;
     }
 
+    /** @brief 在 pos 处插入 n 个连续键值对（pos 之后的数据后移） */
     void insert_pairs(int pos, const char *key, const Rid *rid, int n);
 
+    /** @brief 内部节点：返回 target 键应落入的孩子节点页号（upper_bound - 1） */
     page_id_t internal_lookup(const char *key) const;
 
+    /** @brief 叶节点精确查找：key 存在则写出 rid（value 可为空）并返回 true */
     bool leaf_lookup(const char *key, Rid *value);
 
+    /** @brief 插入单个键值对（键重复则不插入），返回插入后键值对数量 */
     int insert(const char *key, const Rid &value);
 
     // 用于在结点中的指定位置插入单个键值对
     void insert_pair(int pos, const char *key, const Rid &rid) { insert_pairs(pos, key, &rid, 1); }
 
+    /** @brief 删除 pos 处的单个键值对（pos 之后的数据前移） */
     void erase_pair(int pos);
 
+    /** @brief 删除指定 key 的键值对（不存在则不操作），返回删除后的键值对数量 */
     int remove(const char *key);
 };
 
@@ -207,19 +287,23 @@ class IxNodeHandleGuard {
    public:
     IxNodeHandleGuard() = default;
 
+    /** @brief 构造：绑定页并按其模式加 latch（None 仅 pin 不加锁） */
     IxNodeHandleGuard(BufferPoolManager *buffer_pool_manager, const IxFileHdr *file_hdr, Page *page,
                       LatchMode latch_mode = LatchMode::None)
         : buffer_pool_manager_(buffer_pool_manager), page_(page), node_(file_hdr, page) {
         latch(latch_mode);
     }
 
+    /** @brief 析构：自动解锁 + unpin（RAII） */
     ~IxNodeHandleGuard() { reset(); }
 
     IxNodeHandleGuard(const IxNodeHandleGuard &) = delete;
     IxNodeHandleGuard &operator=(const IxNodeHandleGuard &) = delete;
 
+    /** @brief 移动构造：接管对方资源并使其置空（move-only，防双份锁/unpin） */
     IxNodeHandleGuard(IxNodeHandleGuard &&other) noexcept { move_from(std::move(other)); }
 
+    /** @brief 移动赋值：先释放自身再接管对方资源 */
     IxNodeHandleGuard &operator=(IxNodeHandleGuard &&other) noexcept {
         if (this != &other) {
             reset();
@@ -228,33 +312,40 @@ class IxNodeHandleGuard {
         return *this;
     }
 
+    /** @brief 判空：guard 是否绑定有效页面 */
     explicit operator bool() const { return page_ != nullptr; }
 
+    /** @brief 访问节点视图（非 const） */
     IxNodeHandle *operator->() {
         assert(page_ != nullptr);
         return &node_;
     }
 
+    /** @brief 访问节点视图（const） */
     const IxNodeHandle *operator->() const {
         assert(page_ != nullptr);
         return &node_;
     }
 
+    /** @brief 获取节点视图引用（非 const） */
     IxNodeHandle &get() {
         assert(page_ != nullptr);
         return node_;
     }
 
+    /** @brief 获取节点视图引用（const） */
     const IxNodeHandle &get() const {
         assert(page_ != nullptr);
         return node_;
     }
 
+    /** @brief 标记页面脏（unpin 时带脏落盘） */
     void mark_dirty() {
         assert(page_ != nullptr);
         dirty_ = true;
     }
 
+    /** @brief 按当前 latch 模式解锁（None 空操作） */
     void unlock() {
         if (page_ == nullptr || latch_mode_ == LatchMode::None) {
             return;
@@ -267,13 +358,16 @@ class IxNodeHandleGuard {
         latch_mode_ = LatchMode::None;
     }
 
+    /** @brief 返回当前 latch 模式 */
     LatchMode latch_mode() const { return latch_mode_; }
 
+    /** @brief 返回绑定页的 PageId */
     PageId page_id() const {
         assert(page_ != nullptr);
         return page_->get_page_id();
     }
 
+    /** @brief 释放句柄：校验节点一致性 → 解锁 → unpin（带脏标记）→ 清空状态 */
     void reset() {
         if (page_ == nullptr) {
             return;
@@ -290,6 +384,7 @@ class IxNodeHandleGuard {
     }
 
    private:
+    /** @brief 按模式对页面加 latch（构造时调用） */
     void latch(LatchMode latch_mode) {
         assert(page_ != nullptr || latch_mode == LatchMode::None);
         if (latch_mode == LatchMode::Shared) {
@@ -300,6 +395,7 @@ class IxNodeHandleGuard {
         latch_mode_ = latch_mode;
     }
 
+    /** @brief 接管对方全部状态并清空对方（移动语义内部实现） */
     void move_from(IxNodeHandleGuard &&other) {
         buffer_pool_manager_ = other.buffer_pool_manager_;
         page_ = other.page_;
@@ -309,6 +405,7 @@ class IxNodeHandleGuard {
         other.clear();
     }
 
+    /** @brief 将所有成员置为默认值（防悬垂引用） */
     void clear() {
         buffer_pool_manager_ = nullptr;
         page_ = nullptr;
@@ -343,10 +440,12 @@ class IxIndexHandle {
     mutable std::shared_mutex root_latch_;
 
    public:
+    /** @brief 打开索引文件：读 0 页文件头并把页分配起点钳制到磁盘既有树范围（崩溃恢复安全，见 .cpp） */
     IxIndexHandle(DiskManager *disk_manager, BufferPoolManager *buffer_pool_manager, int fd);
 
     ~IxIndexHandle() { delete file_hdr_; }
 
+    /** @brief 返回索引文件描述符 */
     int GetFd() const { return fd_; }
 
     // 持久化索引文件头（page 0），记录 num_pages_ 等字段。
@@ -378,12 +477,16 @@ class IxIndexHandle {
     // （如 order 的 (o_w_id,o_d_id,o_c_id)）与一般场景依赖此语义。
     bool delete_entry(const char *key, const Rid &value, Transaction *transaction);
 
+    /** @brief 返回第一个 >= key 的 (页号, 槽位)（扫描起始点；无则 leaf_end()） */
     Iid lower_bound(const char *key);
 
+    /** @brief 返回第一个 > key 的 (页号, 槽位)（扫描终点；无则 leaf_end()） */
     Iid upper_bound(const char *key);
 
+    /** @brief 返回扫描结束位置（最后一个叶的末尾之后，IxScan 的 end_） */
     Iid leaf_end() const;
 
+    /** @brief 返回扫描起始位置（第一个非空叶的第一个槽位，IxScan 的 lower 用） */
     Iid leaf_begin() const;
 
    private:

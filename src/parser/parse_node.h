@@ -10,6 +10,15 @@ See the Mulan PSL v2 for more details. */
 
 #pragma once
 
+// ============================================================================
+// 文件头注释（2026 备赛注释工程：仅增加注释，未改动任何代码）
+// ----------------------------------------------------------------------------
+// 文件作用：语法树节点定义（AST）。TreeNode 基类 + 各语句节点（Help/ShowTables/
+//   TxnBegin/TxnCommit/TxnAbort/TxnRollback/CreateTable/DropTable/Insert/Delete/
+//   Update/Select 等）与表达式/子句节点（Value/Col/CompOp/BinaryOp/SetClause 等）。
+//   是 yacc 归约动作的目标产物，经 analyze 层绑定列元数据后供 planner 使用。
+// ============================================================================
+
 #include <vector>
 #include <string>
 #include <memory>

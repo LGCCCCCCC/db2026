@@ -1,3 +1,25 @@
+/* ============================================================================
+ * 文件头注释（2026 线下功能题备赛专用，仅增加注释，未改动任何产生式）
+ * ----------------------------------------------------------------------------
+ * 文件作用：Bison 语法分析器定义。定义 SQL 文法产生式，将 token 流解析为
+ *           AST（ast::xxx 节点），输出供 analyze 层语义分析使用。
+ *
+ * 涉及章节（《2026年线下功能题完整修改方案.md》第 X 章对应修改点）：
+ *   第 1 章  外连接     —— joinClause 产生式扩展（LEFT/RIGHT/FULL [OUTER] JOIN ... ON）
+ *   第 2 章  DISTINCT   —— SELECT [DISTINCT] 语法
+ *   第 3 章  集合运算   —— INTERSECT / EXCEPT 产生式
+ *   第 4/5 章 LIKE / IS NULL —— whereClause 谓词产生式扩展
+ *   第 6 章  OR         —— OR 逻辑表达式产生式
+ *   第 7 章  标量子查询 —— 表达式中的子查询产生式
+ *   第 8 章  EXISTS/IN  —— EXISTS / IN 产生式
+ *   第 9 章  视图       —— CREATE VIEW / DROP VIEW 产生式
+ *   第 10 章 窗口函数   —— OVER(...) 窗口子句产生式
+ *   第 12 章 Hash Join  —— %token ENABLE_HASHJOIN + set_knob_type 分支
+ *
+ * 关键修改位置：%token 声明区（L24-29）、%type 声明区、stmt/dml/selectStmt
+ *               及 set_knob_type（L924）等产生式区。
+ * 注意：修改后直接 make 即可（CMake bison_target 自动重新生成 yacc.tab.cpp/h）。
+ * ========================================================================== */
 %{
 #include "ast.h"
 #include "yacc.tab.h"
@@ -6,6 +28,7 @@
 
 int yylex(YYSTYPE *yylval, YYLTYPE *yylloc);
 
+// 语法错误回调（Bison 在无法归约时调用）：带位置（行/列）与错误信息输出到 stderr
 void yyerror(YYLTYPE *locp, const char* s) {
     std::cerr << "Parser Error at line " << locp->first_line << " column " << locp->first_column << ": " << s << std::endl;
 }

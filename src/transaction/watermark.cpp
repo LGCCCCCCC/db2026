@@ -8,11 +8,20 @@ EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
 MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 See the Mulan PSL v2 for more details. */
 
+// ============================================================================
+// 文件头注释（2026 备赛注释工程：仅增加注释，未改动任何代码）
+// ----------------------------------------------------------------------------
+// 文件作用：Watermark 实现。AddTxn/RemoveTxn 维护活跃读集合并重算水位，
+//   UpdateCommitTs 单调推进提交前沿（取 max 防并发结束顺序导致的回退），
+//   FinishTxn 在临界区内推进前沿并移除已结束事务。
+// ============================================================================
+
 #include "transaction/watermark.h"
 
 #include <algorithm>
 
 
+// 登记新活跃事务：追加 start_ts 到活跃读集合；若为第一个或小于当前水位则下推水位
 auto Watermark::AddTxn(timestamp_t read_ts) -> void {
     std::lock_guard<std::mutex> guard(latch_);
     current_reads_.push_back(read_ts);
@@ -21,6 +30,8 @@ auto Watermark::AddTxn(timestamp_t read_ts) -> void {
     }
 }
 
+// 移除已结束事务：从活跃读集合中删除（与末尾元素交换后弹出），
+// 随后重算水位 —— 集合空时回退提交前沿 commit_ts_，否则取剩余最小值
 auto Watermark::RemoveTxn(timestamp_t read_ts) -> void {
     std::lock_guard<std::mutex> guard(latch_);
     auto iter = std::find(current_reads_.begin(), current_reads_.end(), read_ts);

@@ -8,6 +8,13 @@ EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
 MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 See the Mulan PSL v2 for more details. */
 
+// ============================================================================
+// 文件头注释（2026 备赛注释工程：仅增加注释，未改动任何代码）
+// ----------------------------------------------------------------------------
+// 文件作用：RmScan 全表扫描迭代器实现。构造函数把 rid 初始化到第一个记录页
+//   （RM_FIRST_RECORD_PAGE）的槽位 -1，随后 next() 逐槽查找有效位。
+// ============================================================================
+
 #include "rm_scan.h"
 #include "rm_file_handle.h"
 

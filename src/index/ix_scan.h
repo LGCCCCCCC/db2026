@@ -10,6 +10,19 @@ See the Mulan PSL v2 for more details. */
 
 #pragma once
 
+// ============================================================================
+// 文件头注释（2026 备赛注释工程：仅增加注释，未改动任何代码）
+// ----------------------------------------------------------------------------
+// 文件作用：索引扫描迭代器。
+//   IxScan        —— 正序遍历叶子结点 [lower, upper)。扫描全程持当前叶的页级
+//                     Shared latch（跨 next() 保持），沿右链（next_leaf）推进，
+//                     next() 读取的 next 指针在持锁下恒稳定；空叶/墓碑防御性跳过。
+//   IxReverseScan —— 逆序遍历 [lower, upper)，沿 prev_leaf 链推进，供
+//                     ORDER BY DESC + LIMIT 下推（复用索引有序性）。
+// 两者均实现 RecScan 接口，供 IndexScan / INLJ / 索引聚合执行器使用；
+// 跨叶锁序（至多持一个叶的 Shared latch，先 reset 再 fetch）详见 IxScan 类上注释。
+// ============================================================================
+
 #include <string>
 
 #include "ix_defs.h"
@@ -51,10 +64,13 @@ class IxScan : public RecScan {
     IxScan(const IxScan &) = delete;
     IxScan &operator=(const IxScan &) = delete;
 
+    /** @brief 推进到下一个键值对（叶满则沿右链进下一叶并跳过墓碑/空叶，末端钳制 end_） */
     void next() override;
 
+    /** @brief 扫描是否结束（iid_ 与 end_ 精确相等） */
     bool is_end() const override { return iid_ == end_; }
 
+    /** @brief 返回当前键值对对应的堆记录 Rid */
     Rid rid() const override;
 
     // 读取当前 iid 处的复合索引键（col_tot_len 字节）到 out。
@@ -94,11 +110,15 @@ class IxReverseScan : public RecScan {
     IxReverseScan(const IxReverseScan &) = delete;
     IxReverseScan &operator=(const IxReverseScan &) = delete;
 
+    /** @brief 推进到前一个键值对（槽 0 则沿 prev_leaf 链回跳，越界置 end_） */
     void next() override;
 
+    /** @brief 扫描是否结束（逆序已越过 begin_） */
     bool is_end() const override { return end_; }
 
+    /** @brief 返回当前键值对对应的堆记录 Rid */
     Rid rid() const override;
 
+    /** @brief 返回当前 Iid（调试/边界判断用） */
     const Iid &iid() const { return iid_; }
 };

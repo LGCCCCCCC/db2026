@@ -10,6 +10,17 @@ See the Mulan PSL v2 for more details. */
 
 #pragma once
 
+// ============================================================================
+// 文件头注释（2026 线下功能题备赛专用，仅增加注释，未改动任何代码）
+// ----------------------------------------------------------------------------
+// 文件作用：过滤执行器（Filter）。对子执行器输出逐行施加 WHERE 条件，不满足则跳过。
+//   Filter 不改变通过行的 NULL 状态，直接转发子执行器的 null_flags()（第 0.3.4 节）。
+//
+// 涉及章节（《2026年线下功能题完整修改方案.md》）：
+//   第 0.3.4 节 —— 新增 null_flags() 直接转发（return prev_->null_flags()）
+//   第 4 章 LIKE / 第 5 章 IS NULL —— 条件求值支持
+// ============================================================================
+
 #include "execution_defs.h"
 #include "execution_manager.h"
 #include "executor_abstract.h"
@@ -27,6 +38,7 @@ class FilterExecutor : public AbstractExecutor {
     std::unique_ptr<RmRecord> current_rec_;  // 缓存当前满足条件的记录
 
    public:
+    // 构造：绑定子执行器与过滤条件，继承子执行器输出列/元组长
     FilterExecutor(std::unique_ptr<AbstractExecutor> prev, std::vector<Condition> conds) {
         prev_ = std::move(prev);
         conds_ = std::move(conds);
@@ -37,6 +49,7 @@ class FilterExecutor : public AbstractExecutor {
         fed_conds_ = conds_;
     }
 
+    // 开始迭代：找到第一条满足全部条件的记录并缓存
     void beginTuple() override {
         prev_->beginTuple();
         current_rec_ = nullptr;
@@ -50,6 +63,7 @@ class FilterExecutor : public AbstractExecutor {
         }
     }
 
+    // 推进到下一条满足条件的记录
     void nextTuple() override {
         assert(!is_end());
         current_rec_ = nullptr;
@@ -64,27 +78,33 @@ class FilterExecutor : public AbstractExecutor {
         }
     }
 
+    // 返回当前缓存的满足条件记录（move 语义，取出后缓存置空）
     std::unique_ptr<RmRecord> Next() override {
         assert(!is_end());
         // 返回已缓存的记录，并重置缓存（与 SeqScan 保持一致的 move 语义）
         return std::move(current_rec_);
     }
 
+    // 当前行 RID 透传子执行器
     Rid &rid() override { return prev_->rid(); }
 
+    // 输出列 = 子执行器输出列（过滤不改变列结构）
     const std::vector<ColMeta> &cols() const override {
         return cols_;
     }
 
+    // 迭代结束 = 子执行器迭代结束
     bool is_end() const override { 
         return prev_->is_end(); 
     }
 
+    // 输出元组长度 = 子执行器元组长度
     size_t tupleLen() const override { 
         return len_; 
     }
 
    private:
+    // 评估单条条件：解析 lhs/rhs 值，处理 INT/FLOAT 跨类型比较，按运算符判定
     static bool eval_cond(const std::vector<ColMeta> &rec_cols, const Condition &cond, const RmRecord *rec) {
         auto lhs_col = get_col(rec_cols, cond.lhs_col);
         char *lhs = rec->data + lhs_col->offset;
@@ -136,6 +156,7 @@ class FilterExecutor : public AbstractExecutor {
         }
     }
     
+    // 评估全部条件（AND 语义）：任一条件不满足即返回 false
     static bool eval_conds(const std::vector<ColMeta> &rec_cols, const std::vector<Condition> &conds, const RmRecord *rec) {
         for (const auto &cond : conds) {
             if (!eval_cond(rec_cols, cond, rec)) {
@@ -145,6 +166,7 @@ class FilterExecutor : public AbstractExecutor {
         return true;
     }
 
+    // 在列元数据中按 TabCol 查找列（tab_name 为空时只按列名匹配），未找到抛 ColumnNotFoundError
     static std::vector<ColMeta>::const_iterator get_col(const std::vector<ColMeta> &rec_cols, const TabCol &target) {
         auto pos = std::find_if(rec_cols.begin(), rec_cols.end(), [&](const ColMeta &col) {
             return col.name == target.col_name &&

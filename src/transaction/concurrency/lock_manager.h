@@ -26,6 +26,7 @@ class LockManager {
     /* 事务的加锁申请 */
     class LockRequest {
     public:
+        // 构造：记录申请事务与锁模式，初始未授予
         LockRequest(txn_id_t txn_id, LockMode lock_mode)
             : txn_id_(txn_id), lock_mode_(lock_mode), granted_(false) {}
 
@@ -43,12 +44,15 @@ class LockManager {
     };
 
 public:
+    // 默认构造/析构：锁表为空
     LockManager() {}
 
     ~LockManager() {}
 
+    /** @brief 申请行级共享锁（S）：无排他冲突直接授予；有冲突按 wait-die 死锁预防 */
     bool lock_shared_on_record(Transaction* txn, const Rid& rid, int tab_fd);
 
+    /** @brief 申请行级排他锁（X）：任何其他事务持锁即冲突；按 wait-die 死锁预防 */
     bool lock_exclusive_on_record(Transaction* txn, const Rid& rid, int tab_fd);
 
     // No-Wait 版行排他锁：冲突时立即返回 false（不阻塞、不抛异常），调用方负责
@@ -62,14 +66,19 @@ public:
     // 返回 false，调用方按原语义 abort。参数经 RMDB_LOCK_RETRIES / RMDB_LOCK_RETRY_US 调节。
     bool lock_exclusive_on_record_nowait_retry(Transaction* txn, const Rid& rid, int tab_fd);
 
+    /** @brief 申请表级共享锁（S）：与 X/IX/SIX 冲突；按 wait-die 死锁预防 */
     bool lock_shared_on_table(Transaction* txn, int tab_fd);
 
+    /** @brief 申请表级排他锁（X）：任何其他事务持锁即冲突；按 wait-die 死锁预防 */
     bool lock_exclusive_on_table(Transaction* txn, int tab_fd);
 
+    /** @brief 申请表级意向共享锁（IS）：与 X/SIX 冲突 */
     bool lock_IS_on_table(Transaction* txn, int tab_fd);
 
+    /** @brief 申请表级意向排他锁（IX）：与 S/X/SIX 冲突 */
     bool lock_IX_on_table(Transaction* txn, int tab_fd);
 
+    /** @brief 释放指定数据项上的锁，更新队列组模式并唤醒等待者，空队列则删除表项 */
     bool unlock(Transaction* txn, LockDataId lock_data_id);
 
 private:

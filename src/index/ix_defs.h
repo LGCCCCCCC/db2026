@@ -10,6 +10,18 @@ See the Mulan PSL v2 for more details. */
 
 #pragma once
 
+// ============================================================================
+// 文件头注释（2026 备赛注释工程：仅增加注释，未改动任何代码）
+// ----------------------------------------------------------------------------
+// 文件作用：B+ 树索引的基础定义：
+//   常量 —— IX_NO_PAGE / 墓碑 / 空闲页标记 / 文件页布局（0 文件头、1 叶链头、
+//           2 根页、IX_INIT_NUM_PAGES=3 起分配新页）/ IX_MAX_COL_LEN
+//   IxFileHdr —— 索引文件头（root_page_、btree_order_、列类型/长度、
+//               first_leaf_/last_leaf_，含 serialize/deserialize 持久化）
+//   IxPageHdr —— 页头（parent、num_key、is_leaf、prev/next_leaf 叶链指针）
+//   Iid —— 索引定位符（页号 + 槽位，扫描游标）
+// ============================================================================
+
 #include <vector>
 
 #include "defs.h"
@@ -41,10 +53,22 @@ public:
     page_id_t last_leaf_;               // 尾叶节点对应的页号
     int tot_len_;                       // 记录结构体的整体长度
 
+    /** @brief 默认构造：仅清零 tot_len_ 与 col_num_（字段由上层后续填充） */
     IxFileHdr() {
         tot_len_ = col_num_ = 0;
     }
 
+    /**
+     * @brief 带参构造：按页布局参数初始化文件头（col_types_/col_lens_ 由调用方 push 填充）
+     * @param first_free_page_no 空闲页链表头
+     * @param num_pages 磁盘页总数
+     * @param root_page 根节点页号
+     * @param col_num 索引列数
+     * @param col_tot_len 复合键总长
+     * @param btree_order 每节点键值对上限
+     * @param keys_size keys 区字节数（=(btree_order+1)*col_tot_len）
+     * @param first_leaf / last_leaf 叶链首尾页号
+     */
     IxFileHdr(page_id_t first_free_page_no, int num_pages, page_id_t root_page, int col_num,
                 int col_tot_len, int btree_order, int keys_size, page_id_t first_leaf, page_id_t last_leaf)
                 : first_free_page_no_(first_free_page_no), num_pages_(num_pages), root_page_(root_page), col_num_(col_num),
@@ -52,12 +76,14 @@ public:
                     tot_len_ = 0;
                 } 
 
+    /** @brief 按固定字段 + 每列类型/长度重新计算文件头序列化总长 tot_len_ */
     void update_tot_len() {
         tot_len_ = 0;
         tot_len_ += sizeof(page_id_t) * 4 + sizeof(int) * 6;
         tot_len_ += sizeof(ColType) * col_num_ + sizeof(int) * col_num_;
     }
 
+    /** @brief 将文件头字段按固定布局序列化到 dest（偏移顺序与 deserialize 对称，尾部断言 offset == tot_len_） */
     void serialize(char* dest) {
         int offset = 0;
         memcpy(dest + offset, &tot_len_, sizeof(int));
@@ -91,6 +117,7 @@ public:
         assert(offset == tot_len_);
     }
 
+    /** @brief 从 src 按固定布局反序列化填充文件头（与 serialize 偏移对称，尾部断言 offset == tot_len_） */
     void deserialize(char* src) {
         int offset = 0;
         tot_len_ = *reinterpret_cast<const int*>(src + offset);
@@ -129,6 +156,10 @@ public:
     }
 };
 
+/**
+ * @brief B+ 树节点页头（位于页内 data 区开头，其后依次是 keys 区与 rids 区）
+ * next_free_page_no 复用为墓碑/空闲标记（-2 墓碑、-3 排空、-4 空闲，见文件头常量）。
+ */
 class IxPageHdr {
 public:
     page_id_t next_free_page_no;    // unused
@@ -139,12 +170,18 @@ public:
     page_id_t next_leaf;            // next leaf node's page_no, effective only when is_leaf is true
 };
 
+/**
+ * @brief 索引定位符（页号 + 槽位）：表示"第 page_no 页第 slot_no 个键值对"，
+ * 作为扫描游标（IxScan 的 iid_/end_）与 lower/upper_bound 的返回值。
+ */
 class Iid {
 public:
     int page_no;
     int slot_no;
 
+    /** @brief 两个 Iid 相等当且仅当页号与槽位均相等 */
     friend bool operator==(const Iid &x, const Iid &y) { return x.page_no == y.page_no && x.slot_no == y.slot_no; }
 
+    /** @brief 不等判定（== 取反） */
     friend bool operator!=(const Iid &x, const Iid &y) { return !(x == y); }
 };

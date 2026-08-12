@@ -9,6 +9,16 @@ MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 See the Mulan PSL v2 for more details. */
 
 #pragma once
+// ============================================================================
+// 文件头注释（2026 线下功能题备赛专用，仅增加注释，未改动任何代码）
+// ----------------------------------------------------------------------------
+// 文件作用：投影执行器（Projection）。按 sel_idxs_ 从输入行抽取列组成输出行，
+//   并处理 AS 别名（输出列名）。
+//
+// 涉及章节（《2026年线下功能题完整修改方案.md》）：
+//   第 0.3.1 节 —— 新增 null_flags() 重映射：输出列 i ← 输入列 sel_idxs_[i]
+//                 的 NULL 标记透传（外连接/空集聚合输出的必经链路）
+// ============================================================================
 #include "execution_defs.h"
 #include "execution_manager.h"
 #include "executor_abstract.h"
@@ -24,6 +34,8 @@ class ProjectionExecutor : public AbstractExecutor {
     std::unique_ptr<RmRecord> current_proj_rec_;    // 缓存当前投影后的记录
 
    public:
+    // 构造：绑定子执行器与投影列；在子执行器输出列中定位各列，
+    // 按投影顺序重排列元数据并计算输出元组长
     ProjectionExecutor(std::unique_ptr<AbstractExecutor> prev, const std::vector<TabCol> &sel_cols) {
         prev_ = std::move(prev);
 
@@ -40,6 +52,7 @@ class ProjectionExecutor : public AbstractExecutor {
         len_ = curr_offset;
     }
 
+    // 开始迭代：子执行器取首行并投影缓存
     void beginTuple() override {
         prev_->beginTuple();
         current_proj_rec_ = nullptr;
@@ -51,6 +64,7 @@ class ProjectionExecutor : public AbstractExecutor {
         }
     }
 
+    // 推进：子执行器取下一条并投影缓存
     void nextTuple() override {
         prev_->nextTuple();
         current_proj_rec_ = nullptr;
@@ -62,6 +76,7 @@ class ProjectionExecutor : public AbstractExecutor {
         }
     }
 
+    // 返回当前投影记录（拷贝返回，保留缓存供多次访问）
     std::unique_ptr<RmRecord> Next() override {
         if (current_proj_rec_ == nullptr) {
             return nullptr;
@@ -71,21 +86,26 @@ class ProjectionExecutor : public AbstractExecutor {
         return std::make_unique<RmRecord>(*current_proj_rec_);
     }
     
+    // 迭代结束 = 子执行器迭代结束
     bool is_end() const override {
         return prev_->is_end();
     }
     
+    // 输出元组长度
     size_t tupleLen() const override {
         return len_;
     }
     
+    // 输出列 = 投影重排后的列（含新 offset）
     const std::vector<ColMeta> &cols() const override {
         return cols_;
     }
 
+    // 当前行 RID（投影不持有物理 RID，返回抽象占位）
     Rid &rid() override { return _abstract_rid; }
 
    private:
+    // 构造投影记录：按 sel_idxs_ 从输入行逐列 memcpy 到投影行新 offset
     std::unique_ptr<RmRecord> make_proj_record(const RmRecord* prev_rec) {
         auto &prev_cols = prev_->cols();
         auto proj_rec = std::make_unique<RmRecord>(len_);

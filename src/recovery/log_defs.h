@@ -10,6 +10,15 @@ See the Mulan PSL v2 for more details. */
 
 #pragma once
 
+// ============================================================================
+// 文件头注释（2026 备赛注释工程：仅增加注释，未改动任何代码）
+// ----------------------------------------------------------------------------
+// 文件作用：WAL 日志格式基础定义。日志头各字段偏移常量
+//   （log_type / lsn / log_tot_len / txn_id / prev_lsn 的 OFFSET_*）与
+//   LOG_HEADER_SIZE、FLUSH_TIMEOUT；日志记录的序列化/反序列化按此布局进行。
+// 日志记录类型与 LogRecord 定义见 log_manager.h。
+// ============================================================================
+
 #include "defs.h"
 #include "storage/disk_manager.h"
 #include "common/config.h"

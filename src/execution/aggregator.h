@@ -10,6 +10,18 @@ See the Mulan PSL v2 for more details. */
 
 #pragma once
 
+// ============================================================================
+// 文件头注释（2026 备赛注释工程：仅增加注释，未改动任何代码）
+// ----------------------------------------------------------------------------
+// 文件作用：聚合计算器族。Aggregator 抽象基类定义统一接口
+//   （accumulate / evaluate / reset / clone），派生实现：
+//   CountAggregator / SumAggregator / AvgAggregator / MaxAggregator /
+//   MinAggregator。供聚合执行器（executor_aggregate_v2.h）按列实例化。
+//
+// 语义约定：accumulate 逐行累积，evaluate 返回最终值；clone 用于分组时
+//   深拷贝每个分组的独立聚合状态。
+// ============================================================================
+
 #include "execution_defs.h"
 #include "index/ix.h"
 #include <memory>

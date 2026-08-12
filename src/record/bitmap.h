@@ -10,6 +10,15 @@ See the Mulan PSL v2 for more details. */
 
 #pragma once
 
+// ============================================================================
+// 文件头注释（2026 备赛注释工程：仅增加注释，未改动任何代码）
+// ----------------------------------------------------------------------------
+// 文件作用：位图工具类（Bitmap）。用于数据页槽位占用标记：
+//   init/set/reset/is_set —— 位读写
+//   next_pos —— 从 start 起找下一个为 0/1 的位（分配/回收槽位核心）
+// 页内槽位表 + 页头 first_free_slot 配合使用。
+// ============================================================================
+
 #include <cinttypes>
 #include <cstring>
 
@@ -55,7 +64,9 @@ class Bitmap {
     // rid_.slot_no); int slot_no = Bitmap::first_bit(false, page_handle.bitmap, file_hdr_.num_records_per_page);
 
    private:
+    /** @brief 计算 pos 位所在的字节下标 */
     static int get_bucket(int pos) { return pos / BITMAP_WIDTH; }
 
+    /** @brief 计算 pos 位在该字节内的掩码（高位在前） */
     static char get_bit(int pos) { return BITMAP_HIGHEST_BIT >> static_cast<char>(pos % BITMAP_WIDTH); }
 };

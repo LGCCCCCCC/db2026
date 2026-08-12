@@ -1,3 +1,22 @@
+/* ============================================================================
+ * 文件头注释（2026 线下功能题备赛专用，仅增加注释，未改动任何规则）
+ * ----------------------------------------------------------------------------
+ * 文件作用：Flex 词法分析器定义。将 SQL 关键字 / 标识符 / 字面量识别为 token，
+ *           供 yacc.y 语法分析使用（yylex 实现，token 常量定义见 yacc.tab.h）。
+ *
+ * 涉及章节（《2026年线下功能题完整修改方案.md》第 X 章对应修改点）：
+ *   第 1 章  外连接     —— 新增 "LEFT" "RIGHT" "FULL" "OUTER" 关键字
+ *   第 3 章  集合运算   —— 新增 "INTERSECT" "EXCEPT" 关键字
+ *   第 4/5 章 LIKE / IS NULL —— 谓词关键字（LIKE 比较见 common.h 的 OP_LIKE）
+ *   第 6 章  OR         —— "OR" 关键字
+ *   第 8 章  EXISTS/IN  —— "EXISTS" "IN" 关键字
+ *   第 9 章  视图       —— "VIEW" 关键字
+ *   第 10 章 窗口函数   —— "OVER" "PARTITION" "ROW_NUMBER" "RANK" 等关键字
+ *   第 12 章 Hash Join  —— 新增 "ENABLE_HASHJOIN" 关键字（SET 旋钮链第一环）
+ *
+ * 关键修改位置：文件中部关键字规则区，每个关键字一条 "..." { return XXX; } 规则。
+ * 注意：修改后直接 make 即可（CMake flex_target 自动重新生成 lex.yy.cpp）。
+ * ========================================================================== */
     /* keywords are case insensitive */
 %option caseless
     /* we don't need yywrap() function */
@@ -136,10 +155,12 @@ file_path [^ \t\r\n;,'"()]+
 "OUTPUT_FILE" { return OUTPUT_FILE; }
 "OFF" { return OFF; }
 "TRUE" { 
+    /* 布尔字面量 TRUE -> VALUE_BOOL */
     yylval->sv_bool = true;
     return VALUE_BOOL; 
 }
 "FALSE" {
+    /* 布尔字面量 FALSE -> VALUE_BOOL */
     yylval->sv_bool = false;
     return VALUE_BOOL;
 }
@@ -169,14 +190,16 @@ file_path [^ \t\r\n;,'"()]+
        从而产生真实的语法错误而不是静默降级。 */
 <STATE_LOAD>. { BEGIN(INITIAL); yyless(0); }
 
-{single_op} { return yytext[0]; }
+{single_op} { return yytext[0]; }  /* 单字符运算符/分隔符：直接返回字符本身作为 token */
     /* id */
 {identifier} {
+    /* 标识符：返回 IDENTIFIER 并保存名字到语义值 */
     yylval->sv_str = yytext;
     return IDENTIFIER;
 }
     /* literals */
 {value_int} {
+    /* 整数字面量：atoi 解析为 int */
     yylval->sv_int = atoi(yytext);
     return VALUE_INT;
 }

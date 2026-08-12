@@ -10,6 +10,15 @@ See the Mulan PSL v2 for more details. */
 
 #pragma once
 
+// ============================================================================
+// 文件头注释（2026 备赛注释工程：仅增加注释，未改动任何代码）
+// ----------------------------------------------------------------------------
+// 文件作用：存储层页面定义：
+//   PageId —— 页标识（文件描述符 fd + 页号）
+//   Page   —— 缓冲池页帧（data 区 + 读写锁 + pin 计数 + dirty 标记，
+//              由 BufferPoolManager 管理生命周期）
+// ============================================================================
+
 #include <shared_mutex>
 
 #include "common/config.h"
@@ -21,16 +30,21 @@ struct PageId {
     int fd;  //  Page所在的磁盘文件开启后的文件描述符, 来定位打开的文件在内存中的位置
     page_id_t page_no = INVALID_PAGE_ID;
 
+    /** @brief 判等：fd 与页号均相同 */
     friend bool operator==(const PageId &x, const PageId &y) { return x.fd == y.fd && x.page_no == y.page_no; }
+
+    /** @brief 排序：先比 fd，再比页号（供 std::map/set 使用） */
     bool operator<(const PageId& x) const {
         if(fd < x.fd) return true;
         return page_no < x.page_no;
     }
 
+    /** @brief 生成调试用字符串 "{fd: x page_no: y}" */
     std::string toString() {
         return "{fd: " + std::to_string(fd) + " page_no: " + std::to_string(page_no) + "}"; 
     }
 
+    /** @brief 编码为 64 位整型（fd 高 16 位 | 页号低 16 位）：哈希/定位用 */
     inline int64_t Get() const {
         return (static_cast<int64_t>(fd << 16) | page_no);
     }
@@ -55,14 +69,19 @@ class Page {
 
    public:
     
+    // 构造函数：将 data_ 清零（PAGE_SIZE 字节），id_/dirty/pin 取默认值
     Page() { reset_memory(); }
 
+    // 析构：默认（data_ 随对象内存释放）
     ~Page() = default;
 
+    /** @return 该页对应的 PageId（fd + 页号） */
     PageId get_page_id() const { return id_; }
 
+    /** @return 页数据区指针（读写 data_ 前应持有 r_latch/w_latch） */
     inline char *get_data() { return data_; }
 
+    /** @return 页是否被标记为脏（需写回磁盘） */
     bool is_dirty() const { return is_dirty_; }
 
     static constexpr size_t OFFSET_PAGE_START = 0;
@@ -72,18 +91,24 @@ class Page {
     // 驱逐脏页时按 flush_log_to_disk_until(page_lsn) 只刷该页对应的日志段（ page.h）。
     static constexpr size_t OFFSET_PAGE_HDR = sizeof(lsn_t);
 
+    /** @brief 读取页首 8 字节的 redo LSN（本页最近一次修改对应的 WAL LSN） */
     inline lsn_t get_page_lsn() { return *reinterpret_cast<lsn_t *>(get_data() + OFFSET_LSN) ; }
 
+    /** @brief 写入页首 8 字节的 redo LSN（写路径生成 WAL 后立即调用） */
     inline void set_page_lsn(lsn_t page_lsn) { memcpy(get_data() + OFFSET_LSN, &page_lsn, sizeof(lsn_t)); }
 
     // B1b 页级 latch：读路径持共享锁（读读并行），写路径持排他锁（读写互斥）。
     // 锁顺序保证：任何"锁 → 解锁 → unpin"，锁持有期 ⊂ pin 持有期。
+    /** @brief 取共享锁（读路径：读读并行） */
     void r_latch() { page_latch_.lock_shared(); }
 
+    /** @brief 放共享锁 */
     void r_unlatch() { page_latch_.unlock_shared(); }
 
+    /** @brief 取排他锁（写路径：读写互斥） */
     void w_latch() { page_latch_.lock(); }
 
+    /** @brief 放排他锁 */
     void w_unlatch() { page_latch_.unlock(); }
 
    private:

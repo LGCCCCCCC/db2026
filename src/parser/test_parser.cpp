@@ -13,6 +13,8 @@ See the Mulan PSL v2 for more details. */
 
 #include "parser.h"
 
+// 测试入口：逐条解析内置 SQL 样例，打印 AST 树，验证词法/语法/打印链路。
+// 对每条语句：yy_scan_string 建缓冲 -> yyparse 解析 -> TreePrinter::print 输出。
 int main() {
     std::vector<std::string> sqls = {
         "show tables;",

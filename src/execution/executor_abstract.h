@@ -10,6 +10,20 @@ See the Mulan PSL v2 for more details. */
 
 #pragma once
 
+// ============================================================================
+// 文件头注释（2026 线下功能题备赛专用，仅增加注释，未改动任何代码）
+// ----------------------------------------------------------------------------
+// 文件作用：火山模型执行器抽象基类。定义所有执行器的统一迭代协议与元数据接口：
+//   beginTuple() / nextTuple() / Next() / is_end() —— 迭代协议
+//   cols() / tupleLen() / rid() / getType() —— 输出元数据
+//   null_flags() —— SQL NULL 旁路通道（默认返回 nullptr，见第 0.3 节 NULL 透传工程）
+//   get_col() —— 按 TabCol 在列元数据中查找列（tab_name 可空，只按列名匹配）
+//
+// 涉及章节（《2026年线下功能题完整修改方案.md》）：
+//   第 0.3 节 NULL 透传 —— null_flags() 接口定义处（L96）
+//   第 4 章 LIKE / 第 5 章 IS NULL —— 条件求值相关
+// ============================================================================
+
 #include "execution_defs.h"
 #include "common/common.h"
 #include "index/ix.h"
@@ -66,25 +80,34 @@ class AbstractExecutor {
 
     Context *context_;
 
+    // 析构（虚）：各执行器释放持有的子执行器/句柄
     virtual ~AbstractExecutor() = default;
 
+    // 返回输出元组长度（字节数）
     virtual size_t tupleLen() const { return 0; };
 
+    // 返回输出列元数据（列名/类型/偏移）
     virtual const std::vector<ColMeta> &cols() const {
         std::vector<ColMeta> *_cols = nullptr;
         return *_cols;
     };
 
+    // 返回执行器类型名（EXPLAIN/调试用）
     virtual std::string getType() { return "AbstractExecutor"; };
 
+    // 迭代协议起点：初始化并定位到第一条可输出元组
     virtual void beginTuple(){};
 
+    // 迭代协议推进：移动到下一条元组
     virtual void nextTuple(){};
 
+    // 迭代是否结束（无可输出元组）
     virtual bool is_end() const { return true; };
 
+    // 返回当前元组的物理 RID（索引/删除等执行器需要）
     virtual Rid &rid() = 0;
 
+    // 取出当前元组（new 一份 RmRecord 由调用方持有）
     virtual std::unique_ptr<RmRecord> Next() = 0;
 
     /**
@@ -95,8 +118,11 @@ class AbstractExecutor {
      */
     virtual const std::vector<bool> *null_flags() const { return nullptr; }
 
+    // 按 TabCol 在列元数据中定位列并返回其 ColMeta（执行器输出列解析入口）
     virtual ColMeta get_col_offset(const TabCol &target) { return ColMeta();};
 
+    // 在 rec_cols 中按 TabCol 查找列迭代器；tab_name 为空时只按列名匹配，
+    // 未找到抛出 ColumnNotFoundError
     std::vector<ColMeta>::const_iterator get_col(const std::vector<ColMeta> &rec_cols, const TabCol &target) {
         auto pos = std::find_if(rec_cols.begin(), rec_cols.end(), [&](const ColMeta &col) {
             // 如果 target.tab_name 为空，只按列名匹配；否则两者都要匹配

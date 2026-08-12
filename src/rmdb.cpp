@@ -8,6 +8,15 @@ EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
 MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 See the Mulan PSL v2 for more details. */
 
+// ============================================================================
+// 文件头注释（2026 备赛注释工程：仅增加注释，未改动任何代码）
+// ----------------------------------------------------------------------------
+// 文件作用：RMDB 服务入口（main）。全局管理器构建（磁盘/缓冲池/日志/事务/锁/
+//   系统目录/执行管理）、CLI 与 Wire Protocol 双通道启动（SOCK_PORT 8765、
+//   MAX_CONN_LIMIT 连接上限）、崩溃恢复触发、信号处理与正常关闭清理
+//   （脏页落盘 + WAL 截断）。
+// ============================================================================
+
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <sys/socket.h>
@@ -68,6 +77,7 @@ pthread_mutex_t *buffer_mutex;
 // 避免 WAL 无界增长把崩溃恢复的重放量拖出 90 秒重启预算。
 static std::atomic<int64_t> last_checkpoint_offset{0};
 
+// 自动 checkpoint 阈值（字节）：默认 1GB，可用环境变量 RMDB_AUTO_CHECKPOINT_BYTES 覆盖
 int64_t auto_checkpoint_bytes() {
     static const int64_t threshold = [] {
         constexpr int64_t kDefaultBytes = 1LL * 1024 * 1024 * 1024;
@@ -86,6 +96,7 @@ int64_t auto_checkpoint_bytes() {
     return threshold;
 }
 
+// 记录检查点发布后的 WAL 偏移（原子，自动 checkpoint 增量判定用）
 void record_checkpoint_offset(int64_t after_ckpt_offset) {
     last_checkpoint_offset.store(after_ckpt_offset, std::memory_order_release);
 }
@@ -610,6 +621,8 @@ void start_server() {
     std::cout << "Server shuts down." << std::endl;
 }
 
+// 服务入口：校验参数 → 注入日志管理器 → 注册信号处理 → 打开/创建数据库 →
+// 崩溃恢复（analyze/redo/undo + LSN/事务 ID 推进）→ 刷盘收尾 → start_server 接受连接
 int main(int argc, char **argv) {
     // WAL 先行：数据页驱逐/刷盘前必须先刷日志缓冲，注入日志管理器
     buffer_pool_manager->set_log_manager(log_manager.get());

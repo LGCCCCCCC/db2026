@@ -55,6 +55,7 @@ inline bool write_all(int fd, const char *buf, size_t n) {
     return true;
 }
 
+// std::string 便捷重载：转发给字节循环写
 inline bool write_all(int fd, const std::string &buf) {
     return write_all(fd, buf.data(), buf.size());
 }

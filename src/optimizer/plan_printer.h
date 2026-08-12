@@ -1,5 +1,21 @@
 /* Plan Printer for EXPLAIN ANALYZE */
 
+// ============================================================================
+// 文件头注释（2026 线下功能题备赛专用，仅增加注释，未改动任何代码）
+// ----------------------------------------------------------------------------
+// 文件作用：EXPLAIN / EXPLAIN ANALYZE 的计划树文本打印。PlanPrinter 递归遍历
+//           计划树，输出 Scan / Filter / Project / Join / Sort 等节点的缩进文本，
+//           with_stats=true 时附带运行时行数（rows=）。
+//
+// 涉及章节（《2026年线下功能题完整修改方案.md》第 X 章对应修改点）：
+//   第 1 章  外连接     —— （可选）EXPLAIN 输出 join 类型
+//   第 2 章  DISTINCT   —— （必改）输出 DISTINCT 节点
+//   第 3 章  集合运算   —— （可选）输出 SetOp 节点
+//   第 4 章  LIKE       —— （可选）条件打印支持 LIKE
+//   第 10 章 窗口函数   —— （可选）输出窗口节点
+// 注意：JoinPlan 打印不区分 tag（NLJ/SMJ/Hash 打印一致），新增 T_HashJoin 无需改本文件。
+// ============================================================================
+
 #pragma once
 
 #include <sstream>
@@ -11,6 +27,7 @@
 
 class PlanPrinter {
 public:
+    // 打印入口：把计划树转为缩进文本；with_stats=true 时附带运行时行数 rows=
     static std::string print_plan(std::shared_ptr<Plan> plan, bool with_stats = false) {
         std::stringstream ss;
         print_plan_recursive(plan, 0, ss, with_stats);
@@ -18,6 +35,8 @@ public:
     }
 
 private:
+    // 递归打印计划树：按节点类型（Scan/Filter/Project/Join）输出一行概要，
+    // 再递归打印子节点（depth 控制制表符缩进）
     static void print_plan_recursive(std::shared_ptr<Plan> plan, int depth, std::stringstream& ss, bool with_stats) {
         std::string indent(depth, '\t');
         
@@ -81,6 +100,7 @@ private:
         }
     }
     
+    // 收集计划树涉及的表名（穿透 Scan/Filter/Project/Join 节点）
     static void collect_tables(std::shared_ptr<Plan> plan, std::set<std::string>& tables) {
         if (auto scan_plan = std::dynamic_pointer_cast<ScanPlan>(plan)) {
             tables.insert(scan_plan->tab_name_);
@@ -97,6 +117,7 @@ private:
         }
     }
     
+    // 打印条件列表（"表.列 运算符 值/列" 格式，按字符串排序后逗号连接）
     static void print_conditions(const std::vector<Condition>& conds, std::stringstream& ss) {
         std::vector<std::string> cond_strs;
         for (const auto& cond : conds) {
@@ -117,6 +138,7 @@ private:
         }
     }
     
+    // 比较运算符枚举转字符串（= / <> / < / > / <= / >=）
     static std::string comp_op_to_str(CompOp op) {
         switch (op) {
             case OP_EQ: return "=";
@@ -129,6 +151,7 @@ private:
         }
     }
     
+    // 值转字符串（INT 十进制 / FLOAT 十进制 / STRING 带单引号）
     static std::string value_to_str(const Value& val) {
         if (val.type == TYPE_INT) {
             return std::to_string(val.int_val);

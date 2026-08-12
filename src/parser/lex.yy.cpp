@@ -762,7 +762,26 @@ int yy_flex_debug = 0;
 #define YY_RESTORE_YY_MORE_OFFSET
 char *yytext;
 #line 1 "lex.l"
-#line 2 "lex.l"
+/* ============================================================================
+ * 文件头注释（2026 线下功能题备赛专用，仅增加注释，未改动任何规则）
+ * ----------------------------------------------------------------------------
+ * 文件作用：Flex 词法分析器定义。将 SQL 关键字 / 标识符 / 字面量识别为 token，
+ *           供 yacc.y 语法分析使用（yylex 实现，token 常量定义见 yacc.tab.h）。
+ *
+ * 涉及章节（《2026年线下功能题完整修改方案.md》第 X 章对应修改点）：
+ *   第 1 章  外连接     —— 新增 "LEFT" "RIGHT" "FULL" "OUTER" 关键字
+ *   第 3 章  集合运算   —— 新增 "INTERSECT" "EXCEPT" 关键字
+ *   第 4/5 章 LIKE / IS NULL —— 谓词关键字（LIKE 比较见 common.h 的 OP_LIKE）
+ *   第 6 章  OR         —— "OR" 关键字
+ *   第 8 章  EXISTS/IN  —— "EXISTS" "IN" 关键字
+ *   第 9 章  视图       —— "VIEW" 关键字
+ *   第 10 章 窗口函数   —— "OVER" "PARTITION" "ROW_NUMBER" "RANK" 等关键字
+ *   第 12 章 Hash Join  —— 新增 "ENABLE_HASHJOIN" 关键字（SET 旋钮链第一环）
+ *
+ * 关键修改位置：文件中部关键字规则区，每个关键字一条 "..." { return XXX; } 规则。
+ * 注意：修改后直接 make 即可（CMake flex_target 自动重新生成 lex.yy.cpp）。
+ * ========================================================================== */
+#line 21 "lex.l"
     /* keywords are case insensitive */
     /* we don't need yywrap() function */
     /* we don't need yyunput() function */
@@ -788,8 +807,8 @@ char *yytext;
         } \
     }
 
-#line 792 "/workspace/src/parser/lex.yy.cpp"
-#line 43 "lex.l"
+#line 811 "/workspace/src/parser/lex.yy.cpp"
+#line 62 "lex.l"
     /* 浮点字面量：支持定点与科学计数法。
        - 定点：123.45 / 123. / .45
        - 科学：1e-3 / 1E+10 / 1.5e-3 / 2e5
@@ -805,7 +824,7 @@ char *yytext;
        所以不会吞掉后面的 INTO。 */
 
 
-#line 809 "/workspace/src/parser/lex.yy.cpp"
+#line 828 "/workspace/src/parser/lex.yy.cpp"
 
 #define INITIAL 0
 #define STATE_COMMENT 1
@@ -1040,10 +1059,10 @@ YY_DECL
 		}
 
 	{
-#line 65 "lex.l"
+#line 84 "lex.l"
 
     /* block comment */
-#line 1047 "/workspace/src/parser/lex.yy.cpp"
+#line 1066 "/workspace/src/parser/lex.yy.cpp"
 
 	while ( /*CONSTCOND*/1 )		/* loops until end-of-file is reached */
 		{
@@ -1102,358 +1121,360 @@ do_action:	/* This label is used only to access EOF actions. */
 
 case 1:
 YY_RULE_SETUP
-#line 67 "lex.l"
+#line 86 "lex.l"
 { BEGIN(STATE_COMMENT); }
 	YY_BREAK
 case 2:
 YY_RULE_SETUP
-#line 68 "lex.l"
+#line 87 "lex.l"
 { BEGIN(INITIAL); }
 	YY_BREAK
 case 3:
 /* rule 3 can match eol */
 YY_RULE_SETUP
-#line 69 "lex.l"
+#line 88 "lex.l"
 { /* ignore the text of the comment */ }
 	YY_BREAK
 case 4:
 YY_RULE_SETUP
-#line 70 "lex.l"
+#line 89 "lex.l"
 { /* ignore *'s that aren't part of */ }
 	YY_BREAK
 /* single line comment */
 case 5:
 YY_RULE_SETUP
-#line 72 "lex.l"
+#line 91 "lex.l"
 { /* ignore single line comment */ }
 	YY_BREAK
 /* white space and new line */
 case 6:
 YY_RULE_SETUP
-#line 74 "lex.l"
+#line 93 "lex.l"
 { /* ignore white space */ }
 	YY_BREAK
 case 7:
 /* rule 7 can match eol */
 YY_RULE_SETUP
-#line 75 "lex.l"
+#line 94 "lex.l"
 { /* ignore new line */ }
 	YY_BREAK
 /* keywords */
 case 8:
 YY_RULE_SETUP
-#line 77 "lex.l"
+#line 96 "lex.l"
 { return SHOW; }
 	YY_BREAK
 case 9:
 YY_RULE_SETUP
-#line 78 "lex.l"
+#line 97 "lex.l"
 { return LIMIT; }
 	YY_BREAK
 case 10:
 YY_RULE_SETUP
-#line 79 "lex.l"
+#line 98 "lex.l"
 { return TXN_BEGIN; }
 	YY_BREAK
 case 11:
 YY_RULE_SETUP
-#line 80 "lex.l"
+#line 99 "lex.l"
 { return TXN_COMMIT; }
 	YY_BREAK
 case 12:
 YY_RULE_SETUP
-#line 81 "lex.l"
+#line 100 "lex.l"
 { return TXN_ABORT; }
 	YY_BREAK
 case 13:
 YY_RULE_SETUP
-#line 82 "lex.l"
+#line 101 "lex.l"
 { return TXN_ROLLBACK; }
 	YY_BREAK
 case 14:
 YY_RULE_SETUP
-#line 83 "lex.l"
+#line 102 "lex.l"
 { return TABLES; }
 	YY_BREAK
 case 15:
 YY_RULE_SETUP
-#line 84 "lex.l"
+#line 103 "lex.l"
 { return CREATE; }
 	YY_BREAK
 case 16:
 YY_RULE_SETUP
-#line 85 "lex.l"
+#line 104 "lex.l"
 { return TABLE; }
 	YY_BREAK
 case 17:
 YY_RULE_SETUP
-#line 86 "lex.l"
+#line 105 "lex.l"
 { return DROP; }
 	YY_BREAK
 case 18:
 YY_RULE_SETUP
-#line 87 "lex.l"
+#line 106 "lex.l"
 { return DESC; }
 	YY_BREAK
 case 19:
 YY_RULE_SETUP
-#line 88 "lex.l"
+#line 107 "lex.l"
 { return INSERT; }
 	YY_BREAK
 case 20:
 YY_RULE_SETUP
-#line 89 "lex.l"
+#line 108 "lex.l"
 { return INTO; }
 	YY_BREAK
 case 21:
 YY_RULE_SETUP
-#line 90 "lex.l"
+#line 109 "lex.l"
 { return VALUES; }
 	YY_BREAK
 case 22:
 YY_RULE_SETUP
-#line 91 "lex.l"
+#line 110 "lex.l"
 { return DELETE; }
 	YY_BREAK
 case 23:
 YY_RULE_SETUP
-#line 92 "lex.l"
+#line 111 "lex.l"
 { return FROM; }
 	YY_BREAK
 case 24:
 YY_RULE_SETUP
-#line 93 "lex.l"
+#line 112 "lex.l"
 { return WHERE; }
 	YY_BREAK
 case 25:
 YY_RULE_SETUP
-#line 94 "lex.l"
+#line 113 "lex.l"
 { return UPDATE; }
 	YY_BREAK
 case 26:
 YY_RULE_SETUP
-#line 95 "lex.l"
+#line 114 "lex.l"
 { return SET; }
 	YY_BREAK
 case 27:
 YY_RULE_SETUP
-#line 96 "lex.l"
+#line 115 "lex.l"
 { return SELECT; }
 	YY_BREAK
 case 28:
 YY_RULE_SETUP
-#line 97 "lex.l"
+#line 116 "lex.l"
 { return INT; }
 	YY_BREAK
 case 29:
 YY_RULE_SETUP
-#line 98 "lex.l"
+#line 117 "lex.l"
 { return CHAR; }
 	YY_BREAK
 case 30:
 YY_RULE_SETUP
-#line 99 "lex.l"
+#line 118 "lex.l"
 { return FLOAT; }
 	YY_BREAK
 case 31:
 YY_RULE_SETUP
-#line 100 "lex.l"
+#line 119 "lex.l"
 { return DATETIME; }
 	YY_BREAK
 case 32:
 YY_RULE_SETUP
-#line 101 "lex.l"
+#line 120 "lex.l"
 { return INDEX; }
 	YY_BREAK
 case 33:
 YY_RULE_SETUP
-#line 102 "lex.l"
+#line 121 "lex.l"
 { return AND; }
 	YY_BREAK
 case 34:
 YY_RULE_SETUP
-#line 103 "lex.l"
+#line 122 "lex.l"
 {return JOIN;}
 	YY_BREAK
 case 35:
 YY_RULE_SETUP
-#line 104 "lex.l"
+#line 123 "lex.l"
 { return ON; }
 	YY_BREAK
 case 36:
 YY_RULE_SETUP
-#line 105 "lex.l"
+#line 124 "lex.l"
 { return EXIT; }
 	YY_BREAK
 case 37:
 YY_RULE_SETUP
-#line 106 "lex.l"
+#line 125 "lex.l"
 { return HELP; }
 	YY_BREAK
 case 38:
 YY_RULE_SETUP
-#line 107 "lex.l"
+#line 126 "lex.l"
 { return ORDER; }
 	YY_BREAK
 case 39:
 YY_RULE_SETUP
-#line 108 "lex.l"
+#line 127 "lex.l"
 {  return BY;  }
 	YY_BREAK
 case 40:
 YY_RULE_SETUP
-#line 109 "lex.l"
+#line 128 "lex.l"
 { return ASC; }
 	YY_BREAK
 case 41:
 YY_RULE_SETUP
-#line 110 "lex.l"
+#line 129 "lex.l"
 { return EXPLAIN; }
 	YY_BREAK
 case 42:
 YY_RULE_SETUP
-#line 111 "lex.l"
+#line 130 "lex.l"
 { return ANALYZE; }
 	YY_BREAK
 case 43:
 YY_RULE_SETUP
-#line 112 "lex.l"
+#line 131 "lex.l"
 { return ENABLE_NESTLOOP; }
 	YY_BREAK
 case 44:
 YY_RULE_SETUP
-#line 113 "lex.l"
+#line 132 "lex.l"
 { return ENABLE_SORTMERGE; }
 	YY_BREAK
 case 45:
 YY_RULE_SETUP
-#line 114 "lex.l"
+#line 133 "lex.l"
 { return COUNT; }
 	YY_BREAK
 case 46:
 YY_RULE_SETUP
-#line 115 "lex.l"
+#line 134 "lex.l"
 { return DISTINCT; }
 	YY_BREAK
 case 47:
 YY_RULE_SETUP
-#line 116 "lex.l"
+#line 135 "lex.l"
 { return MAX; }
 	YY_BREAK
 case 48:
 YY_RULE_SETUP
-#line 117 "lex.l"
+#line 136 "lex.l"
 { return MIN; }
 	YY_BREAK
 case 49:
 YY_RULE_SETUP
-#line 118 "lex.l"
+#line 137 "lex.l"
 { return SUM; }
 	YY_BREAK
 case 50:
 YY_RULE_SETUP
-#line 119 "lex.l"
+#line 138 "lex.l"
 { return AVG; }
 	YY_BREAK
 case 51:
 YY_RULE_SETUP
-#line 120 "lex.l"
+#line 139 "lex.l"
 { return AS; }
 	YY_BREAK
 case 52:
 YY_RULE_SETUP
-#line 121 "lex.l"
+#line 140 "lex.l"
 { return GROUP; }
 	YY_BREAK
 case 53:
 YY_RULE_SETUP
-#line 122 "lex.l"
+#line 141 "lex.l"
 { return HAVING; }
 	YY_BREAK
 case 54:
 YY_RULE_SETUP
-#line 123 "lex.l"
+#line 142 "lex.l"
 { return UNION; }
 	YY_BREAK
 case 55:
 YY_RULE_SETUP
-#line 124 "lex.l"
+#line 143 "lex.l"
 { return TRANSACTION; }
 	YY_BREAK
 case 56:
 YY_RULE_SETUP
-#line 125 "lex.l"
+#line 144 "lex.l"
 { return ISOLATION; }
 	YY_BREAK
 case 57:
 YY_RULE_SETUP
-#line 126 "lex.l"
+#line 145 "lex.l"
 { return LEVEL; }
 	YY_BREAK
 case 58:
 YY_RULE_SETUP
-#line 127 "lex.l"
+#line 146 "lex.l"
 { return SNAPSHOT; }
 	YY_BREAK
 case 59:
 YY_RULE_SETUP
-#line 128 "lex.l"
+#line 147 "lex.l"
 { return SERIALIZABLE; }
 	YY_BREAK
 case 60:
 YY_RULE_SETUP
-#line 129 "lex.l"
+#line 148 "lex.l"
 { return READ; }
 	YY_BREAK
 case 61:
 YY_RULE_SETUP
-#line 130 "lex.l"
+#line 149 "lex.l"
 { return UNCOMMITTED; }
 	YY_BREAK
 case 62:
 YY_RULE_SETUP
-#line 131 "lex.l"
+#line 150 "lex.l"
 { return COMMITTED; }
 	YY_BREAK
 case 63:
 YY_RULE_SETUP
-#line 132 "lex.l"
+#line 151 "lex.l"
 { return REPEATABLE; }
 	YY_BREAK
 case 64:
 YY_RULE_SETUP
-#line 133 "lex.l"
+#line 152 "lex.l"
 { return STATIC_CHECKPOINT; }
 	YY_BREAK
 /* 进入 STATE_LOAD：紧随其后的 token 按文件路径识别，
        避免 file_path 规则在普通 SQL 中吞掉 tbl.col 这类限定列引用 */
 case 65:
 YY_RULE_SETUP
-#line 136 "lex.l"
+#line 155 "lex.l"
 { BEGIN(STATE_LOAD); return LOAD; }
 	YY_BREAK
 case 66:
 YY_RULE_SETUP
-#line 137 "lex.l"
+#line 156 "lex.l"
 { return OUTPUT_FILE; }
 	YY_BREAK
 case 67:
 YY_RULE_SETUP
-#line 138 "lex.l"
+#line 157 "lex.l"
 { return OFF; }
 	YY_BREAK
 case 68:
 YY_RULE_SETUP
-#line 139 "lex.l"
+#line 158 "lex.l"
 { 
+    /* 布尔字面量 TRUE -> VALUE_BOOL */
     yylval->sv_bool = true;
     return VALUE_BOOL; 
 }
 	YY_BREAK
 case 69:
 YY_RULE_SETUP
-#line 143 "lex.l"
+#line 163 "lex.l"
 {
+    /* 布尔字面量 FALSE -> VALUE_BOOL */
     yylval->sv_bool = false;
     return VALUE_BOOL;
 }
@@ -1461,22 +1482,22 @@ YY_RULE_SETUP
 /* operators */
 case 70:
 YY_RULE_SETUP
-#line 148 "lex.l"
+#line 169 "lex.l"
 { return GEQ; }
 	YY_BREAK
 case 71:
 YY_RULE_SETUP
-#line 149 "lex.l"
+#line 170 "lex.l"
 { return LEQ; }
 	YY_BREAK
 case 72:
 YY_RULE_SETUP
-#line 150 "lex.l"
+#line 171 "lex.l"
 { return NEQ; }
 	YY_BREAK
 case 73:
 YY_RULE_SETUP
-#line 151 "lex.l"
+#line 172 "lex.l"
 { return NEQ; }   /* 同义不等号：TPC-C 校验用 != 而非 <> */
 	YY_BREAK
 /* ===== STATE_LOAD：仅 LOAD 语句内识别文件路径 =====
@@ -1484,20 +1505,20 @@ YY_RULE_SETUP
        取到后立即回到 INITIAL，让 INTO / 表名走常规规则。 */
 case 74:
 YY_RULE_SETUP
-#line 155 "lex.l"
+#line 176 "lex.l"
 { /* 跳过路径前的空白 */ }
 	YY_BREAK
 case 75:
 /* rule 75 can match eol */
 YY_RULE_SETUP
-#line 156 "lex.l"
+#line 177 "lex.l"
 { /* 跳过换行 */ }
 	YY_BREAK
 /* 允许用单引号包裹路径：LOAD 'a/b.csv' INTO t */
 case 76:
 /* rule 76 can match eol */
 YY_RULE_SETUP
-#line 158 "lex.l"
+#line 179 "lex.l"
 {
     yylval->sv_str = std::string(yytext + 1, yyleng - 2);
     BEGIN(INITIAL);
@@ -1507,7 +1528,7 @@ YY_RULE_SETUP
 /* 未加引号的路径：一段连续非空白字符 */
 case 77:
 YY_RULE_SETUP
-#line 164 "lex.l"
+#line 185 "lex.l"
 {
     yylval->sv_str = yytext;
     BEGIN(INITIAL);
@@ -1518,19 +1539,20 @@ YY_RULE_SETUP
        从而产生真实的语法错误而不是静默降级。 */
 case 78:
 YY_RULE_SETUP
-#line 171 "lex.l"
+#line 192 "lex.l"
 { BEGIN(INITIAL); yyless(0); }
 	YY_BREAK
 case 79:
 YY_RULE_SETUP
-#line 173 "lex.l"
-{ return yytext[0]; }
+#line 194 "lex.l"
+{ return yytext[0]; }  /* 单字符运算符/分隔符：直接返回字符本身作为 token */
 	YY_BREAK
 /* id */
 case 80:
 YY_RULE_SETUP
-#line 175 "lex.l"
+#line 196 "lex.l"
 {
+    /* 标识符：返回 IDENTIFIER 并保存名字到语义值 */
     yylval->sv_str = yytext;
     return IDENTIFIER;
 }
@@ -1538,15 +1560,16 @@ YY_RULE_SETUP
 /* literals */
 case 81:
 YY_RULE_SETUP
-#line 180 "lex.l"
+#line 202 "lex.l"
 {
+    /* 整数字面量：atoi 解析为 int */
     yylval->sv_int = atoi(yytext);
     return VALUE_INT;
 }
 	YY_BREAK
 case 82:
 YY_RULE_SETUP
-#line 184 "lex.l"
+#line 207 "lex.l"
 {
     /* 必须用 strtof 直接解析为 IEEE-754 binary32（一次 round-to-nearest, ties-to-even）。
        atof 返回 double，再赋给 float 会发生 decimal->double->float 的二次舍入，
@@ -1558,7 +1581,7 @@ YY_RULE_SETUP
 case 83:
 /* rule 83 can match eol */
 YY_RULE_SETUP
-#line 191 "lex.l"
+#line 214 "lex.l"
 {
     // 去掉首尾单引号，并将内部的 '' 还原为单个 '（SQL 标准转义）
     std::string raw(yytext + 1, strlen(yytext) - 2);
@@ -1580,25 +1603,25 @@ YY_RULE_SETUP
        flex 找不到可用规则，可能陷入不返回的循环 */
 case YY_STATE_EOF(INITIAL):
 case YY_STATE_EOF(STATE_LOAD):
-#line 209 "lex.l"
+#line 232 "lex.l"
 { BEGIN(INITIAL); return T_EOF; }
 	YY_BREAK
 case YY_STATE_EOF(STATE_COMMENT):
-#line 210 "lex.l"
+#line 233 "lex.l"
 { BEGIN(INITIAL); return T_EOF; }
 	YY_BREAK
 /* unexpected char */
 case 84:
 YY_RULE_SETUP
-#line 212 "lex.l"
+#line 235 "lex.l"
 { std::cerr << "Lexer Error: unexpected character " << yytext[0] << std::endl; }
 	YY_BREAK
 case 85:
 YY_RULE_SETUP
-#line 213 "lex.l"
+#line 236 "lex.l"
 ECHO;
 	YY_BREAK
-#line 1602 "/workspace/src/parser/lex.yy.cpp"
+#line 1625 "/workspace/src/parser/lex.yy.cpp"
 
 	case YY_END_OF_BUFFER:
 		{
@@ -2564,7 +2587,7 @@ void yyfree (void * ptr )
 
 #define YYTABLES_NAME "yytables"
 
-#line 213 "lex.l"
+#line 236 "lex.l"
 
 
 /* 在解析每条新语句前把词法状态强制复位。

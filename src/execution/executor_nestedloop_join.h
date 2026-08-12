@@ -9,6 +9,17 @@ MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 See the Mulan PSL v2 for more details. */
 
 #pragma once
+// ============================================================================
+// 文件头注释（2026 线下功能题备赛专用，仅增加注释，未改动任何代码）
+// ----------------------------------------------------------------------------
+// 文件作用：嵌套循环连接执行器（NLJ）。左表为外表/驱动表，右表为内表/被驱动表，
+//   逐行评估 join 条件（eval_join_conds），拼接输出左列+右列。
+//
+// 涉及章节（《2026年线下功能题完整修改方案.md》）：
+//   第 1 章  外连接     —— 整文件重写：支持 INNER/LEFT/RIGHT/FULL + NULL 标记（概率最高）
+//   第 4 章  LIKE       —— eval_join_conds 在 compare_values 前按 cond.op == OP_LIKE 拦截
+//   第 5 章  IS NULL    —— 支持 IS NULL / IS NOT NULL 条件求值
+// ============================================================================
 #include "execution_defs.h"
 #include "execution_manager.h"
 #include "executor_abstract.h"
@@ -38,6 +49,8 @@ class NestedLoopJoinExecutor : public AbstractExecutor {
     std::unique_ptr<RmRecord> right_rec_cache_; // 当前匹配的右表记录（缓存）
 
    public:
+    // 构造：绑定左右子执行器与 join 条件；拼接输出列（右列 offset 前移左表元组长），
+    // 输出元组长 = 左 + 右
     NestedLoopJoinExecutor(std::unique_ptr<AbstractExecutor> left, std::unique_ptr<AbstractExecutor> right, 
                             std::vector<Condition> conds) {
         left_ = std::move(left);
@@ -74,6 +87,7 @@ class NestedLoopJoinExecutor : public AbstractExecutor {
         find_next_match();
     }
 
+    // 推进：内表指针下移，继续寻找下一条匹配
     void nextTuple() override {
         if (is_end_) return;
         
@@ -84,6 +98,7 @@ class NestedLoopJoinExecutor : public AbstractExecutor {
         find_next_match();
     }
 
+    // 返回当前匹配行（左列 + 右列拼接，使用缓存的右表记录）
     std::unique_ptr<RmRecord> Next() override {
         if (is_end_) return nullptr;
         if (!left_rec_ || !right_rec_cache_) return nullptr;
@@ -96,14 +111,19 @@ class NestedLoopJoinExecutor : public AbstractExecutor {
         return join_rec;
     }
     
+    // 迭代结束判断
     bool is_end() const override { return is_end_; }
     
+    // 输出元组长度 = 左表 + 右表
     size_t tupleLen() const override { return len_; }
     
+    // 输出列 = 左列 + 右列（右列已偏移）
     const std::vector<ColMeta> &cols() const override { return cols_; }
 
+    // 当前行 RID（连接器返回抽象占位）
     Rid &rid() override { return _abstract_rid; }
     
+    // 执行器类型名
     std::string getType() override { return "NestedLoopJoinExecutor"; }
 
    private:
@@ -189,6 +209,7 @@ class NestedLoopJoinExecutor : public AbstractExecutor {
         return true;
     }
     
+    // 跨类型值比较：同类型走 ix_compare；INT/FLOAT 互相提升为 float 比较；否则抛异常
     int compare_values(const char *lhs_data, ColType lhs_type, int lhs_len,
                       const char *rhs_data, ColType rhs_type, int rhs_len) {
         if (lhs_type == rhs_type) {
@@ -215,6 +236,7 @@ class NestedLoopJoinExecutor : public AbstractExecutor {
         throw IncompatibleTypeError(coltype2str(lhs_type), coltype2str(rhs_type));
     }
     
+    // 比较结果按运算符判定；未知运算符抛异常
     bool eval_cond(int cmp, CompOp op) {
         switch (op) {
             case OP_EQ: return cmp == 0;

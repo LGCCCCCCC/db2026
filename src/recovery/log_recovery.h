@@ -10,6 +10,17 @@ See the Mulan PSL v2 for more details. */
 
 #pragma once
 
+// ============================================================================
+// 文件头注释（2026 备赛注释工程：仅增加注释，未改动任何代码）
+// ----------------------------------------------------------------------------
+// 文件作用：恢复管理器（RecoveryManager）声明。ARIES 三阶段恢复：
+//   analyze —— 扫描日志，记录最大事务 ID / 最大 LSN（供恢复后推进计数器）；
+//   redo   —— 重放已提交事务的修改（同步维护索引，避免全量重建）；
+//   undo   —— 回滚未提交事务（按 rid 精确删除索引条目）。
+//   LogEntry —— 日志条目结构（偏移 + 类型 + 事务 ID + 长度）。
+// 实现见 log_recovery.cpp。
+// ============================================================================
+
 #include <map>
 #include <set>
 #include <tuple>
@@ -31,21 +42,28 @@ struct LogEntry {
 
 class RedoLogsInPage {
 public:
+    // 构造函数：表文件句柄置空
     RedoLogsInPage() { table_file_ = nullptr; }
-    RmFileHandle* table_file_;
-    std::vector<lsn_t> redo_logs_;
+    RmFileHandle* table_file_;       // 日志所属表的数据文件句柄
+    std::vector<lsn_t> redo_logs_;   // 该页上需要重放的日志 LSN 列表
 };
 
 class RecoveryManager {
 public:
+    // 构造函数：绑定磁盘/缓冲池/系统管理器三依赖
     RecoveryManager(DiskManager* disk_manager, BufferPoolManager* buffer_pool_manager, SmManager* sm_manager) {
         disk_manager_ = disk_manager;
         buffer_pool_manager_ = buffer_pool_manager;
         sm_manager_ = sm_manager;
     }
 
+    /** @brief 扫描全日志：确定 redo/undo 事务集合，统计最大事务 ID 与最大 LSN */
     void analyze();
+
+    /** @brief 重放已提交事务的修改（从 checkpoint 偏移起，同步维护索引） */
     void redo();
+
+    /** @brief 逆序回滚未提交事务（按 rid 精确撤销 + final 索引收敛） */
     void undo();
 
     // 日志中出现的最大事务 ID（analyze 扫描全日志后可用）。

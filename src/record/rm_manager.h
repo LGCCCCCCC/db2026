@@ -10,6 +10,16 @@ See the Mulan PSL v2 for more details. */
 
 #pragma once
 
+// ============================================================================
+// 文件头注释（2026 备赛注释工程：仅增加注释，未改动任何代码）
+// ----------------------------------------------------------------------------
+// 文件作用：记录管理器（RmManager）。管理表数据文件（.rm）的生命周期：
+//   create_file —— 创建数据文件并写文件头（含第一个记录页初始化）
+//   open_file / close_file / destroy_file —— 打开/关闭/删除
+// 封装 DiskManager（物理页读写）与 BufferPoolManager（缓冲），
+// 返回 RmFileHandle 供上层做页级记录操作。
+// ============================================================================
+
 #include <assert.h>
 
 #include "bitmap.h"
@@ -23,6 +33,7 @@ class RmManager {
     BufferPoolManager *buffer_pool_manager_;
 
    public:
+    // 构造函数：绑定磁盘管理器与缓冲池管理器（文件 I/O 依赖）
     RmManager(DiskManager *disk_manager, BufferPoolManager *buffer_pool_manager)
         : disk_manager_(disk_manager), buffer_pool_manager_(buffer_pool_manager) {}
 

@@ -8,6 +8,29 @@ EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
 MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 See the Mulan PSL v2 for more details. */
 
+// ============================================================================
+// 文件头注释（2026 线下功能题备赛专用，仅增加注释，未改动任何代码）
+// ----------------------------------------------------------------------------
+// 文件作用：语义分析器实现。do_analyze 把 parser 输出的 AST（ast::TreeNode）
+//           转换为 Query 对象：检查表/列存在性、别名→真实表名解析、条件转换、
+//           聚合/分组校验。核心函数：
+//   do_analyze          —— 总入口（SELECT / EXPLAIN 等语句分发）
+//   check_column        —— 校验列存在并重建 TabCol
+//   get_clause          —— 将 AST 条件树转成 Condition 列表
+//   convert_sv_comp_op / convert_sv_value —— 运算符/字面量转换
+//
+// 涉及章节（《2026年线下功能题完整修改方案.md》第 X 章对应修改点）：
+//   第 1 章  外连接     —— 记录 JOIN...ON 条件 / 连接类型 / 右表名（L209-226 段改写）
+//   第 2 章  DISTINCT   —— 去重字段处理
+//   第 4 章  LIKE       —— 条件转换支持 LIKE
+//   第 5 章  IS NULL    —— 条件转换支持 IS NULL
+//   第 6 章  OR         —— 条件树改造
+//   第 7 章  标量子查询 —— 子查询重写
+//   第 8 章  EXISTS/IN  —— 子查询重写为连接
+//   第 9 章  视图       —— 视图语句处理
+//   第 10 章 窗口函数   —— select_list 循环中插入窗口分支 + 限制校验
+// ============================================================================
+
 #include "analyze.h"
 
 /**
@@ -330,6 +353,8 @@ std::shared_ptr<Query> Analyze::do_analyze(std::shared_ptr<ast::TreeNode> parse)
 }
 
 
+// 校验列存在性：未限定表名时按列名在所有表中唯一推断（不唯一抛 Ambiguous）；
+// 限定表名时校验 (表,列) 存在；返回回填真实表名后的 TabCol
 TabCol Analyze::check_column(const std::vector<ColMeta> &all_cols, TabCol target) {
     if (target.tab_name.empty()) {
         // Table name not specified, infer table name from column name
@@ -362,6 +387,7 @@ TabCol Analyze::check_column(const std::vector<ColMeta> &all_cols, TabCol target
     return target;
 }
 
+// 按 FROM 顺序收集各表的全部列元数据（列存在性校验与类型推断共用）
 void Analyze::get_all_cols(const std::vector<std::string> &tab_names, std::vector<ColMeta> &all_cols) {
     for (auto &sel_tab_name : tab_names) {
         // 这里db_不能写成get_db(), 注意要传指针
@@ -370,6 +396,8 @@ void Analyze::get_all_cols(const std::vector<std::string> &tab_names, std::vecto
     }
 }
 
+// 将 AST 条件树（BinaryExpr 列表）转换为 Condition 列表：列名与运算符直接复制，
+// 右操作数按"值 / 列"分派转换
 void Analyze::get_clause(const std::vector<std::shared_ptr<ast::BinaryExpr>> &sv_conds, std::vector<Condition> &conds) {
     conds.clear();
     for (auto &expr : sv_conds) {
@@ -387,6 +415,8 @@ void Analyze::get_clause(const std::vector<std::shared_ptr<ast::BinaryExpr>> &sv
     }
 }
 
+// 校验条件列表：左右列存在性 + 类型兼容性（允许 INT/FLOAT 互比），
+// 并为"右操作数为字面量"的条件按左列长度初始化 raw 缓冲
 void Analyze::check_clause(const std::vector<std::string> &tab_names, std::vector<Condition> &conds) {
     // auto all_cols = get_all_cols(tab_names);
     std::vector<ColMeta> all_cols;
@@ -428,6 +458,7 @@ void Analyze::check_clause(const std::vector<std::string> &tab_names, std::vecto
 }
 
 
+// AST 字面量 → Value：按 IntLit/FloatLit/StringLit 分派（其他类型抛 InternalError）
 Value Analyze::convert_sv_value(const std::shared_ptr<ast::Value> &sv_val) {
     Value val;
     if (auto int_lit = std::dynamic_pointer_cast<ast::IntLit>(sv_val)) {
@@ -442,6 +473,7 @@ Value Analyze::convert_sv_value(const std::shared_ptr<ast::Value> &sv_val) {
     return val;
 }
 
+// AST 比较运算符枚举 → 内部 CompOp（EQ/NE/LT/GT/LE/GE 一一映射）
 CompOp Analyze::convert_sv_comp_op(ast::SvCompOp op) {
     std::map<ast::SvCompOp, CompOp> m = {
         {ast::SV_OP_EQ, OP_EQ}, {ast::SV_OP_NE, OP_NE}, {ast::SV_OP_LT, OP_LT},

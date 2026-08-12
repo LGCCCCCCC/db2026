@@ -10,6 +10,22 @@ See the Mulan PSL v2 for more details. */
 
 #pragma once
 
+// ============================================================================
+// 文件头注释（2026 备赛注释工程：仅增加注释，未改动任何代码）
+// ----------------------------------------------------------------------------
+// 文件作用：MIN/MAX 索引聚合执行器（MinMaxIndexAggregateExecutor）。当
+//   "单表 MIN/MAX + 聚合列之前所有索引列均有等值条件"时，利用 B+ 树有序性，
+//   MAX 取该区间最右键、MIN 取最左键，O(log N) 求解（对应 planner 的
+//   try_minmax_index_aggregate 改写）。
+//
+// 核心成员：
+//   agg_col_ —— 聚合列（必须是指数中第一个非等值前缀列）
+//   agg_type_ —— AGG_MIN / AGG_MAX
+//   ih_ —— 目标索引句柄
+//
+// 仅 MVCC 隔离级别下启用（planner 判定）；执行期对索引键区间首尾求值。
+// ============================================================================
+
 #include <float.h>
 #include <limits.h>
 #include <cstdint>
@@ -87,6 +103,7 @@ private:
     std::unordered_set<uint64_t> index_rids_;
     bool needs_collect_ = false;               // 需要补充扫描（有版本链且有未稳定条目）
 
+    // 把 (page_no, slot_no) 打包成 64 位唯一键（索引流覆盖集合去重用）
     static uint64_t rid_key(const Rid &r) {
         return (static_cast<uint64_t>(static_cast<uint32_t>(r.page_no)) << 32) |
                static_cast<uint32_t>(r.slot_no);
@@ -143,6 +160,7 @@ private:
         return true;
     }
 
+    // 把极值字节写入输出元组的聚合列偏移处
     void write_output(const char *value_bytes) {
         memcpy(output_tuple_.data + output_col_.offset, value_bytes, agg_input_col_.len);
     }
@@ -289,6 +307,9 @@ private:
     }
 
 public:
+    // 构造：解析表/索引元数据与索引句柄，定位被聚合列在索引键中的偏移
+    // （agg_index_offset_），收集"等值前缀"（prefix_）与残余条件，预构建
+    // prefix+极值后缀 的搜索键（min_key_/max_key_），输出列类型与被聚合列一致。
     MinMaxIndexAggregateExecutor(SmManager *sm_manager, std::string tab_name,
                                  std::vector<Condition> conds,
                                  std::vector<std::string> index_col_names,
@@ -388,6 +409,8 @@ public:
         }
     }
 
+    // 开始迭代：探测"无版本链"快速路径与未稳定条目状态，按 AGG_MIN / AGG_MAX 分别
+    // 调用 find_min_value / find_max_value 求极值；空结果置 NULL 标志（不能伪造 0）
     void beginTuple() override {
         cursor_ = 0;
         has_tuple_ = true;
@@ -416,24 +439,32 @@ public:
         }
     }
 
+    // 推进（单行输出：首次推进后即进入结束态）
     void nextTuple() override {
         if (cursor_ == 0) {
             cursor_ = 1;
         }
     }
 
+    // 迭代结束判断：单行输出，推进一次即结束
     bool is_end() const override { return !has_tuple_ || cursor_ > 0; }
 
+    // 输出元组长度（与被聚合列类型一致）
     size_t tupleLen() const override { return len_; }
 
+    // 输出列元数据（单个极值列）
     const std::vector<ColMeta> &cols() const override { return cols_; }
 
+    // 执行器类型名
     std::string getType() override { return "MinMaxIndexAggregateExecutor"; }
 
+    // 按 TabCol 查输出列元数据
     ColMeta get_col_offset(const TabCol &target) override { return *get_col(cols_, target); }
 
+    // 当前行 RID（聚合器返回抽象占位）
     Rid &rid() override { return _abstract_rid; }
 
+    // 返回当前输出元组（拷贝极值结果）
     std::unique_ptr<RmRecord> Next() override {
         if (is_end()) return nullptr;
         auto rec = std::make_unique<RmRecord>(static_cast<int>(len_));
@@ -441,5 +472,6 @@ public:
         return rec;
     }
 
+    // 返回 NULL 标记（空结果 MIN/MAX 为 NULL）
     const std::vector<bool> *null_flags() const override { return &null_flags_; }
 };

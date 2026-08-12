@@ -7,6 +7,14 @@ THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
 EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
 MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 See the Mulan PSL v2 for more details. */
+
+// ============================================================================
+// 文件头注释（2026 备赛注释工程：仅增加注释，未改动任何代码）
+// ----------------------------------------------------------------------------
+// 文件作用：AST 打印器（TreePrinter）。按缩进树形输出语法树各节点类型与字段
+//   （print 入口，经节点类型分派），供调试 / 检查语法树使用。
+// ============================================================================
+
 #pragma once
 
 #include "ast.h"
@@ -18,20 +26,24 @@ namespace ast {
 
 class TreePrinter {
 public:
+    // 打印入口：输出整个语法树（根节点，缩进层级从 0 开始）
     static void print(const std::shared_ptr<TreeNode> &node) {
         print_node(node, 0);
     }
 
 private:
+    // 生成 offset 个空格前缀，用于树形缩进对齐
     static std::string offset2string(int offset) {
         return std::string(offset, ' ');
     }
 
+    // 打印单个标量值（缩进 + 值 + 换行）
     template<typename T>
     static void print_val(const T &val, int offset) {
         std::cout << offset2string(offset) << val << '\n';
     }
 
+    // 打印值列表：先输出 LIST 标记，再逐元素递归 print_val
     template<typename T>
     static void print_val_list(const std::vector<T> &vals, int offset) {
         std::cout << offset2string(offset) << "LIST\n";
@@ -41,6 +53,7 @@ private:
         }
     }
 
+    // 类型枚举转字符串（INT / FLOAT / STRING），用于打印
     static std::string type2str(SvType type) {
         static std::map<SvType, std::string> m{
                 {SV_TYPE_INT,    "INT"},
@@ -50,6 +63,7 @@ private:
         return m.at(type);
     }
 
+    // 比较运算符枚举转字符串（== / != / < / > / <= / >=），用于打印
     static std::string op2str(SvCompOp op) {
         static std::map<SvCompOp, std::string> m{
                 {SV_OP_EQ, "=="},
@@ -62,6 +76,7 @@ private:
         return m.at(op);
     }
 
+    // 打印节点列表：先输出 LIST 标记，再逐节点递归 print_node
     template<typename T>
     static void print_node_list(std::vector<T> nodes, int offset) {
         std::cout << offset2string(offset);
@@ -72,6 +87,7 @@ private:
         }
     }
 
+    // 核心分派：按节点动态类型输出节点名，并逐字段递归打印子节点
     static void print_node(const std::shared_ptr<TreeNode> &node, int offset) {
         std::cout << offset2string(offset);
         offset += 2;

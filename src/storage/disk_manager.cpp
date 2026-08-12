@@ -8,6 +8,15 @@ EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
 MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 See the Mulan PSL v2 for more details. */
 
+// ============================================================================
+// 文件头注释（2026 备赛注释工程：仅增加注释，未改动任何代码）
+// ----------------------------------------------------------------------------
+// 文件作用：DiskManager 实现。封装 POSIX 文件 I/O：
+//   页读写（write_page/read_page 含 pread/pwrite 语义）、页号分配、
+//   数据库目录/文件创建删除。错误处理统一抛 errors.h 异常。
+// 声明见 storage/disk_manager.h。
+// ============================================================================
+
 #include "storage/disk_manager.h"
 
 #include <assert.h>    // for assert
@@ -18,6 +27,7 @@ See the Mulan PSL v2 for more details. */
 
 #include "defs.h"
 
+// 构造函数：清零全部文件的页分配游标（fd2pageno_）
 DiskManager::DiskManager() { memset(fd2pageno_, 0, MAX_FD * (sizeof(std::atomic<page_id_t>) / sizeof(char))); }
 
 /**
@@ -97,13 +107,16 @@ page_id_t DiskManager::allocate_page(int fd) {
     return fd2pageno_[fd]++;
 }
 
+// 释放页号：当前为空实现（页号不复用，文件头 num_pages 只增不减）
 void DiskManager::deallocate_page(__attribute__((unused)) page_id_t page_id) {}
 
+// 判断路径是否为目录（stat + S_ISDIR）
 bool DiskManager::is_dir(const std::string& path) {
     struct stat st;
     return stat(path.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
 }
 
+// 创建目录（mkdir，失败抛 UnixError）
 void DiskManager::create_dir(const std::string &path) {
     // Create a subdirectory
     std::string cmd = "mkdir " + path;
@@ -112,6 +125,7 @@ void DiskManager::create_dir(const std::string &path) {
     }
 }
 
+// 递归删除目录（rm -r，失败抛 UnixError）
 void DiskManager::destroy_dir(const std::string &path) {
     std::string cmd = "rm -r " + path;
     if (system(cmd.c_str()) < 0) {

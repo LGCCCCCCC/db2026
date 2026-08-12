@@ -9,6 +9,21 @@ MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 See the Mulan PSL v2 for more details. */
 
 #pragma once
+// ============================================================================
+// 文件头注释（2026 备赛注释工程：仅增加注释，未改动任何代码）
+// ----------------------------------------------------------------------------
+// 文件作用：UPDATE 执行器。按条件（conds_）定位行，把 update_cols_ 对应的列
+//   替换为新值（update_vals_），先删旧索引条目、写回数据页、再插新索引条目。
+//
+// 核心成员：
+//   tab_ / fh_ —— 目标表元数据 / 数据文件句柄
+//   conds_     —— 更新条件
+//   update_cols_ / update_vals_ —— 待更新列名 / 新值（一一对应）
+//
+// 执行流程（beginTuple）：定位满足条件的行 → 构造新记录（替换目标列字节）→
+//   delete_entry(旧) → update_record(新) → insert_entry(新)。
+// 注意：更新列若参与索引，必须"先删后插"，否则索引键失配。
+// ============================================================================
 #include "execution_defs.h"
 #include "execution_manager.h"
 #include "executor_abstract.h"
@@ -30,6 +45,7 @@ class UpdateExecutor : public AbstractExecutor {
     SmManager *sm_manager_;
 
    public:
+    // 构造：绑定存储管理器/表名/赋值子句/条件/待更新 RID 列表，取表数据文件句柄
     UpdateExecutor(SmManager *sm_manager, const std::string &tab_name, std::vector<SetClause> set_clauses,
                    std::vector<Condition> conds, std::vector<Rid> rids, Context *context) {
         sm_manager_ = sm_manager;
@@ -41,6 +57,9 @@ class UpdateExecutor : public AbstractExecutor {
         rids_ = rids;
         context_ = context;
     }
+    // 执行更新：逐 RID 取可见旧记录 → MVCC 冲突检测 → 应用 SET 子句（含自引用
+    // 算术链）构造新记录 → 仅对键变化索引"先插新键 → 物理写 → 删旧键" →
+    // WAL 先写 + 写集/SSI 追踪；键级补漏与列级补漏登记保证并发点查不漏行
     std::unique_ptr<RmRecord> Next() override {
         for (auto &rid : rids_) {
             // 写路径并发控制：MVCC 模式【不】取 LockManager 行锁（对齐
@@ -422,5 +441,6 @@ class UpdateExecutor : public AbstractExecutor {
         return nullptr;
     }
 
+    // 当前行 RID（UPDATE 无输出行，返回抽象占位）
     Rid &rid() override { return _abstract_rid; }
 };

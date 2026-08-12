@@ -8,6 +8,16 @@ EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
 MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 See the Mulan PSL v2 for more details. */
 
+// ============================================================================
+// 文件头注释（2026 备赛注释工程：仅增加注释，未改动任何代码）
+// ----------------------------------------------------------------------------
+// 文件作用：RmFileHandle 页级记录操作实现：
+//   scan_records —— 全表扫描（每页仅 fetch/unpin 一次的高效批量回调）
+//   get_record / insert_record / delete_record / update_record —— 单记录 CRUD
+//   create_new_page_handle —— 分配新记录页
+// 声明见 record/rm_file_handle.h。
+// ============================================================================
+
 #include "rm_file_handle.h"
 
 #include "common/diag.h"
@@ -74,6 +84,8 @@ std::unique_ptr<RmRecord> RmFileHandle::get_record(const Rid& rid, Context* cont
  * @param {Context*} context
  * @return {Rid} 插入的记录的记录号（位置）
  */
+// 崩溃恢复专用：以磁盘文件实际大小修正文件头 num_pages 并重置页分配游标，
+// 丢弃 buffer pool 中未落盘的页分配信息，保证重建索引的全表扫描不漏页
 void RmFileHandle::rebuild_file_hdr_from_disk() {
     std::lock_guard<WriterPreferredSharedMutex> guard(latch_);
     int64_t file_size = disk_manager_->get_file_size(disk_manager_->get_file_name(fd_));
@@ -87,6 +99,9 @@ void RmFileHandle::rebuild_file_hdr_from_disk() {
     disk_manager_->set_fd2pageno(fd_, actual_num_pages);
 }
 
+// 插入一条记录：沿空闲页链找"空闲且允许复用"的槽位（can_reuse 过滤版本链仍被
+// 活跃快照需要的槽位），无可复用槽时新建页；defer_visibility 登记待发布，
+// keep_pinned 由调用方在 WAL 日志追加 + set_page_lsn 之后显式 unpin
 Rid RmFileHandle::insert_record(char* buf, Context* context,
                                 const std::function<bool(const Rid&)>* can_reuse,
                                 bool defer_visibility,

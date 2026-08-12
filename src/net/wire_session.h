@@ -119,18 +119,22 @@ public:
         }
     }
 
+    // 清空语句字典与缓存的可写表集合
     void clear() {
         stmts_.clear();
         order_.clear();
         writable_tables_.clear();
     }
 
+    // 判定表是否在任一写语句的主表集合中（决定该表上的操作是否预留写意向）
     bool is_writable_table(const std::string &t) const {
         return writable_tables_.count(t) != 0;
     }
 
+    // 字典是否包含指定 statement_id
     bool has(uint16_t id) const { return stmts_.count(id) != 0; }
 
+    // 按 statement_id 查找已准备语句；未命中返回 nullptr
     PreparedStatement *find(uint16_t id) {
         auto it = stmts_.find(id);
         return it == stmts_.end() ? nullptr : &it->second;
@@ -138,6 +142,8 @@ public:
 
     // 按请求顺序返回 statement id 列表（PREPARE_OK 需按请求顺序回送）
     const std::vector<uint16_t> &order() const { return order_; }
+
+    // 字典内语句数量
     size_t size() const { return stmts_.size(); }
 
 private:

@@ -10,6 +10,15 @@ See the Mulan PSL v2 for more details. */
 
 #pragma once
 
+// ============================================================================
+// 文件头注释（2026 备赛注释工程：仅增加注释，未改动任何代码）
+// ----------------------------------------------------------------------------
+// 文件作用：写者优先共享互斥量（WriterPreferredSharedMutex）。lock_shared 多读者
+//   并行进入、写者等待时新读者不再进入（防写者饥饿）；lock 排他等待读者退出。
+//   用于表数据文件句柄的记录级读（get_record/is_record）并发化，消除热点表点查
+//   串行化（写路径仍排他，正确性语义不变，详见下方语义说明）。
+// ============================================================================
+
 #include <condition_variable>
 #include <cstddef>
 #include <mutex>
@@ -24,16 +33,19 @@ See the Mulan PSL v2 for more details. */
 // 32 连接热点表下所有记录读互为阻塞）；写路径仍为排他，正确性语义不变。
 class WriterPreferredSharedMutex {
    public:
+    // 构造函数：读者/写者计数初始为 0（随成员默认初始化）
     WriterPreferredSharedMutex() = default;
     WriterPreferredSharedMutex(const WriterPreferredSharedMutex &) = delete;
     WriterPreferredSharedMutex &operator=(const WriterPreferredSharedMutex &) = delete;
 
+    /** @brief 获取共享锁（读）：无写者等待且无写者活跃时进入，否则阻塞等待 */
     void lock_shared() {
         std::unique_lock<std::mutex> guard(mutex_);
         cv_.wait(guard, [this] { return !writer_active_ && waiting_writers_ == 0; });
         ++active_readers_;
     }
 
+    /** @brief 释放共享锁（读）：读者计数归零时唤醒等待中的写者 */
     void unlock_shared() {
         std::lock_guard<std::mutex> guard(mutex_);
         --active_readers_;
@@ -42,6 +54,7 @@ class WriterPreferredSharedMutex {
         }
     }
 
+    /** @brief 获取排他锁（写）：登记等待写者数，等待读者清空后进入（写者优先） */
     void lock() {
         std::unique_lock<std::mutex> guard(mutex_);
         ++waiting_writers_;
@@ -50,6 +63,7 @@ class WriterPreferredSharedMutex {
         writer_active_ = true;
     }
 
+    /** @brief 释放排他锁（写）：清除写者标记并唤醒所有等待者 */
     void unlock() {
         std::lock_guard<std::mutex> guard(mutex_);
         writer_active_ = false;

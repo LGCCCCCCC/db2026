@@ -8,6 +8,18 @@ EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
 MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 See the Mulan PSL v2 for more details. */
 
+// ============================================================================
+// 文件头注释（2026 备赛注释工程：仅增加注释，未改动任何代码）
+// ----------------------------------------------------------------------------
+// 文件作用：系统目录管理器实现（SmManager）。管理数据库生命周期与元数据：
+//   create/drop/open/close database —— 库级操作
+//   create_table / drop_table / create_index / drop_index —— 表与索引 DDL
+//   get_table / get_db —— 元数据查询
+//   每个数据库 = 同名文件夹（.rm 数据文件 + .ix 索引文件 + meta 目录信息）。
+// 对应声明：system/sm_manager.h。
+// 涉及章节：第 9 章视图（create/drop view 在此扩展视图元数据）。
+// ============================================================================
+
 #include "sm_manager.h"
 
 #include <sys/stat.h>
@@ -193,6 +205,9 @@ void SmManager::close_db() {
     }
 }
 
+// 崩溃恢复专用：丢弃可能半落盘的旧索引树（父节点已刷盘、子节点未落盘），
+// 从数据页全量重建所有索引（批量收集 (key,rid) + bulk_load 自底向上建树，O(N)）。
+// 声明见 sm_manager.h。
 void SmManager::rebuild_indexes_after_crash() {
     auto build_started = std::chrono::steady_clock::now();
     size_t total_entries = 0;

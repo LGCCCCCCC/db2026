@@ -10,6 +10,16 @@ See the Mulan PSL v2 for more details. */
 
 #pragma once
 
+// ============================================================================
+// 文件头注释（2026 备赛注释工程：仅增加注释，未改动任何代码）
+// ----------------------------------------------------------------------------
+// 文件作用：事务管理器（TransactionManager）。事务 begin/commit/abort 全流程、
+//   写集合登记、索引写入登记与回滚恢复；MVCC 时间戳分配（alloc_commit_ts）、
+//   活跃事务集合与 Watermark 水位维护；checkpoint 活跃事务 gate
+//   （CheckpointBarrierGuard：冻结新事务、等待存量事务排空，保证 WAL 前缀
+//   与页面集合严格对齐）。组合 2PL / 基本时间戳 / MVCC 三种并发控制模式。
+// ============================================================================
+
 #include <atomic>
 #include <unordered_map>
 #include <optional>
@@ -43,6 +53,7 @@ struct VersionUndoLink {
 
     friend auto operator!=(const VersionUndoLink &a, const VersionUndoLink &b) { return !(a == b); }
 
+    /** @brief 把可选的撤销链接包装为版本链头（无链接时返回 nullopt） */
     inline static std::optional<VersionUndoLink> FromOptionalUndoLink(std::optional<UndoLink> undo_link) {
         if (undo_link.has_value()) {
             return VersionUndoLink{*undo_link};
@@ -63,10 +74,13 @@ public:
         CheckpointBarrierGuard() = default;
         CheckpointBarrierGuard(const CheckpointBarrierGuard &) = delete;
         CheckpointBarrierGuard &operator=(const CheckpointBarrierGuard &) = delete;
+        // 移动语义：接管独占锁与 manager 指针，原对象置空（仅 checkpointer 使用）
         CheckpointBarrierGuard(CheckpointBarrierGuard &&other) noexcept;
         CheckpointBarrierGuard &operator=(CheckpointBarrierGuard &&other) noexcept;
+        // 析构：reset() 释放独占锁并复位 checkpoint 请求（等价于"排空窗口结束"）
         ~CheckpointBarrierGuard();
 
+        /** @brief 当前是否持有 checkpoint gate 的独占锁 */
         bool owns_lock() const noexcept { return gate_.owns_lock(); }
 
     private:
@@ -116,12 +130,17 @@ public:
     void abort(Transaction* txn, LogManager* log_manager);
 
     // 对齐：checkpoint 活跃事务 gate 三接口
+    /** @brief 请求 checkpoint gate 独占锁：冻结新事务并等待存量事务排空后返回 */
     CheckpointBarrierGuard request_checkpoint_gate();
+    /** @brief 释放 checkpoint 请求：复位冻结标志并唤醒等待进入的 begin 事务 */
     void release_checkpoint_request() noexcept;
+    /** @brief 等待冻结解除后获取 checkpoint gate 共享锁（供事务 begin 入场） */
     std::shared_lock<std::shared_mutex> acquire_checkpoint_shared_guard();
 
+    /** @return 当前并发控制模式（2PL / 基本时间戳 / MVCC） */
     ConcurrencyMode get_concurrency_mode() { return concurrency_mode_; }
 
+    /** @brief 切换并发控制模式（启动/评测注入时使用） */
     void set_concurrency_mode(ConcurrencyMode concurrency_mode) { concurrency_mode_ = concurrency_mode; }
 
     // 设置下一个事务 ID 起点。恢复完成后由启动流程调用，把计数器推进到
@@ -129,6 +148,7 @@ public:
     // 旧进程已提交的日志，如 LOAD 批次被整批撤销）。
     void set_next_txn_id(txn_id_t v) { next_txn_id_.store(v); }
 
+    /** @return 锁管理器（2PL 模式下加锁/解锁） */
     LockManager* get_lock_manager() { return lock_manager_; }
 
     // P3：提交路径的轻量"维护唤醒"（commit 只做水位登记 + 唤醒后台线程，
@@ -142,8 +162,10 @@ public:
     // 串行评测下不改变任何行为。
     std::mutex& get_stmt_cc_latch() { return stmt_cc_latch_; }
 
+    /** @return MVCC 版本管理器（版本链/可见性/写写冲突检测） */
     MvccManager* get_mvcc_manager() { return &mvcc_manager_; }
 
+    /** @return SSI 依赖管理器（SER 隔离的读写依赖与危险结构检测） */
     SsiManager* get_ssi_manager() { return &ssi_manager_; }
 
     /**

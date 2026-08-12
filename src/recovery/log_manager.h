@@ -10,6 +10,17 @@ See the Mulan PSL v2 for more details. */
 
 #pragma once
 
+// ============================================================================
+// 文件头注释（2026 备赛注释工程：仅增加注释，未改动任何代码）
+// ----------------------------------------------------------------------------
+// 文件作用：日志管理器（LogManager）与日志记录定义。
+//   LogType 枚举 + LogRecord 基类（序列化/反序列化/打印）及子类
+//   （Begin/Commit/Abort/Insert/Delete/Update/CheckPoint 日志记录）；
+//   LogManager 负责 LSN 分配、日志缓冲、组提交刷盘（writer 线程）、
+//   WAL 先行（flush_log_to_disk* 按页 LSN 精确刷段）与持久化 LSN 维护。
+// 日志格式偏移常量见 log_defs.h；实现见 log_manager.cpp。
+// ============================================================================
+
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -80,6 +91,7 @@ public:
 
 class BeginLogRecord: public LogRecord {
 public:
+    // 默认构造：类型=begin，LSN/事务ID/prev_lsn 均置 INVALID
     BeginLogRecord() {
         log_type_ = LogType::begin;
         lsn_ = INVALID_LSN;
@@ -87,6 +99,7 @@ public:
         log_tid_ = INVALID_TXN_ID;
         prev_lsn_ = INVALID_LSN;
     }
+    // 指定事务的 begin 日志构造（事务开始标记）
     BeginLogRecord(txn_id_t txn_id) : BeginLogRecord() {
         log_tid_ = txn_id;
     }
@@ -98,6 +111,7 @@ public:
     void deserialize(const char* src) override {
         LogRecord::deserialize(src);   
     }
+    // 打印 begin 日志（调试用）
     virtual void format_print() override {
         std::cout << "log type in son_function: " << LogTypeStr[log_type_] << "\n";
         LogRecord::format_print();
@@ -109,6 +123,7 @@ public:
  */
 class CommitLogRecord: public LogRecord {
 public:
+    // 默认构造：类型=commit，LSN/事务ID/prev_lsn 均置 INVALID
     CommitLogRecord() {
         log_type_ = LogType::commit;
         lsn_ = INVALID_LSN;
@@ -116,15 +131,19 @@ public:
         log_tid_ = INVALID_TXN_ID;
         prev_lsn_ = INVALID_LSN;
     }
+    // 指定事务的 commit 日志构造（提交标记）
     CommitLogRecord(txn_id_t txn_id) : CommitLogRecord() {
         log_tid_ = txn_id;
     }
+    // 序列化 commit 日志（仅头部字段，无数据区）
     void serialize(char* dest) const override {
         LogRecord::serialize(dest);
     }
+    // 反序列化 commit 日志
     void deserialize(const char* src) override {
         LogRecord::deserialize(src);
     }
+    // 打印 commit 日志（调试用）
     void format_print() override {
         printf("commit record\n");
         LogRecord::format_print();
@@ -136,6 +155,7 @@ public:
  */
 class AbortLogRecord: public LogRecord {
 public:
+    // 默认构造：类型=ABORT，LSN/事务ID/prev_lsn 均置 INVALID
     AbortLogRecord() {
         log_type_ = LogType::ABORT;
         lsn_ = INVALID_LSN;
@@ -143,15 +163,19 @@ public:
         log_tid_ = INVALID_TXN_ID;
         prev_lsn_ = INVALID_LSN;
     }
+    // 指定事务的 abort 日志构造（回滚标记）
     AbortLogRecord(txn_id_t txn_id) : AbortLogRecord() {
         log_tid_ = txn_id;
     }
+    // 序列化 abort 日志（仅头部字段，无数据区）
     void serialize(char* dest) const override {
         LogRecord::serialize(dest);
     }
+    // 反序列化 abort 日志
     void deserialize(const char* src) override {
         LogRecord::deserialize(src);
     }
+    // 打印 abort 日志（调试用）
     void format_print() override {
         printf("abort record\n");
         LogRecord::format_print();
@@ -160,6 +184,7 @@ public:
 
 class InsertLogRecord: public LogRecord {
 public:
+    // 默认构造：类型=INSERT，数据字段置空（table_name_=nullptr）
     InsertLogRecord() {
         log_type_ = LogType::INSERT;
         lsn_ = INVALID_LSN;
@@ -168,6 +193,7 @@ public:
         prev_lsn_ = INVALID_LSN;
         table_name_ = nullptr;
     }
+    // 指定事务/记录/表名的插入日志构造：按 (记录数据 + Rid + 表名) 计算总长并拷贝表名
     InsertLogRecord(txn_id_t txn_id, RmRecord& insert_value, Rid& rid, std::string table_name) 
         : InsertLogRecord() {
         log_tid_ = txn_id;
@@ -214,6 +240,7 @@ public:
         table_name_ = new char[table_name_size_];
         memcpy(table_name_, src + offset, table_name_size_);
     }
+    // 打印 insert 日志（调试用）
     void format_print() override {
         printf("insert record\n");
         LogRecord::format_print();
@@ -233,6 +260,7 @@ public:
  */
 class DeleteLogRecord: public LogRecord {
 public:
+    // 默认构造：类型=DELETE，数据字段置空（table_name_=nullptr）
     DeleteLogRecord() {
         log_type_ = LogType::DELETE;
         lsn_ = INVALID_LSN;
@@ -241,6 +269,7 @@ public:
         prev_lsn_ = INVALID_LSN;
         table_name_ = nullptr;
     }
+    // 指定事务/被删记录/位置/表名的删除日志构造：按 (记录 + Rid + 表名) 计算总长
     DeleteLogRecord(txn_id_t txn_id, RmRecord& delete_value, Rid& rid, std::string table_name)
         : DeleteLogRecord() {
         log_tid_ = txn_id;
@@ -259,6 +288,7 @@ public:
         if (table_name_) delete[] table_name_;
     }
 
+    // 序列化 delete 日志（旧值记录 + Rid + 表名）
     void serialize(char* dest) const override {
         LogRecord::serialize(dest);
         int offset = OFFSET_LOG_DATA;
@@ -273,6 +303,7 @@ public:
         memcpy(dest + offset, table_name_, table_name_size_);
     }
     
+    // 反序列化 delete 日志（先旧值后 rid 后表名）
     void deserialize(const char* src) override {
         LogRecord::deserialize(src);
         delete_value_.Deserialize(src + OFFSET_LOG_DATA);
@@ -286,6 +317,7 @@ public:
         memcpy(table_name_, src + offset, table_name_size_);
     }
     
+    // 打印 delete 日志（调试用）
     void format_print() override {
         printf("delete record\n");
         LogRecord::format_print();
@@ -304,6 +336,7 @@ public:
  */
 class UpdateLogRecord: public LogRecord {
 public:
+    // 默认构造：类型=UPDATE，数据字段置空（table_name_=nullptr）
     UpdateLogRecord() {
         log_type_ = LogType::UPDATE;
         lsn_ = INVALID_LSN;
@@ -312,6 +345,7 @@ public:
         prev_lsn_ = INVALID_LSN;
         table_name_ = nullptr;
     }
+    // 指定事务/旧值/新值/位置/表名的更新日志构造：按 (新旧值 + Rid + 表名) 计算总长
     UpdateLogRecord(txn_id_t txn_id, RmRecord& old_value, RmRecord& new_value, Rid& rid, std::string table_name)
         : UpdateLogRecord() {
         log_tid_ = txn_id;
@@ -333,6 +367,7 @@ public:
         if (table_name_) delete[] table_name_;
     }
 
+    // 序列化 update 日志（old value + new value + Rid + 表名）
     void serialize(char* dest) const override {
         LogRecord::serialize(dest);
         int offset = OFFSET_LOG_DATA;
@@ -355,6 +390,7 @@ public:
         memcpy(dest + offset, table_name_, table_name_size_);
     }
     
+    // 反序列化 update 日志（顺序：旧值 → 新值 → rid → 表名）
     void deserialize(const char* src) override {
         LogRecord::deserialize(src);
         int offset = OFFSET_LOG_DATA;
@@ -375,6 +411,7 @@ public:
         memcpy(table_name_, src + offset, table_name_size_);
     }
     
+    // 打印 update 日志（调试用）
     void format_print() override {
         printf("update record\n");
         LogRecord::format_print();
@@ -394,6 +431,7 @@ public:
  */
 class CheckpointLogRecord: public LogRecord {
 public:
+    // 默认构造：类型=CHECKPOINT，LSN/事务ID/prev_lsn 均置 INVALID
     CheckpointLogRecord() {
         log_type_ = LogType::CHECKPOINT;
         lsn_ = INVALID_LSN;
@@ -401,12 +439,15 @@ public:
         log_tid_ = INVALID_TXN_ID;
         prev_lsn_ = INVALID_LSN;
     }
+    // 序列化 checkpoint 日志（仅头部字段，无数据区）
     void serialize(char* dest) const override {
         LogRecord::serialize(dest);
     }
+    // 反序列化 checkpoint 日志
     void deserialize(const char* src) override {
         LogRecord::deserialize(src);
     }
+    // 打印 checkpoint 日志（调试用）
     void format_print() override {
         printf("checkpoint record\n");
         LogRecord::format_print();
@@ -417,11 +458,13 @@ public:
 
 class LogBuffer {
 public:
+    // 构造函数：偏移清零，缓冲区整块置零
     LogBuffer() { 
         offset_ = 0; 
         memset(buffer_, 0, sizeof(buffer_));
     }
 
+    // 判断追加 append_size 字节后是否会超出缓冲上限
     bool is_full(int append_size) {
         if(offset_ + append_size > LOG_BUFFER_SIZE)
             return true;
@@ -435,11 +478,15 @@ public:
 /* 日志管理器，负责把日志写入日志缓冲区，以及把日志缓冲区中的内容写入磁盘中 */
 class LogManager {
 public:
+    // 构造函数：预分配双缓冲，启动后台 writer 线程
     explicit LogManager(DiskManager* disk_manager);
-    // 停止并回收后台 writer 线程（先刷尽未落盘日志，再 join）。
+    // 析构：先刷尽未落盘日志，再停止并回收后台 writer 线程
     ~LogManager();
 
+    /** @brief 把日志记录追加进待刷缓冲区并分发 LSN（缓冲满时先触发一次落盘） */
     lsn_t add_log_to_buffer(LogRecord* log_record);
+
+    /** @brief 把待刷缓冲区全部落盘并 fdatasync（立即刷，非组提交） */
     void flush_log_to_disk();
     // B2-2：把日志缓冲区刷到目标 LSN 为止（驱逐脏页前调用，WAL-before-page）。
     // 组提交语义下与 flush_log_to_disk() 等价：flush 会等待 persist_lsn_ 越过
@@ -550,11 +597,13 @@ private:
  */
 class WriteBarrierGuard {
 public:
+    // 构造：非空 mgr 时获取写路径共享屏障锁（与 STATIC_CHECKPOINT 独占屏障互斥）
     explicit WriteBarrierGuard(LogManager* mgr) : mgr_(mgr) {
         if (mgr_ != nullptr) {
             mgr_->lock_write_barrier_shared();
         }
     }
+    // 析构：释放写路径共享屏障锁
     ~WriteBarrierGuard() {
         if (mgr_ != nullptr) {
             mgr_->unlock_write_barrier_shared();

@@ -8,6 +8,18 @@ EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
 MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 See the Mulan PSL v2 for more details. */
 
+// ============================================================================
+// 文件头注释（2026 备赛注释工程：仅增加注释，未改动任何代码）
+// ----------------------------------------------------------------------------
+// 文件作用：Wire Protocol 连接处理实现。每个客户端连接一个线程，循环执行：
+//   握手校验 → 读 frame → 按 tag 分发（EXEC_STREAM / PREPARE_SET / EXEC_BATCH
+//   / COMMIT / ABORT ...）→ 委托 analyze/optimize/portal 管线执行 SQL →
+//   wire_response 编码输出。
+//   含连接级语句字典（PREPARE_SET 安装、EXEC_BATCH 参数绑定复用）与
+//   写意向预检（wire_intent.h，真 No-Wait 热点行串行化）。
+// 对应声明：net/wire_connection.h。
+// ============================================================================
+
 #include "wire_connection.h"
 
 #include <cctype>
@@ -117,6 +129,7 @@ static bool g_abort_stats = []() {
 // 当前线程正在执行的 SQL 上下文（供 [ABORT-STATS] 定位失败语句；thread_local 无竞态）。
 static thread_local std::string g_abort_sql_ctx;
 
+// 把内部 AbortReason 枚举映射为诊断字符串（[ABORT-STATS] 输出与日志定位用）
 static const char *abort_reason_name(AbortReason r) {
     switch (r) {
         case AbortReason::LOCK_ON_SHIRINKING: return "LOCK_ON_SHRINKING";
@@ -183,6 +196,7 @@ static bool sql_is_ddl(const std::string &sql) {
     return sql.compare(i, 6, "create") == 0 || sql.compare(i, 4, "drop") == 0;
 }
 
+// SQL 文本级保守分类：跳过前导空白后检查是否以 select/explain 开头（只读判定）
 static bool sql_is_readonly(const std::string &sql) {
     size_t i = 0;
     while (i < sql.size() && std::isspace((unsigned char)sql[i])) ++i;
@@ -521,6 +535,7 @@ static bool slot_type_matches(const Value *v, SqlType t) {
     return false;
 }
 
+// 定位绑定槽位在只读 Query 模板中的 Value 指针（const 版本，compile 阶段校验用）
 static const Value *locate_query_slot_const(const Query &q, const PreparedBindTarget &bt) {
     switch (bt.kind) {
         case PreparedBindTarget::Kind::COND_RHS:
@@ -1101,6 +1116,8 @@ static void release_session_intents(WireSession &sess) {
     }
 }
 
+// 回滚并清理连接上的活动事务（AUTO_ABORT 语义），同时释放会话持有的全部写意向；
+// 任何异常都不让回滚失败逃逸出连接线程
 static void abort_active_txn(WireSession &sess, const WireDeps &deps) {
     Transaction *txn = deps.txn_manager->get_transaction(sess.txn_id);
     if (txn != nullptr) {
@@ -1418,6 +1435,7 @@ static bool prepare_template_and_cache(PreparedStatement &ps, const WireDeps &de
 // 从 SQL 模板文本轻量解析出：语句类型、主表名、WHERE 等值 $n 序号。
 // TPC-C 排名语句都是确定性的单表点写/点读，文本解析足够且无歧义。
 // ---------------------------------------------------------------------------
+// 转小写（写意向元数据的表名归一化，SQL 关键字大小写不敏感）
 static std::string wi_lower(const std::string &s) {
     std::string o = s;
     for (char &c : o) c = (char)std::tolower((unsigned char)c);

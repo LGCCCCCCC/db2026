@@ -10,6 +10,30 @@ See the Mulan PSL v2 for more details. */
 
 #pragma once
 
+// ============================================================================
+// 文件头注释（2026 线下功能题备赛专用，仅增加注释，未改动任何定义）
+// ----------------------------------------------------------------------------
+// 文件作用：物理执行计划（Plan）节点定义。Planner 生成、portal 消费的中间
+//           表示，每个节点对应一个执行器。核心元素：
+//   PlanTag 枚举      —— 计划类型标记（L22 起，T_SeqScan / T_NestLoop / T_SortMerge
+//                        / T_Projection / T_Filter / T_Aggregate / T_Union ...）
+//   ScanPlan          —— 表扫描计划（SeqScan / IndexScan，含索引下推字段）
+//   JoinPlan          —— 连接计划（左/右子树 + 连接条件 + JoinType + INLJ 字段）
+//   SortPlan / MultiSortPlan —— 单/多列排序计划
+//   AggregatePlan     —— 聚合计划（MIN/MAX/SUM/AVG/COUNT + 分组）
+//   UnionPlan         —— 集合运算计划
+//   SetKnobPlan       —— SET 开关语句计划
+//
+// 涉及章节（《2026年线下功能题完整修改方案.md》第 X 章对应修改点）：
+//   第 1 章  外连接     —— JoinPlan 构造函数带 JoinType 参数（默认 INNER_JOIN）
+//   第 2 章  DISTINCT   —— 去重计划节点
+//   第 3 章  集合运算   —— UnionPlan 扩展（INTERSECT/EXCEPT 语义）
+//   第 6 章  OR         —— 连接树计划改造
+//   第 9 章  视图       —— 视图展开计划
+//   第 10 章 窗口函数   —— PlanTag 新增 T_Window + WindowPlan 类
+//   第 12 章 Hash Join  —— PlanTag 新增 T_HashJoin
+// ============================================================================
+
 #include <cassert>
 #include <cstring>
 #include <memory>
@@ -19,6 +43,7 @@ See the Mulan PSL v2 for more details. */
 
 #include "parser/parser.h"
 
+// 计划类型标记：标识每个 Plan 节点对应的执行器类型（扫描/连接/投影/聚合/DDL/DML 等）
 typedef enum PlanTag{
     T_Invalid = 1,
     T_Help,
@@ -68,6 +93,8 @@ public:
 class ScanPlan : public Plan
 {
     public:
+        // 构造：按标签（SeqScan/IndexScan）记录表名、条件与索引列，
+        // 并从表元数据加载列信息 cols_ 与行宽 len_（条件随后供扫描执行器使用）
         ScanPlan(PlanTag tag, SmManager *sm_manager, std::string tab_name, std::vector<Condition> conds, std::vector<std::string> index_col_names)
         {
             Plan::tag = tag;
@@ -104,6 +131,8 @@ class ScanPlan : public Plan
 class JoinPlan : public Plan
 {
     public:
+        // 构造：记录连接类型 tag（NestLoop/SortMerge）、左右子树与连接条件；
+        // 默认内连接，INLJ 标记默认为 false
         JoinPlan(PlanTag tag, std::shared_ptr<Plan> left, std::shared_ptr<Plan> right, std::vector<Condition> conds)
         {
             Plan::tag = tag;
@@ -136,6 +165,7 @@ class JoinPlan : public Plan
 class ProjectionPlan : public Plan
 {
     public:
+        // 构造：记录子计划与投影列（show_star_ 默认 false，EXPLAIN 时按需置 true）
         ProjectionPlan(PlanTag tag, std::shared_ptr<Plan> subplan, std::vector<TabCol> sel_cols)
         {
             Plan::tag = tag;
@@ -152,6 +182,7 @@ class ProjectionPlan : public Plan
 class FilterPlan : public Plan
 {
     public:
+        // 构造：把过滤条件包在子计划之上（tag 固定为 T_Filter）
         FilterPlan(std::shared_ptr<Plan> subplan, std::vector<Condition> conds)
         {
             Plan::tag = T_Filter;
@@ -166,6 +197,7 @@ class FilterPlan : public Plan
 class SortPlan : public Plan
 {
     public:
+        // 构造：单列排序计划（排序列 + 是否降序，包在子计划之上）
         SortPlan(PlanTag tag, std::shared_ptr<Plan> subplan, TabCol sel_col, bool is_desc)
         {
             Plan::tag = tag;
@@ -184,6 +216,7 @@ class SortPlan : public Plan
 class MultiSortPlan : public Plan
 {
     public:
+        // 构造：多列排序计划（排序列列表 + 对应升降序标志）
         MultiSortPlan(std::shared_ptr<Plan> subplan, 
                      std::vector<TabCol> sort_cols, 
                      std::vector<bool> is_descs)
@@ -202,6 +235,8 @@ class MultiSortPlan : public Plan
 class AggregatePlan : public Plan
 {
     public:
+        // 构造：聚合计划（投影列 + 聚合类型 + GROUP BY 列 + HAVING 条件 +
+        // 列别名 + DISTINCT 标志；is_distinct 缺省时默认全部非 distinct）
         AggregatePlan(PlanTag tag, std::shared_ptr<Plan> subplan,
                      std::vector<TabCol> sel_cols,
                      std::vector<AggType> agg_types,
@@ -237,6 +272,7 @@ class AggregatePlan : public Plan
 class MinMaxIndexAggregatePlan : public Plan
 {
     public:
+        // 构造：MIN/MAX 索引聚合计划（表名 + 前缀等值条件 + 索引列 + 聚合列/类型 + 输出列）
         MinMaxIndexAggregatePlan(std::string tab_name,
                                  std::vector<Condition> conds,
                                  std::vector<std::string> index_col_names,
@@ -265,6 +301,7 @@ class MinMaxIndexAggregatePlan : public Plan
 class CountIndexAggregatePlan : public Plan
 {
     public:
+        // 构造：COUNT 索引聚合计划（表名 + 索引范围条件 + 索引列 + COUNT(*) 标志 + 输出列）
         CountIndexAggregatePlan(std::string tab_name,
                                 std::vector<Condition> conds,
                                 std::vector<std::string> index_col_names,
@@ -290,6 +327,7 @@ class CountIndexAggregatePlan : public Plan
 class LimitPlan : public Plan
 {
     public:
+        // 构造：LIMIT 计划（限制行数 limit，复用 T_Sort tag）
         LimitPlan(std::shared_ptr<Plan> subplan, int limit)
         {
             Plan::tag = T_Sort;  // 复用已有 tag
@@ -305,6 +343,8 @@ class LimitPlan : public Plan
 class DMLPlan : public Plan
 {
     public:
+        // 构造：DML 计划（INSERT/DELETE/UPDATE/SELECT 共用；
+        // 记录子计划 + 表名 + 插入值 + 条件 + SET 赋值子句）
         DMLPlan(PlanTag tag, std::shared_ptr<Plan> subplan,std::string tab_name,
                 std::vector<Value> values, std::vector<Condition> conds,
                 std::vector<SetClause> set_clauses)
@@ -328,6 +368,8 @@ class DMLPlan : public Plan
 class DDLPlan : public Plan
 {
     public:
+        // 构造：DDL 计划（CREATE/DROP TABLE 与 CREATE/DROP INDEX 共用；
+        // 记录表名 + 索引列名列表 + 建表列定义）
         DDLPlan(PlanTag tag, std::string tab_name, std::vector<std::string> col_names, std::vector<ColDef> cols)
         {
             Plan::tag = tag;
@@ -345,6 +387,7 @@ class DDLPlan : public Plan
 class OtherPlan : public Plan
 {
     public:
+        // 构造：其他语句计划（help/show/desc/事务控制等，仅携带可选的表名）
         OtherPlan(PlanTag tag, std::string tab_name)
         {
             Plan::tag = tag;
@@ -358,6 +401,7 @@ class OtherPlan : public Plan
 class SetKnobPlan : public Plan
 {
     public:
+        // 构造：SET enable_xxx 开关计划（旋钮类型 + 布尔值）
         SetKnobPlan(ast::SetKnobType knob_type, bool bool_value) {
             Plan::tag = T_SetKnob;
             set_knob_type_ = knob_type;
@@ -371,6 +415,7 @@ class SetKnobPlan : public Plan
 class SetIsolationLevelPlan : public Plan
 {
     public:
+        // 构造：SET TRANSACTION ISOLATION LEVEL 计划（隔离级别枚举）
         SetIsolationLevelPlan(ast::SvIsolationLevel level) {
             Plan::tag = T_SetIsolationLevel;
             isolation_level_ = level;
@@ -382,6 +427,7 @@ class SetIsolationLevelPlan : public Plan
 class SetOutputFilePlan : public Plan
 {
     public:
+        // 构造：SET OUTPUT_FILE 开关计划（on 表示开启输出文件）
         SetOutputFilePlan(bool on) {
             Plan::tag = T_SetOutputFile;
             output_file_on_ = on;
@@ -393,6 +439,7 @@ class SetOutputFilePlan : public Plan
 class LoadPlan : public Plan
 {
     public:
+        // 构造：LOAD 计划（CSV 文件名 + 目标表名）
         LoadPlan(std::string file_name, std::string tab_name) {
             Plan::tag = T_Load;
             file_name_ = std::move(file_name);
@@ -402,9 +449,11 @@ class LoadPlan : public Plan
     std::string tab_name_;
 };
 
+// EXPLAIN / EXPLAIN ANALYZE 计划：包裹被分析的子计划与表->别名映射
 class ExplainPlan : public Plan
 {
     public:
+        // 构造：EXPLAIN 计划（analyze=true 执行并统计行数；携带别名映射用于输出）
         ExplainPlan(bool analyze, std::shared_ptr<Plan> subplan, 
                     std::map<std::string, std::string> table_to_alias = {})
         {
@@ -423,6 +472,7 @@ class ExplainPlan : public Plan
 class UnionPlan : public Plan
 {
     public:
+        // 构造：UNION 计划（各分支子计划 + 统一输出列元信息 + 输出记录长度）
         UnionPlan(std::vector<std::shared_ptr<Plan>> subplans,
                   std::vector<ColMeta> output_cols,
                   size_t output_len)
@@ -438,6 +488,7 @@ class UnionPlan : public Plan
         size_t output_len_;                            // 输出记录长度
 };
 
+// plannerInfo：SELECT 规划中间上下文（AST + 条件/投影列 + 扫描子计划 + SET 子句）
 class plannerInfo{
     public:
     std::shared_ptr<ast::SelectStmt> parse;
@@ -446,6 +497,7 @@ class plannerInfo{
     std::shared_ptr<Plan> plan;
     std::vector<std::shared_ptr<Plan>> table_scan_executors;
     std::vector<SetClause> set_clauses;
+    // 构造：绑定 SELECT 语句 AST
     plannerInfo(std::shared_ptr<ast::SelectStmt> parse_):parse(std::move(parse_)){}
 
 };

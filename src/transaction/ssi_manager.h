@@ -1,3 +1,12 @@
+// ============================================================================
+// 文件头注释（2026 备赛注释工程：仅增加注释，未改动任何代码）
+// ----------------------------------------------------------------------------
+// 文件作用：SSI（Serializable Snapshot Isolation）管理器。记录每个事务的读集合
+//   （点读 + 谓词/范围读）与写集合，在读/写操作时检测 rw 反依赖并判定 SSI
+//   危险结构（Tin ->rw Tpivot ->rw Tout，区间重叠且 Tout 提交早于/等于 Tin），
+//   回滚冲突事务，实现可串行化快照隔离。判定约定详见下方模块说明。
+// ============================================================================
+
 /* SSI (Serializable Snapshot Isolation) 管理器
  *
  * 职责：
@@ -290,16 +299,19 @@ public:
 private:
     // ========== 内部工具函数（调用前需持有 latch_）==========
 
+    // 登记一条 rw 反依赖边：reader --rw--> writer（出边/入边双向维护）
     void add_rw_dep_nolock(txn_id_t reader, txn_id_t writer) {
         rw_out_edges_[reader].insert(writer);
         rw_in_edges_[writer].insert(reader);
     }
 
+    // 读取事务 start_ts（未登记返回 INVALID_TS，调用方按"保守并发"处理）
     timestamp_t get_start_ts_nolock(txn_id_t txn_id) const {
         auto it = txn_start_ts_.find(txn_id);
         return (it != txn_start_ts_.end()) ? it->second : INVALID_TS;
     }
 
+    // 读取事务 commit_ts（未提交返回 INVALID_TS）
     timestamp_t get_commit_ts_nolock(txn_id_t txn_id) const {
         auto it = committed_txns_.find(txn_id);
         return (it != committed_txns_.end()) ? it->second : INVALID_TS;

@@ -9,6 +9,22 @@ MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 See the Mulan PSL v2 for more details. */
 
 #pragma once
+// ============================================================================
+// 文件头注释（2026 备赛注释工程：仅增加注释，未改动任何代码）
+// ----------------------------------------------------------------------------
+// 文件作用：INSERT 执行器。把 VALUES 中的一行值写入目标表的数据文件
+//   （RmFileHandle），并同步维护该表所有索引（InsertRecord / insert_entry）。
+//
+// 核心成员：
+//   tab_       —— 目标表元数据（列定义）
+//   values_    —— 待插入的一行值（与列一一对应）
+//   fh_ / tab_name_ —— 表数据文件句柄 / 表名
+//   ctx_       —— 执行上下文（事务等）
+//
+// 执行流程（beginTuple）：取 values_ → 校验列数/类型 → 计算 record 长度 →
+//   fh_->insert_record 写入数据页 → 逐索引 insert_entry。
+// 涉及：第 1 章外连接无关；NULL 透传工程不涉及（本执行器不产生 NULL 标记）。
+// ============================================================================
 #include "execution_defs.h"
 #include "execution_manager.h"
 #include "executor_abstract.h"
@@ -27,6 +43,7 @@ class InsertExecutor : public AbstractExecutor {
     SmManager *sm_manager_;
 
    public:
+    // 构造：绑定存储管理器/表名/待插入值，校验列数并取表数据文件句柄
     InsertExecutor(SmManager *sm_manager, const std::string &tab_name, std::vector<Value> values, Context *context) {
         sm_manager_ = sm_manager;
         tab_ = sm_manager_->db_.get_table(tab_name);
@@ -39,6 +56,8 @@ class InsertExecutor : public AbstractExecutor {
         context_ = context;
     };
 
+    // 执行插入：构造记录字节 → 物理插入（WAL/屏障/延迟可见）→ 逐索引插入 →
+    // MVCC 冲突检测与版本链创建 → 写集与 SSI 追踪；唯一键冲突回滚并抛可重试异常
     std::unique_ptr<RmRecord> Next() override {
         // 2PL: 对表加意向排他锁（非 MVCC 模式下的并发控制）
         if (context_ != nullptr && context_->txn_ != nullptr && context_->lock_mgr_ != nullptr &&
@@ -248,5 +267,6 @@ class InsertExecutor : public AbstractExecutor {
 
         return nullptr;
     }
+    // 返回插入行的物理 RID
     Rid &rid() override { return rid_; }
 };

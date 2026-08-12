@@ -8,6 +8,23 @@ EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
 MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 See the Mulan PSL v2 for more details. */
 
+// ============================================================================
+// 文件头注释（2026 线下功能题备赛专用，仅增加注释，未改动任何代码）
+// ----------------------------------------------------------------------------
+// 文件作用：语句执行管理器。接收解析后的语句 → Planner 规划 → Portal 执行 →
+//   wire/CLI 输出。关键位置：
+//   execute() 分支分发 —— SetKnobPlan 处理 SET 旋钮（L302，第 12 章追加
+//       EnableHashJoin case）；视图 DDL 执行（第 9 章）
+//   add_row / send_row —— null_flags 输出（L506/L528，第 0.3 节）；CLI captions
+//       （L544-553，第 10 章窗口列名输出）
+//
+// 涉及章节（《2026年线下功能题完整修改方案.md》）：
+//   第 0.3 节 NULL 透传 —— 输出端把 executorTreeRoot->null_flags() 传给 wire
+//   第 9 章  视图        —— 视图 DDL 执行
+//   第 10 章 窗口函数    —— 输出列名/captions 支持窗口列
+//   第 12 章 Hash Join   —— SetKnobPlan 追加 case（set_enable_hashjoin_join）
+// ============================================================================
+
 #include "execution_manager.h"
 
 #include "executor_delete.h"
@@ -35,6 +52,7 @@ See the Mulan PSL v2 for more details. */
 #include <sys/types.h>
 #include "errors.h"
 
+// help 命令输出文本：列出支持的 SQL 语法（HELP 时写入输出缓冲）
 const char *help_info = "Supported SQL syntax:\n"
                    "  command ;\n"
                    "command:\n"
@@ -996,6 +1014,7 @@ std::string QlManager::format_plan_recursive(std::shared_ptr<Plan> plan, int dep
     return ss.str();
 }
 
+// 收集计划树涉及的全部表名（穿透 Filter/Project 至 Scan/Join 叶子节点，EXPLAIN 用）
 void QlManager::collect_table_names(std::shared_ptr<Plan> plan, std::set<std::string>& tables) {
     if (auto scan_plan = std::dynamic_pointer_cast<ScanPlan>(plan)) {
         tables.insert(scan_plan->tab_name_);
@@ -1012,6 +1031,7 @@ void QlManager::collect_table_names(std::shared_ptr<Plan> plan, std::set<std::st
     }
 }
 
+// 比较运算符枚举转字符串（EXPLAIN 输出用）
 std::string QlManager::comp_op_to_str(CompOp op) {
     switch (op) {
         case OP_EQ: return "=";
@@ -1024,6 +1044,7 @@ std::string QlManager::comp_op_to_str(CompOp op) {
     }
 }
 
+// 值转字符串（INT 十进制 / FLOAT %f 格式 / STRING 带单引号，EXPLAIN 输出用）
 std::string QlManager::value_to_str(const Value& val) {
     std::stringstream ss;
     if (val.type == TYPE_INT) {

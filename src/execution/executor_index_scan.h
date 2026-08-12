@@ -10,6 +10,23 @@ See the Mulan PSL v2 for more details. */
 
 #pragma once
 
+// ============================================================================
+// 文件头注释（2026 备赛注释工程：仅增加注释，未改动任何代码）
+// ----------------------------------------------------------------------------
+// 文件作用：索引扫描执行器（IndexScan）。利用 B+ 树索引按条件（conds_）
+//   定位起始键，通过索引有序遍历获取满足范围的记录，避免全表扫描。
+//
+// 核心元素：
+//   swap_op —— 静态映射表：列在条件右侧时把比较符对调（如 > 变 <）
+//   ih_ / index_meta_ / index_col_names_ —— 索引句柄 / 索引元数据 / 索引列名
+//   conds_ —— 下推到索引的条件（等值前缀可做点查，范围条件做区间定位）
+//   fh_ / tab_ —— 表数据文件句柄 / 表元数据
+//
+// 执行流程（beginTuple）：按最左匹配取第一个不等值条件做区间起点 → 索引
+//   lower_bound / 顺序扫描 → 对每行评估全部条件（含非索引列残余条件）。
+// 涉及：第 4/5 章 LIKE / IS NULL —— eval_conds 需支持新比较符。
+// ============================================================================
+
 #include <limits.h>
 #include <float.h>
 
@@ -22,6 +39,8 @@ See the Mulan PSL v2 for more details. */
 #include "transaction/ssi_manager.h"
 #include "transaction/txn_defs.h"
 
+// 比较符对调表：条件左操作数不是本表列（如"常量 op 列"形式）时交换左右操作数，
+// 同时把比较符对调（如 > 变 <），保证 lhs 恒落在本表列上再交给索引/过滤求值。
 static std::map<CompOp, CompOp> swap_op = {
     {OP_EQ, OP_EQ}, {OP_NE, OP_NE}, {OP_LT, OP_GT},
     {OP_GT, OP_LT}, {OP_LE, OP_GE}, {OP_GE, OP_LE},
@@ -595,6 +614,12 @@ class IndexScanExecutor : public AbstractExecutor {
     }
 
 
+    // 开始迭代：三路初始化并发射第一条结果 ——
+    //   - all_eq_（方案 B 点查）：构建精确索引键，get_value 逐候选重建版本链 + 键级
+    //     补漏（deleted/moved key 探测），输出候选行列表；
+    //   - has_ordered_（ORDER BY + LIMIT 下推）：索引正/逆序收集有序行，达 limit_ 提前短路；
+    //   - 其余（范围扫描）：逐索引列填充 lower_/upper_ 键区间，扫描 + 补充记录归并发射。
+    // SSI 层在此登记谓词读并检测读端依赖（形成危险结构即 abort）。
     void beginTuple() override {
         // 方案 B：每次重新扫描前重置 all_eq 点查状态（begin 可能被复用）。
         point_mode_ = false;
@@ -986,6 +1011,8 @@ class IndexScanExecutor : public AbstractExecutor {
     }
 
 
+    // 推进到下一条：点查/有序路径逐条输出候选行（含 SSI 点读追踪）；
+    // 范围路径继续从"索引流前瞻 + 补充记录"两路归并取下一条
     void nextTuple() override {
         if (point_mode_) {
             // 方案 B：all_eq 点查从 beginTuple 构建好的候选行列表逐条输出
@@ -1018,17 +1045,23 @@ class IndexScanExecutor : public AbstractExecutor {
         produce_merged();
     }
 
+    // 返回当前缓存记录（move 语义，取走即清空）
     std::unique_ptr<RmRecord> Next() override { 
         return std::move(rm_record_); 
     }
 
+    // 当前行 RID
     Rid &rid() override { return rid_; }
     
+    // 输出列元数据（与表列一致）
     const std::vector<ColMeta> &cols() const override { return cols_; }
     
+    // 输出元组长度
     size_t tupleLen() const override { return len_; }
     
+    // 迭代结束判断
     bool is_end() const override { return is_end_; }
     
+    // 执行器类型名
     std::string getType() override { return "IndexScanExecutor"; }
 };

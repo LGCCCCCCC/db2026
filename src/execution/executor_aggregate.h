@@ -10,6 +10,21 @@ See the Mulan PSL v2 for more details. */
 
 #pragma once
 
+// ============================================================================
+// 文件头注释（2026 备赛注释工程：仅增加注释，未改动任何代码）
+// ----------------------------------------------------------------------------
+// 文件作用：聚合执行器 v1（AggregateExecutor，无 GROUP BY 的整表聚合）。
+//   对子执行器全部输出累积 COUNT / SUM / AVG / MAX / MIN，输出单行结果。
+//
+// 核心元素：
+//   AggregateKey —— 分组键（空 = 无分组）
+//   AggregateValue —— 分组累积值（values）+ HAVING 中间值（having_values）
+//   aggregators_ —— 每个聚合列一个 Aggregator（accumulate/evaluate）
+//
+// 与 executor_aggregate_v2.h 的关系：v1 简单版，v2 支持 GROUP BY 哈希分组。
+//   实际工程以 v2 为主，本文件保留兼容。
+// ============================================================================
+
 #include "execution_defs.h"
 #include "execution_manager.h"
 #include "executor_abstract.h"
@@ -29,6 +44,7 @@ struct AggregateValue {
 };
 
 struct AggregateKeyHash {
+    // 分组键哈希：对每个分组值按类型取标准哈希后异或（配合 AggregateKeyEqual 使用）
     std::size_t operator()(const AggregateKey& key) const {
         std::size_t hash = 0;
         for (const auto& value : key.group_bys) {
@@ -52,6 +68,7 @@ struct AggregateKeyHash {
 };
 
 struct AggregateKeyEqual {
+    // 分组键相等比较：分组值列表逐值相等即视为同一组
     bool operator()(const AggregateKey& lhs, const AggregateKey& rhs) const {
         return lhs.group_bys == rhs.group_bys;
     }
@@ -59,6 +76,7 @@ struct AggregateKeyEqual {
 
 class AggregateHashTable {
 public:
+    // 构造：绑定聚合类型 / HAVING 条件 / DISTINCT 标记（供哈希表累积与去重）
     AggregateHashTable(const std::vector<AggType>& agg_types,
                       const std::vector<Condition>& having_conds,
                       const std::vector<bool>& is_distinct)
@@ -80,6 +98,8 @@ public:
         return key;
     }
 
+    // 生成分组的初始聚合值：COUNT=1、MAX/MIN/SUM/AVG 取首行值、AGG_COL 空占位；
+    // HAVING 侧同样按聚合类型初始化（COUNT=1、其余取首行）
     auto generateInitialAggregateValue(const AggregateValue& input) -> AggregateValue {
         std::vector<Value> values;
         std::vector<Value> having_values;
@@ -159,6 +179,8 @@ public:
         return true;
     }
 
+    // 合并聚合值到已有分组：COUNT 累加（DISTINCT 首次出现才加）、MAX/MIN 比较保留、
+    // SUM/AVG 用 binary64（double）中间累加避免多次舍入误差；HAVING 侧按同样规则合并
     void combineAggregateValues(AggregateValue* result, const AggregateValue& input,
                                 const AggregateKey& agg_key) {
         for (std::size_t i = 0; i < agg_types_.size(); i++) {
@@ -335,6 +357,8 @@ public:
         return true;
     }
 
+    // 插入或合并一个分组：新键时登记 DISTINCT 首值 / 双精度累加和 / AVG 计数 / 插入顺序，
+    // 并调用 generateInitialAggregateValue 初始化；已有键时调用 combineAggregateValues 累积
     void insertCombine(const AggregateKey& agg_key, const AggregateValue& agg_val) {
         if (hash_table_.count(agg_key) == 0) {
             // 登记 SELECT distinct 值（首行）
@@ -423,6 +447,9 @@ private:
     std::vector<bool> null_flags_;
 
 public:
+    // 构造：绑定子执行器与聚合配置（聚合类型/HAVING 条件/DISTINCT 标记），为每个
+    // 选择列解析输入列索引并构造输出列元数据（别名、COUNT(*) 虚拟列、COUNT 为 INT、
+    // AVG 为 FLOAT、offset 紧凑排列），同时解析 HAVING 列与 GROUP BY 列的输入索引
     AggregateExecutor(std::unique_ptr<AbstractExecutor> prev,
                      const std::vector<TabCol>& sel_cols,
                      std::vector<AggType> agg_types,
@@ -547,6 +574,9 @@ public:
         context_ = context;
     }
 
+    // 开始迭代：清空哈希表并遍历子执行器，逐行提取分组键 / SELECT 聚合值 / HAVING 值
+    // 后 insertCombine 累积；结束后定位第一个满足全部 HAVING 条件的组；空输入且无分组
+    // 无普通列时置 is_empty_table_（输出一行默认聚合值）
     void beginTuple() override {
         ht_.hash_table_.clear();
         ht_.insertion_order_.clear();
@@ -743,6 +773,7 @@ public:
         }
     }
 
+    // 推进到下一个满足全部 HAVING 条件的组（空表情况一次性消费后进入结束态）
     void nextTuple() override {
         if (is_empty_table_) {
             is_empty_table_ = false;
@@ -765,6 +796,9 @@ public:
         }
     }
 
+    // 生成当前组的输出行：空表时返回默认聚合值（COUNT=0 / SUM=0 / AVG=0.0，MAX/MIN 置
+    // NULL 标志），正常组按插入顺序写分组列字节（AGG_COL）与聚合列结果（COUNT 计数、
+    // AVG 用 double 累加和 / 计数、SUM 按输出类型最后一次舍入、MAX/MIN 输出累积字节）
     std::unique_ptr<RmRecord> Next() override {
         auto record = std::make_unique<RmRecord>(len_);
         null_flags_.assign(agg_types_.size(), false);
@@ -886,8 +920,10 @@ public:
         return std::move(record);
     }
 
+    // 当前行 RID（聚合器返回占位）
     Rid& rid() override { return rid_; }
 
+    // 迭代结束判断：空表只输出一行；正常按组遍历位置
     bool is_end() const {
         if (is_empty_table_) {
             return false;
@@ -895,10 +931,14 @@ public:
         return ordered_idx_ >= ht_.insertion_order_.size();
     }
 
+    // 输出列元数据（紧凑排列的选择列）
     const std::vector<ColMeta>& cols() const override { return sel_cols_; }
 
+    // 输出元组长度
     size_t tupleLen() const override { return len_; }
 
+    // 比较聚合结果值与常量：INT/FLOAT 类型提升后统一按字节比较，再按运算符判定
+    // （HAVING 过滤用；l_rec 为聚合中间值，r_rec 为常量）
     static bool cmp_cond(const Value& l_rec, const Value& r_rec, const Condition& cond) {
         // 确保两个值的 raw 都已初始化
         Value l_copy = l_rec;
@@ -967,7 +1007,9 @@ public:
         }
     }
 
+    // 返回当前行各列的 SQL NULL 标记（空输入上 MAX/MIN 为 NULL）
     const std::vector<bool> *null_flags() const override { return &null_flags_; }
 
+    // 执行器类型名
     std::string getType() { return "AggregateExecutor"; }
 };

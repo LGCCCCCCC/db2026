@@ -10,11 +10,21 @@ See the Mulan PSL v2 for more details. */
 
 #pragma once
 
+// ============================================================================
+// 文件头注释（2026 备赛注释工程：仅增加注释，未改动任何代码）
+// ----------------------------------------------------------------------------
+// 文件作用：错误/异常类型定义。RMDBError 基类（带 "Error: " 前缀的消息）+
+//   InternalError / UnixError / 文件系统错误（FileNotFound / FileExists /
+//   FileNotOpen / FileNotClosed 等）派生异常，供各层 throw 后由 portal 统一捕获。
+// ============================================================================
+
 #include <cerrno>
 #include <cstring>
 #include <string>
 #include <vector>
 
+// 异常基类：所有 RMDB 运行时错误的公共父类型，消息统一带 "Error: " 前缀
+// （由 portal / 连接层统一捕获并回传客户端）
 class RMDBError : public std::exception {
    public:
     RMDBError() : _msg("Error: ") {}

@@ -50,8 +50,10 @@ auto buffer_pool_manager = std::make_unique<BufferPoolManager>(TEST_BUFFER_POOL_
 
 std::unordered_map<int, char *> mock;  // fd -> buffer
 
+// 取 mock 缓冲中指定页的起始指针（与磁盘页大小一致，按页偏移索引）
 char *mock_get_page(int fd, int page_no) { return &mock[fd][page_no * PAGE_SIZE]; }
 
+// 校验磁盘上页内容与 mock 缓冲一致（读盘比较，验证刷盘正确性）
 void check_disk(int fd, int page_no) {
     char buf[PAGE_SIZE];
     disk_manager->read_page(fd, page_no, buf, PAGE_SIZE);
@@ -59,6 +61,7 @@ void check_disk(int fd, int page_no) {
     assert(memcmp(buf, mock_buf, PAGE_SIZE) == 0);
 }
 
+// 校验所有文件的所有页与 mock 一致
 void check_disk_all() {
     for (auto &file : mock) {
         int fd = file.first;
@@ -68,6 +71,7 @@ void check_disk_all() {
     }
 }
 
+// 校验缓冲池中页内容与 mock 缓冲一致（fetch 后比较再 unpin）
 void check_cache(int fd, int page_no) {
     Page *page = buffer_pool_manager->fetch_page(PageId{fd, page_no});
     char *mock_buf = mock_get_page(fd, page_no);  // &mock[fd][page_no * PAGE_SIZE];
@@ -75,6 +79,7 @@ void check_cache(int fd, int page_no) {
     buffer_pool_manager->unpin_page(PageId{fd, page_no}, false);
 }
 
+// 校验所有文件的所有页与 mock 一致
 void check_cache_all() {
     for (auto &file : mock) {
         int fd = file.first;
@@ -84,6 +89,7 @@ void check_cache_all() {
     }
 }
 
+// 填充 size 字节随机数据到 buf（构造随机记录/页内容用）
 void rand_buf(int size, char *buf) {
     for (int i = 0; i < size; i++) {
         int rand_ch = rand() & 0xff;
@@ -91,6 +97,7 @@ void rand_buf(int size, char *buf) {
     }
 }
 
+// 随机选取一个已打开文件的 fd
 int rand_fd() {
     assert(mock.size() == MAX_FILES);
     int fd_idx = rand() % MAX_FILES;
@@ -101,14 +108,18 @@ int rand_fd() {
     return it->first;
 }
 
+// Rid 哈希仿函数（无序遍历的测试 mock 键用）
 struct rid_hash_t {
     size_t operator()(const Rid &rid) const { return (rid.page_no << 16) | rid.slot_no; }
 };
 
+// Rid 相等仿函数
 struct rid_equal_t {
     bool operator()(const Rid &x, const Rid &y) const { return x.page_no == y.page_no && x.slot_no == y.slot_no; }
 };
 
+// 全面校验：mock 中每条记录在文件句柄中可读且内容一致，随机探测存在性，
+// 并验证 RmScan 全扫描命中的记录数与 mock 一致
 void check_equal(const RmFileHandle *file_handle,
                  const std::unordered_map<Rid, std::string, rid_hash_t, rid_equal_t> &mock) {
     // Test all records

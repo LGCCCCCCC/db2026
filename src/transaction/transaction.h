@@ -10,6 +10,17 @@ See the Mulan PSL v2 for more details. */
 
 #pragma once
 
+// ============================================================================
+// 文件头注释（2026 备赛注释工程：仅增加注释，未改动任何代码）
+// ----------------------------------------------------------------------------
+// 文件作用：事务对象（Transaction）。记录事务 ID、隔离级别、状态机、
+//   写集合（WriteRecord 链表，供回滚/撤销）、锁集合与索引写集合
+//   （abort 时同步恢复索引条目）。
+//   UndoLink —— MVCC 版本链上前版本链接（txn_id + 日志索引）
+//   UndoLog —— 撤销日志（删除标记 / 修改字段 / 旧值 / 时间戳 / 前版本链接）
+// 并发控制见 transaction_manager.h / mvcc_manager.h / ssi_manager.h。
+// ============================================================================
+
 #include <atomic>
 #include <deque>
 #include <memory>
@@ -57,6 +68,7 @@ struct UndoLog {
 
 class Transaction {
    public:
+    // 构造函数：初始化事务 ID 与隔离级别，创建写集/锁集/索引页集，记录创建线程与 prev_lsn
     explicit Transaction(txn_id_t txn_id, IsolationLevel isolation_level = IsolationLevel::REPEATABLE_READ)
         : state_(TransactionState::DEFAULT), isolation_level_(isolation_level), txn_id_(txn_id) {
         write_set_ = std::make_shared<std::deque<WriteRecord *>>();
@@ -69,40 +81,57 @@ class Transaction {
 
     ~Transaction() = default;
 
+    // ---- 身份与线程 ----
+    /** @return 事务 ID */
     inline txn_id_t get_transaction_id() { return txn_id_; }
 
+    /** @return 创建/执行本事务的线程 ID */
     inline std::thread::id get_thread_id() { return thread_id_; }
 
+    // ---- 事务模式（显式事务 / 单条 SQL 隐式事务）----
     inline void set_txn_mode(bool txn_mode) { txn_mode_ = txn_mode; }
     inline bool get_txn_mode() { return txn_mode_; }
 
+    // ---- MVCC 快照 ----
+    /** @brief 设置事务开始时间戳（begin 时 = 最后已发布提交时间戳） */
     inline void set_start_ts(timestamp_t start_ts) { start_ts_ = start_ts; }
+    /** @return 事务开始时间戳（快照点） */
     inline timestamp_t get_start_ts() { return start_ts_; }
 
+    /** @brief 记录 begin 时的活跃事务集合（MVCC 可见性判定用） */
     inline void set_active_at_begin(const std::set<txn_id_t>& active) { active_at_begin_ = active; }
     inline const std::set<txn_id_t>& get_active_at_begin() { return active_at_begin_; }
 
+    // ---- 隔离级别 ----
     inline IsolationLevel get_isolation_level() { return isolation_level_; }
     inline void set_isolation_level(IsolationLevel level) { isolation_level_ = level; }
 
+    // ---- 事务状态机 ----
     inline TransactionState get_state() { return state_; }
     inline void set_state(TransactionState state) { state_ = state; }
 
+    // ---- WAL 恢复链 ----
     inline lsn_t get_prev_lsn() { return prev_lsn_; }
     inline void set_prev_lsn(lsn_t prev_lsn) { prev_lsn_ = prev_lsn; }
 
+    // ---- 写集合（回滚/提交依据）----
     inline std::shared_ptr<std::deque<WriteRecord *>> get_write_set() { return write_set_; }  
     inline void append_write_record(WriteRecord* write_record) { write_set_->push_back(write_record); }
 
+    // ---- 索引页集合（abort 时同步恢复索引条目）----
     inline std::shared_ptr<std::deque<Page*>> get_index_deleted_page_set() { return index_deleted_page_set_; }
     inline void append_index_deleted_page(Page* page) { index_deleted_page_set_->push_back(page); }
 
     inline std::shared_ptr<std::deque<Page*>> get_index_latch_page_set() { return index_latch_page_set_; }
     inline void append_index_latch_page_set(Page* page) { index_latch_page_set_->push_back(page); }
 
+    // ---- 锁集合 ----
     inline std::shared_ptr<std::unordered_set<LockDataId>> get_lock_set() { return lock_set_; }
 
+    // ---- MVCC 时间戳 ----
+    /** @return 读时间戳（与 start_ts 对齐的快照） */
     inline timestamp_t get_read_ts() const { return read_ts_; }
+    /** @return 提交时间戳（commit 时分配） */
     inline timestamp_t get_commit_ts() const { return commit_ts_; }
 
     // 对齐：checkpoint 活跃事务 gate。
