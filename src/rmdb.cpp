@@ -80,7 +80,7 @@ static std::atomic<int64_t> last_checkpoint_offset{0};
 // 自动 checkpoint 阈值（字节）：默认 1GB，可用环境变量 RMDB_AUTO_CHECKPOINT_BYTES 覆盖
 int64_t auto_checkpoint_bytes() {
     static const int64_t threshold = [] {
-        constexpr int64_t kDefaultBytes = 2LL * 1024 * 1024 * 1024;
+        constexpr int64_t kDefaultBytes = 1LL * 1024 * 1024 * 1024;
         const char *configured = std::getenv("RMDB_AUTO_CHECKPOINT_BYTES");
         if (configured == nullptr || *configured == '\0') {
             return kDefaultBytes;
