@@ -13,7 +13,6 @@ See the Mulan PSL v2 for more details. */
 #include "execution_defs.h"
 #include "execution_manager.h"
 #include "executor_abstract.h"
-#include "execution_condition.h"
 #include "index/ix.h"
 #include "system/sm.h"
 #include "transaction/mvcc_manager.h"
@@ -144,8 +143,33 @@ class SeqScanExecutor : public AbstractExecutor {
     }
     
     bool eval_conds(const std::vector<ColMeta> &rec_cols, const std::vector<Condition> &conds, const RmRecord *rec) {
-        // 递归求值（支持 OR / NOT / AND 组）
-        return eval_conds_recursive(rec_cols, conds, rec);
+        for (auto &cond : conds) {
+            auto lhs_col = get_col(rec_cols, cond.lhs_col);
+            char *lhs_data = rec->data + lhs_col->offset;
+            char *rhs_data;
+            ColType rhs_type;
+            int rhs_len;
+            
+            if (cond.is_rhs_val) {
+                rhs_type = cond.rhs_val.type;
+                rhs_data = cond.rhs_val.raw->data;
+                rhs_len = cond.rhs_val.raw->size;
+            } else {
+                auto rhs_col = get_col(rec_cols, cond.rhs_col);
+                rhs_type = rhs_col->type;
+                rhs_data = rec->data + rhs_col->offset;
+                rhs_len = rhs_col->len;
+            }
+            
+            // 支持 INT 和 FLOAT 之间的比较
+            int cmp = compare_values(lhs_data, lhs_col->type, lhs_col->len,
+                                     rhs_data, rhs_type, rhs_len);
+            
+            if (!eval_cond(cmp, cond.op)) {
+                return false;
+            }
+        }
+        return true;
     }
     
     // 支持跨类型比较的函数

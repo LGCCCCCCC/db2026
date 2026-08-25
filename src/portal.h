@@ -16,9 +16,6 @@ See the Mulan PSL v2 for more details. */
 #include "optimizer/plan.h"
 #include "execution/executor_abstract.h"
 #include "execution/executor_nestedloop_join.h"
-#include "execution/executor_sortmerge_join.h"
-#include "execution/executor_hash_join.h"
-#include "execution/executor_semi_join.h"
 #include "execution/executor_index_nested_loop_join.h"
 #include "execution/executor_projection.h"
 #include "execution/executor_seq_scan.h"
@@ -31,8 +28,8 @@ See the Mulan PSL v2 for more details. */
 #include "execution/executor_multi_sort.h"
 #include "execution/executor_aggregate.h"
 #include "execution/executor_union.h"
+#include "execution/executor_intersect.h"
 #include "execution/executor_limit.h"
-#include "execution/executor_distinct.h"
 #include "common/common.h"
 #include "optimizer/plan_printer.h"
 
@@ -115,9 +112,6 @@ class Portal
                         } else if (auto limit_plan = std::dynamic_pointer_cast<LimitPlan>(plan)) {
                             // Limit 透传到子计划
                             extract_sel_cols(limit_plan->subplan_);
-                        } else if (auto distinct_plan = std::dynamic_pointer_cast<DistinctPlan>(plan)) {
-                            // Distinct 透传到子计划
-                            extract_sel_cols(distinct_plan->subplan_);
                         } else if (auto filter_plan = std::dynamic_pointer_cast<FilterPlan>(plan)) {
                             // Filter 递归处理其子计划
                             extract_sel_cols(filter_plan->subplan_);
@@ -125,6 +119,13 @@ class Portal
                             // Union 的输出列直接从 output_cols_ 获取
                             sel_cols.clear();
                             for (auto& col : union_plan->output_cols_) {
+                                TabCol tc = {.tab_name = col.tab_name, .col_name = col.name};
+                                sel_cols.push_back(tc);
+                            }
+                        } else if (auto intersect_plan = std::dynamic_pointer_cast<IntersectPlan>(plan)) {
+                            // Intersect 的输出列直接从 output_cols_ 获取
+                            sel_cols.clear();
+                            for (auto& col : intersect_plan->output_cols_) {
                                 TabCol tc = {.tab_name = col.tab_name, .col_name = col.name};
                                 sel_cols.push_back(tc);
                             }
@@ -184,8 +185,7 @@ class Portal
                 case T_Insert:
                 {
                     std::unique_ptr<AbstractExecutor> root =
-                            std::make_unique<InsertExecutor>(sm_manager_, x->tab_name_, x->values_,
-                                                             x->multi_values_, x->insert_col_names_, context);
+                            std::make_unique<InsertExecutor>(sm_manager_, x->tab_name_, x->values_, context);
             
                     return std::make_shared<PortalStmt>(PORTAL_DML_WITHOUT_SELECT, std::vector<TabCol>(), std::move(root), plan);
                 }
@@ -257,28 +257,6 @@ class Portal
                 return std::make_unique<IndexScanExecutor>(sm_manager_, x->tab_name_, x->conds_, x->index_col_names_, context);
             } 
         } else if(auto x = std::dynamic_pointer_cast<JoinPlan>(plan)) {
-            if (x->tag == T_HashJoin) {
-                // 哈希连接（等值连接）
-                std::unique_ptr<AbstractExecutor> left = convert_plan_executor(x->left_, context);
-                std::unique_ptr<AbstractExecutor> right = convert_plan_executor(x->right_, context);
-                return std::make_unique<HashJoinExecutor>(
-                    std::move(left), std::move(right), x->conds_);
-            }
-            if (x->tag == T_SortMerge) {
-                // 排序归并连接
-                std::unique_ptr<AbstractExecutor> left = convert_plan_executor(x->left_, context);
-                std::unique_ptr<AbstractExecutor> right = convert_plan_executor(x->right_, context);
-                return std::make_unique<SortMergeJoinExecutor>(
-                    std::move(left), std::move(right), x->conds_);
-            }
-            if (x->type == SEMI_JOIN || x->type == ANTI_JOIN) {
-                // 半连接/反连接：输出只含左表列
-                std::unique_ptr<AbstractExecutor> left = convert_plan_executor(x->left_, context);
-                std::unique_ptr<AbstractExecutor> right = convert_plan_executor(x->right_, context);
-                return std::make_unique<SemiJoinExecutor>(
-                    std::move(left), std::move(right), x->conds_,
-                    x->type == ANTI_JOIN);
-            }
             if (x->use_index_join_) {
                 // 使用索引嵌套循环连接
                 std::unique_ptr<AbstractExecutor> left = convert_plan_executor(x->left_, context);
@@ -292,8 +270,7 @@ class Portal
                 std::vector<Condition> conds_copy = x->conds_;
                 std::unique_ptr<AbstractExecutor> join = std::make_unique<NestedLoopJoinExecutor>(
                                     std::move(left), 
-                                    std::move(right), std::move(conds_copy),
-                                    x->type);
+                                    std::move(right), std::move(conds_copy));
                 return join;
             }
         } else if(auto x = std::dynamic_pointer_cast<MultiSortPlan>(plan)) {
@@ -318,14 +295,18 @@ class Portal
                 children.push_back(convert_plan_executor(subplan, context));
             }
             return std::make_unique<UnionExecutor>(
-                std::move(children), x->output_cols_, x->output_len_, x->is_all_);
+                std::move(children), x->output_cols_, x->output_len_);
+        } else if(auto x = std::dynamic_pointer_cast<IntersectPlan>(plan)) {
+            std::vector<std::unique_ptr<AbstractExecutor>> children;
+            for (auto& subplan : x->subplans_) {
+                children.push_back(convert_plan_executor(subplan, context));
+            }
+            return std::make_unique<IntersectExecutor>(
+                std::move(children), x->output_cols_, x->output_len_);
         } else if(auto x = std::dynamic_pointer_cast<LimitPlan>(plan)) {
             return std::make_unique<LimitExecutor>(
                 convert_plan_executor(x->subplan_, context),
-                static_cast<size_t>(x->limit_), static_cast<size_t>(x->offset_));
-        } else if(auto x = std::dynamic_pointer_cast<DistinctPlan>(plan)) {
-            return std::make_unique<DistinctExecutor>(
-                convert_plan_executor(x->subplan_, context));
+                static_cast<size_t>(x->limit_));
         }
         return nullptr;
     }

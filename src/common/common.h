@@ -19,9 +19,6 @@ See the Mulan PSL v2 for more details. */
 #include "record/rm_defs.h"
 #include "parser/ast.h"  // 包含AggType的完整定义
 
-class Query;  // 子查询支持：Condition 持有子查询 Query（完整定义在 analyze/analyze.h）
-class Plan;   // 子查询支持：子查询计划（完整定义在 optimizer/plan.h）
-
 
 struct TabCol {
     std::string tab_name;
@@ -159,31 +156,12 @@ enum CompOp { OP_EQ, OP_NE, OP_LT, OP_GT, OP_LE, OP_GE };
 enum ArithOp { ARITH_NONE, ARITH_ADD, ARITH_SUB, ARITH_MUL };
 
 struct Condition {
-    AggType agg_type = AGG_COL;  // 聚合类型
+    AggType agg_type;    // 聚合类型
     TabCol lhs_col;      // left-hand side column
-    CompOp op = OP_EQ;   // comparison operator
-    bool is_rhs_val = false;  // true if right-hand side is a value (not a column)
+    CompOp op;           // comparison operator
+    bool is_rhs_val;     // true if right-hand side is a value (not a column)
     TabCol rhs_col;      // right-hand side column
     Value rhs_val;       // right-hand side value
-
-    // ===== OR / NOT 逻辑支持 =====
-    bool is_or_ = false;                // OR 节点：children 任一为真即真
-    bool is_not_ = false;               // NOT 节点：取反
-    std::vector<Condition> children;    // 子条件（叶子时为空）
-
-    // ===== 扩展谓词支持 =====
-    bool is_like_ = false;              // LIKE 前缀匹配
-    std::string like_pattern_;          // LIKE 模式串
-    bool is_null_ = false;              // IS NULL
-    bool is_not_null_ = false;          // IS NOT NULL
-
-    // ===== WHERE 子查询（IN / EXISTS）支持 =====
-    bool is_subquery_ = false;      // 是否为子查询条件
-    bool sub_is_exists_ = false;    // EXISTS 模式
-    bool sub_is_in_ = false;        // IN 模式
-    bool sub_is_not_ = false;       // NOT IN / NOT EXISTS（取反）
-    std::shared_ptr<Query> sub_query_;  // 子查询 Query（analyze 阶段递归生成）
-    std::shared_ptr<Plan> sub_plan_;    // 子查询计划（planner 阶段生成，SemiJoin 右子树）
 };
 
 struct SetClause {

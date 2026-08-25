@@ -13,7 +13,6 @@ See the Mulan PSL v2 for more details. */
 #include "execution_defs.h"
 #include "execution_manager.h"
 #include "executor_abstract.h"
-#include "execution_condition.h"
 #include "index/ix.h"
 #include "system/sm.h"
 
@@ -138,8 +137,12 @@ class FilterExecutor : public AbstractExecutor {
     }
     
     static bool eval_conds(const std::vector<ColMeta> &rec_cols, const std::vector<Condition> &conds, const RmRecord *rec) {
-        // 递归求值（支持 OR / NOT / AND 组）
-        return eval_conds_recursive(rec_cols, conds, rec);
+        for (const auto &cond : conds) {
+            if (!eval_cond(rec_cols, cond, rec)) {
+                return false;
+            }
+        }
+        return true;
     }
 
     static std::vector<ColMeta>::const_iterator get_col(const std::vector<ColMeta> &rec_cols, const TabCol &target) {

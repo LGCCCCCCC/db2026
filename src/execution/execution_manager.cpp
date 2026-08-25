@@ -201,10 +201,6 @@ void QlManager::run_cmd_utility(std::shared_ptr<Plan> plan, txn_id_t *txn_id, Co
             planner_->set_enable_sortmerge_join(x->bool_value_);
             break;
         }
-        case ast::SetKnobType::EnableHashJoin: {
-            planner_->set_enable_hash_join(x->bool_value_);
-            break;
-        }
         default: {
             throw RMDBError("Not implemented!\n");
             break;
@@ -568,27 +564,8 @@ void QlManager::collect_stats_helper(std::shared_ptr<Plan> plan, Context *contex
     }
     if (auto limit_plan = std::dynamic_pointer_cast<LimitPlan>(plan)) {
         collect_stats_helper(limit_plan->subplan_, context);
-        // Limit 输出行数不超过 limit 值，且需跳过 offset 行
-        size_t limited = std::min(limit_plan->subplan_->rows_, (size_t)limit_plan->limit_);
-        plan->rows_ = (limited > (size_t)limit_plan->offset_) ? (limited - (size_t)limit_plan->offset_) : 0;
-        return;
-    }
-    if (auto distinct_plan = std::dynamic_pointer_cast<DistinctPlan>(plan)) {
-        // Distinct: 先统计子节点，再执行去重统计输出行数
-        collect_stats_helper(distinct_plan->subplan_, context);
-        try {
-            Portal fresh_portal(sm_manager_);
-            auto distinct_exec = std::make_unique<DistinctExecutor>(
-                fresh_portal.convert_plan_executor(distinct_plan->subplan_, context));
-            size_t distinct_rows = 0;
-            for (distinct_exec->beginTuple(); !distinct_exec->is_end(); distinct_exec->nextTuple()) {
-                if (distinct_exec->Next() != nullptr) distinct_rows++;
-            }
-            distinct_plan->rows_ = distinct_rows;
-        } catch (...) {
-            // 统计失败时继承子节点行数（保守估计）
-            distinct_plan->rows_ = distinct_plan->subplan_->rows_;
-        }
+        // Limit 输出行数不超过 limit 值
+        plan->rows_ = std::min(limit_plan->subplan_->rows_, (size_t)limit_plan->limit_);
         return;
     }
 
@@ -632,57 +609,25 @@ void QlManager::collect_stats_helper(std::shared_ptr<Plan> plan, Context *contex
             join_plan->rows_ = join_rows;
             // 更新右子树的 rows 为命中行数
             update_scan_rows(join_plan->right_, right_hits);
-        } else if (join_plan->type == SEMI_JOIN || join_plan->type == ANTI_JOIN) {
-            // 半连接/反连接：用 SemiJoinExecutor 精确统计输出行数（每左行至多输出一行）
-            size_t join_rows = 0;
-            try {
-                Portal fresh_portal(sm_manager_);
-                auto join_exec = std::make_unique<SemiJoinExecutor>(
-                    fresh_portal.convert_plan_executor(join_plan->left_, context),
-                    fresh_portal.convert_plan_executor(join_plan->right_, context),
-                    join_plan->conds_,
-                    join_plan->type == ANTI_JOIN);
-                for (join_exec->beginTuple(); !join_exec->is_end(); join_exec->nextTuple()) {
-                    if (join_exec->Next() != nullptr) join_rows++;
-                }
-            } catch (...) {
-                join_rows = 0;
-            }
-            join_plan->rows_ = join_rows;
         } else {
             // NLJ: 内表被外表的每一行重复扫描
-            // 右子树的 rows 按题目要求 = 左侧输入行数 × 右侧单次执行行数（仅内连接 NLJ 适用；SMJ 内表只扫一次）
-            if (join_plan->type == INNER_JOIN && join_plan->tag == T_NestLoop) {
-                multiply_row_counts(join_plan->right_, left_base_rows);
-            }
+            // 右子树的 rows 按题目要求 = 左侧输入行数 × 右侧单次执行行数
+            multiply_row_counts(join_plan->right_, left_base_rows);
             
             // 4. 执行 join 统计输出行数
             size_t join_rows = 0;
             try {
                 Portal fresh_portal(sm_manager_);
-                if (join_plan->tag == T_SortMerge) {
-                    auto join_exec = std::make_unique<SortMergeJoinExecutor>(
-                        fresh_portal.convert_plan_executor(join_plan->left_, context),
-                        fresh_portal.convert_plan_executor(join_plan->right_, context),
-                        join_plan->conds_);
-                    for (join_exec->beginTuple(); !join_exec->is_end(); join_exec->nextTuple()) {
-                        if (join_exec->Next() != nullptr) join_rows++;
-                    }
-                } else if (join_plan->tag == T_HashJoin) {
-                    auto join_exec = std::make_unique<HashJoinExecutor>(
-                        fresh_portal.convert_plan_executor(join_plan->left_, context),
-                        fresh_portal.convert_plan_executor(join_plan->right_, context),
-                        join_plan->conds_);
-                    for (join_exec->beginTuple(); !join_exec->is_end(); join_exec->nextTuple()) {
-                        if (join_exec->Next() != nullptr) join_rows++;
-                    }
-                } else {
-                    auto join_exec = std::make_unique<NestedLoopJoinExecutor>(
-                        fresh_portal.convert_plan_executor(join_plan->left_, context),
-                        fresh_portal.convert_plan_executor(join_plan->right_, context),
-                        join_plan->conds_, join_plan->type);
-                    for (join_exec->beginTuple(); !join_exec->is_end(); join_exec->nextTuple()) {
-                        if (join_exec->Next() != nullptr) join_rows++;
+                auto join_exec = std::make_unique<NestedLoopJoinExecutor>(
+                    fresh_portal.convert_plan_executor(join_plan->left_, context),
+                    fresh_portal.convert_plan_executor(join_plan->right_, context),
+                    join_plan->conds_
+                );
+                
+                for (join_exec->beginTuple(); !join_exec->is_end(); join_exec->nextTuple()) {
+                    auto rec = join_exec->Next();
+                    if (rec != nullptr) {
+                        join_rows++;
                     }
                 }
             } catch (const std::exception& e) {
@@ -756,18 +701,6 @@ std::string QlManager::get_display_name(const std::string& table_name, const std
     return table_name;  // 没有别名，返回原表名
 }
 
-// 连接类型 -> 字符串（EXPLAIN 输出用；内连接不输出，保持题目四/七格式）
-static const char* join_type_to_str(JoinType t) {
-    switch (t) {
-        case LEFT_JOIN:  return "LEFT";
-        case RIGHT_JOIN: return "RIGHT";
-        case FULL_JOIN:  return "FULL";
-        case SEMI_JOIN:  return "SemiJoin";
-        case ANTI_JOIN:  return "AntiJoin";
-        default:         return "";
-    }
-}
-
 // Recursive plan formatting
 std::string QlManager::format_plan_recursive(std::shared_ptr<Plan> plan, int depth, bool with_stats, const std::map<std::string, std::string>& table_to_alias) {
     std::stringstream ss;
@@ -782,16 +715,6 @@ std::string QlManager::format_plan_recursive(std::shared_ptr<Plan> plan, int dep
     }
     if (auto limit_plan = std::dynamic_pointer_cast<LimitPlan>(plan)) {
         return format_plan_recursive(limit_plan->subplan_, depth, with_stats, table_to_alias);
-    }
-    // DISTINCT：输出去重节点（便于观察 DISTINCT 去重后的行数）
-    if (auto distinct_plan = std::dynamic_pointer_cast<DistinctPlan>(plan)) {
-        ss << indent << "Distinct()";
-        if (with_stats) {
-            ss << " rows=" << plan->rows_;
-        }
-        ss << "\n";
-        ss << format_plan_recursive(distinct_plan->subplan_, depth + 1, with_stats, table_to_alias);
-        return ss.str();
     }
     
     if (auto proj_plan = std::dynamic_pointer_cast<ProjectionPlan>(plan)) {
@@ -825,7 +748,17 @@ std::string QlManager::format_plan_recursive(std::shared_ptr<Plan> plan, int dep
         ss << indent << "Filter(condition=[";
         std::vector<std::string> cond_strs;
         for (const auto& cond : filter_plan->conds_) {
-            cond_strs.push_back(cond_to_str(cond, table_to_alias));
+            std::stringstream cond_ss;
+            std::string display_table = get_display_name(cond.lhs_col.tab_name, table_to_alias);
+            cond_ss << display_table << "." << cond.lhs_col.col_name;
+            cond_ss << comp_op_to_str(cond.op);
+            if (cond.is_rhs_val) {
+                cond_ss << value_to_str(cond.rhs_val);
+            } else {
+                std::string display_rhs_table = get_display_name(cond.rhs_col.tab_name, table_to_alias);
+                cond_ss << display_rhs_table << "." << cond.rhs_col.col_name;
+            }
+            cond_strs.push_back(cond_ss.str());
         }
         std::sort(cond_strs.begin(), cond_strs.end());
         for (size_t i = 0; i < cond_strs.size(); i++) {
@@ -857,16 +790,7 @@ std::string QlManager::format_plan_recursive(std::shared_ptr<Plan> plan, int dep
         ss << ")\n";
     }
     else if (auto join_plan = std::dynamic_pointer_cast<JoinPlan>(plan)) {
-        ss << indent << "Join(";
-        // SMJ 输出 type=SortMerge；Hash 输出 type=HashJoin；其余非内连接输出连接类型；内连接不输出，保持题目四/七的格式
-        if (join_plan->tag == T_SortMerge) {
-            ss << "type=SortMerge, ";
-        } else if (join_plan->tag == T_HashJoin) {
-            ss << "type=HashJoin, ";
-        } else if (join_plan->type != INNER_JOIN) {
-            ss << "type=" << join_type_to_str(join_plan->type) << ", ";
-        }
-        ss << "tables=[";
+        ss << indent << "Join(tables=[";
         
         std::set<std::string> table_set;
         collect_table_names(join_plan, table_set);
@@ -954,52 +878,6 @@ std::string QlManager::value_to_str(const Value& val) {
     return ss.str();
 }
 
-// 递归打印条件树（OR/NOT/AND 组/叶子）
-std::string QlManager::cond_to_str(const Condition& cond, const std::map<std::string, std::string>& table_to_alias) {
-    if (cond.is_or_) {
-        std::stringstream ss;
-        ss << "(";
-        for (size_t i = 0; i < cond.children.size(); i++) {
-            if (i > 0) ss << " OR ";
-            ss << cond_to_str(cond.children[i], table_to_alias);
-        }
-        ss << ")";
-        return ss.str();
-    }
-    if (cond.is_not_) {
-        return "NOT (" + cond_to_str(cond.children[0], table_to_alias) + ")";
-    }
-    if (!cond.children.empty()) {
-        std::stringstream ss;
-        ss << "(";
-        for (size_t i = 0; i < cond.children.size(); i++) {
-            if (i > 0) ss << " AND ";
-            ss << cond_to_str(cond.children[i], table_to_alias);
-        }
-        ss << ")";
-        return ss.str();
-    }
-    std::stringstream ss;
-    std::string display_table = get_display_name(cond.lhs_col.tab_name, table_to_alias);
-    ss << display_table << "." << cond.lhs_col.col_name;
-    if (cond.is_null_ || cond.is_not_null_) {
-        ss << (cond.is_null_ ? " IS NULL" : " IS NOT NULL");
-        return ss.str();
-    }
-    if (cond.is_like_) {
-        ss << " LIKE '" << cond.like_pattern_ << "'";
-        return ss.str();
-    }
-    ss << comp_op_to_str(cond.op);
-    if (cond.is_rhs_val) {
-        ss << value_to_str(cond.rhs_val);
-    } else {
-        std::string display_rhs_table = get_display_name(cond.rhs_col.tab_name, table_to_alias);
-        ss << display_rhs_table << "." << cond.rhs_col.col_name;
-    }
-    return ss.str();
-}
-
 // 辅助函数：重置计数
 void QlManager::reset_row_counts(std::shared_ptr<Plan> plan) {
     plan->rows_ = 0;
@@ -1016,8 +894,6 @@ void QlManager::reset_row_counts(std::shared_ptr<Plan> plan) {
         reset_row_counts(msort_plan->subplan_);
     } else if (auto limit_plan = std::dynamic_pointer_cast<LimitPlan>(plan)) {
         reset_row_counts(limit_plan->subplan_);
-    } else if (auto distinct_plan = std::dynamic_pointer_cast<DistinctPlan>(plan)) {
-        reset_row_counts(distinct_plan->subplan_);
     }
 }
 
@@ -1028,8 +904,6 @@ void QlManager::count_rows_recursive(std::shared_ptr<Plan> plan) {
         count_rows_recursive(filter_plan->subplan_);
     } else if (auto proj_plan = std::dynamic_pointer_cast<ProjectionPlan>(plan)) {
         count_rows_recursive(proj_plan->subplan_);
-    } else if (auto distinct_plan = std::dynamic_pointer_cast<DistinctPlan>(plan)) {
-        count_rows_recursive(distinct_plan->subplan_);
     }
 }
 

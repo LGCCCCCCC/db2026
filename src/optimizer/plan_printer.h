@@ -57,23 +57,7 @@ private:
             print_plan_recursive(proj_plan->subplan_, depth + 1, ss, with_stats);
         }
         else if (auto join_plan = std::dynamic_pointer_cast<JoinPlan>(plan)) {
-            ss << indent << "Join(";
-            // SMJ 输出 type=SortMerge；Hash 输出 type=HashJoin；其余非内连接输出连接类型；内连接不输出，保持题目四/七的格式
-            if (join_plan->tag == T_SortMerge) {
-                ss << "type=SortMerge, ";
-            } else if (join_plan->tag == T_HashJoin) {
-                ss << "type=HashJoin, ";
-            } else if (join_plan->type != INNER_JOIN) {
-                switch (join_plan->type) {
-                    case LEFT_JOIN:  ss << "type=LEFT, "; break;
-                    case RIGHT_JOIN: ss << "type=RIGHT, "; break;
-                    case FULL_JOIN:  ss << "type=FULL, "; break;
-                    case SEMI_JOIN:  ss << "type=SemiJoin, "; break;
-                    case ANTI_JOIN:  ss << "type=AntiJoin, "; break;
-                    default: break;
-                }
-            }
-            ss << "tables=[";
+            ss << indent << "Join(tables=[";
             
             // Get all table names from this join
             std::set<std::string> table_set;
@@ -94,14 +78,6 @@ private:
             ss << ")\n";
             print_plan_recursive(join_plan->left_, depth + 1, ss, with_stats);
             print_plan_recursive(join_plan->right_, depth + 1, ss, with_stats);
-        }
-        else if (auto distinct_plan = std::dynamic_pointer_cast<DistinctPlan>(plan)) {
-            ss << indent << "Distinct()";
-            if (with_stats) {
-                ss << ", rows=" << plan->rows_;
-            }
-            ss << "\n";
-            print_plan_recursive(distinct_plan->subplan_, depth + 1, ss, with_stats);
         }
     }
     
@@ -125,56 +101,19 @@ private:
         std::vector<std::string> cond_strs;
         for (const auto& cond : conds) {
             std::stringstream cond_ss;
-            print_cond_node(cond, cond_ss);
+            cond_ss << cond.lhs_col.tab_name << "." << cond.lhs_col.col_name;
+            cond_ss << comp_op_to_str(cond.op);
+            if (cond.is_rhs_val) {
+                cond_ss << value_to_str(cond.rhs_val);
+            } else {
+                cond_ss << cond.rhs_col.tab_name << "." << cond.rhs_col.col_name;
+            }
             cond_strs.push_back(cond_ss.str());
         }
         std::sort(cond_strs.begin(), cond_strs.end());
         for (size_t i = 0; i < cond_strs.size(); i++) {
             if (i > 0) ss << ", ";
             ss << cond_strs[i];
-        }
-    }
-
-    // 递归打印条件树（OR/NOT/AND 组/叶子）
-    static void print_cond_node(const Condition& cond, std::stringstream& ss) {
-        if (cond.is_or_) {
-            ss << "(";
-            for (size_t i = 0; i < cond.children.size(); i++) {
-                if (i > 0) ss << " OR ";
-                print_cond_node(cond.children[i], ss);
-            }
-            ss << ")";
-            return;
-        }
-        if (cond.is_not_) {
-            ss << "NOT (";
-            print_cond_node(cond.children[0], ss);
-            ss << ")";
-            return;
-        }
-        if (!cond.children.empty()) {
-            ss << "(";
-            for (size_t i = 0; i < cond.children.size(); i++) {
-                if (i > 0) ss << " AND ";
-                print_cond_node(cond.children[i], ss);
-            }
-            ss << ")";
-            return;
-        }
-        ss << cond.lhs_col.tab_name << "." << cond.lhs_col.col_name;
-        if (cond.is_null_ || cond.is_not_null_) {
-            ss << (cond.is_null_ ? " IS NULL" : " IS NOT NULL");
-            return;
-        }
-        if (cond.is_like_) {
-            ss << " LIKE '" << cond.like_pattern_ << "'";
-            return;
-        }
-        ss << comp_op_to_str(cond.op);
-        if (cond.is_rhs_val) {
-            ss << value_to_str(cond.rhs_val);
-        } else {
-            ss << cond.rhs_col.tab_name << "." << cond.rhs_col.col_name;
         }
     }
     

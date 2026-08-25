@@ -16,7 +16,6 @@ See the Mulan PSL v2 for more details. */
 #include "execution_defs.h"
 #include "execution_manager.h"
 #include "executor_abstract.h"
-#include "execution_condition.h"
 #include "index/ix.h"
 #include "system/sm.h"
 #include "transaction/mvcc_manager.h"
@@ -136,9 +135,14 @@ class IndexScanExecutor : public AbstractExecutor {
         }
     }
     
-    // 判断是否满足所有条件（递归求值，支持 OR/NOT/AND 组）
+    // 判断是否满足所有条件
     bool cmp_conds(const RmRecord* rec, const std::vector<Condition>& conds) {
-        return eval_conds_recursive(cols_, conds, rec);
+        for (const auto& cond : conds) {
+            if (!cmp_cond(rec, cond)) {
+                return false;
+            }
+        }
+        return true;
     }
 
    public:

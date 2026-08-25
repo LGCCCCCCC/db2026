@@ -46,22 +46,8 @@ class Query{
     std::vector<SetClause> set_clauses;
     //insert 的values值
     std::vector<Value> values;
-    // 多行插入值（每行一个 vector<Value>）
-    std::vector<std::vector<Value>> multi_values;
-    // 指定插入列（空 = 全列插入）
-    std::vector<std::string> insert_col_names;
     // 是否为 SELECT *
     bool is_select_star = false;
-
-    // ===== 外连接（LEFT/RIGHT/FULL JOIN）支持 =====
-    struct JoinClauseInfo {
-        JoinType type;                       // LEFT_JOIN / RIGHT_JOIN / FULL_JOIN
-        std::vector<Condition> on_conds;     // 本 JOIN 子句的 ON 条件（已做别名转换与列检查）
-    };
-    // 外连接 JOIN 子句（顺序与 FROM 后的 JOIN 子句顺序一一对应）
-    std::vector<JoinClauseInfo> join_clauses;
-    // 是否存在外连接（true 时 ON 不并入 WHERE，走独立左深树）
-    bool has_outer_join = false;
 
     Query(){}
 
@@ -71,23 +57,18 @@ class Analyze
 {
 private:
     SmManager *sm_manager_;
-    // 当前分析 SELECT 的外层表（子查询分析时用于支持相关引用列检查）
-    std::vector<std::string> outer_tables_;
 public:
     Analyze(SmManager *sm_manager) : sm_manager_(sm_manager){}
     ~Analyze(){}
 
-    std::shared_ptr<Query> do_analyze(std::shared_ptr<ast::TreeNode> root,
-                                      const std::vector<std::string>& outer_tables = {});
+    std::shared_ptr<Query> do_analyze(std::shared_ptr<ast::TreeNode> root);
 
 private:
     TabCol check_column(const std::vector<ColMeta> &all_cols, TabCol target);
     void get_all_cols(const std::vector<std::string> &tab_names, std::vector<ColMeta> &all_cols);
-    void get_clause(const std::vector<std::shared_ptr<ast::TreeNode>> &sv_conds, std::vector<Condition> &conds);
+    void get_clause(const std::vector<std::shared_ptr<ast::BinaryExpr>> &sv_conds, std::vector<Condition> &conds);
     void check_clause(const std::vector<std::string> &tab_names, std::vector<Condition> &conds);
-    void check_cond_node(const std::vector<ColMeta>& all_cols, Condition& cond);
     Value convert_sv_value(const std::shared_ptr<ast::Value> &sv_val);
     CompOp convert_sv_comp_op(ast::SvCompOp op);
-    Condition convert_cond_node(const std::shared_ptr<ast::TreeNode>& node);
 };
 

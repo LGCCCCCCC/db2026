@@ -59,8 +59,6 @@ file_path ({path_seg}|"."|"..")("/"({path_seg}|"."|".."))+
     /* keywords */
 "SHOW" { return SHOW; }
 "LIMIT" { return LIMIT; }
-"OFFSET" { return OFFSET; }
-"ALL" { return ALL; }
 "BEGIN" { return TXN_BEGIN; }
 "COMMIT" { return TXN_COMMIT; }
 "ABORT" { return TXN_ABORT; }
@@ -70,7 +68,6 @@ file_path ({path_seg}|"."|"..")("/"({path_seg}|"."|".."))+
 "TABLE" { return TABLE; }
 "DROP" { return DROP; }
 "DESC" { return DESC; }
-"DISTINCT" { return DISTINCT; }
 "INSERT" { return INSERT; }
 "INTO" { return INTO; }
 "VALUES" { return VALUES; }
@@ -85,22 +82,8 @@ file_path ({path_seg}|"."|"..")("/"({path_seg}|"."|".."))+
 "FLOAT" { return FLOAT; }
 "INDEX" { return INDEX; }
 "AND" { return AND; }
-"BETWEEN" { return BETWEEN; }
-"IN" { return IN; }
-"EXISTS" { return EXISTS; }
-"LIKE" { return LIKE; }
-"IS" { return IS; }
-"NULL" { return NULL_; }
 "JOIN" {return JOIN;}
 "ON" { return ON; }
-"LEFT" { return LEFT; }
-"RIGHT" { return RIGHT; }
-"FULL" { return FULL; }
-"OUTER" { return OUTER; }
-"SEMI" { return SEMI; }
-"ANTI" { return ANTI; }
-"OR" { return OR; }
-"NOT" { return NOT; }
 "EXIT" { return EXIT; }
 "HELP" { return HELP; }
 "ORDER" { return ORDER; }
@@ -110,7 +93,6 @@ file_path ({path_seg}|"."|"..")("/"({path_seg}|"."|".."))+
 "ANALYZE" { return ANALYZE; }
 "ENABLE_NESTLOOP" { return ENABLE_NESTLOOP; }
 "ENABLE_SORTMERGE" { return ENABLE_SORTMERGE; }
-"ENABLE_HASHJOIN" { return ENABLE_HASHJOIN; }
 "COUNT" { return COUNT; }
 "MAX" { return MAX; }
 "MIN" { return MIN; }
@@ -120,6 +102,7 @@ file_path ({path_seg}|"."|"..")("/"({path_seg}|"."|".."))+
 "GROUP" { return GROUP; }
 "HAVING" { return HAVING; }
 "UNION" { return UNION; }
+"INTERSECT" { return INTERSECT; }
 "TRANSACTION" { return TRANSACTION; }
 "ISOLATION" { return ISOLATION; }
 "LEVEL" { return LEVEL; }
@@ -145,7 +128,6 @@ file_path ({path_seg}|"."|"..")("/"({path_seg}|"."|".."))+
 ">=" { return GEQ; }
 "<=" { return LEQ; }
 "<>" { return NEQ; }
-"!=" { return NEQ; }
     /* file path (for LOAD statement): must precede single_op and identifier to win */
 {file_path} {
     yylval->sv_str = yytext;
